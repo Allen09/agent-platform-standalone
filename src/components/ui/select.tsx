@@ -6,10 +6,33 @@ import { CheckIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 
+// 空 value 哨兵值：Radix Select 不允许 SelectItem value 为空字符串
+// 底层统一兜底，避免业务代码遗漏导致整页崩溃
+const EMPTY_VALUE_SENTINEL = "__empty_value_sentinel__"
+const toSafeValue = (v: string) =>
+  v === "" || v === undefined || v === null ? EMPTY_VALUE_SENTINEL : v
+const fromSafeValue = (v: string) =>
+  v === EMPTY_VALUE_SENTINEL ? "" : v
+
 function Select({
+  onValueChange,
+  value,
+  defaultValue,
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Root>) {
-  return <SelectPrimitive.Root data-slot="select" {...props} />
+  return (
+    <SelectPrimitive.Root
+      data-slot="select"
+      value={value !== undefined ? toSafeValue(value) : undefined}
+      defaultValue={
+        defaultValue !== undefined ? toSafeValue(defaultValue) : undefined
+      }
+      onValueChange={(v) => {
+        if (onValueChange) onValueChange(fromSafeValue(v))
+      }}
+      {...props}
+    />
+  )
 }
 
 function SelectGroup({
@@ -100,14 +123,24 @@ function SelectLabel({
   )
 }
 
-function SelectItem({
-  className,
-  children,
-  ...props
-}: React.ComponentProps<typeof SelectPrimitive.Item>) {
+const SelectItem = React.forwardRef<
+  React.ElementRef<typeof SelectPrimitive.Item>,
+  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Item>
+>(({ className, children, value, ...props }, ref) => {
+  const safeValue = toSafeValue(value as string)
+  if (safeValue === EMPTY_VALUE_SENTINEL) {
+    // 帮助定位哪些地方还在用空 value
+    // eslint-disable-next-line no-console
+    console.warn(
+      "[Select] 检测到空 value 的 SelectItem，已自动兜底，请改为非空值。children:",
+      typeof children === "string" ? children : "非文本内容"
+    )
+  }
   return (
     <SelectPrimitive.Item
+      ref={ref}
       data-slot="select-item"
+      value={safeValue}
       className={cn(
         "focus:bg-accent focus:text-accent-foreground [&_svg:not([class*='text-'])]:text-muted-foreground relative flex w-full cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm outline-hidden select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4 *:[span]:last:flex *:[span]:last:items-center *:[span]:last:gap-2",
         className
@@ -125,7 +158,8 @@ function SelectItem({
       <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
     </SelectPrimitive.Item>
   )
-}
+})
+SelectItem.displayName = SelectPrimitive.Item.displayName
 
 function SelectSeparator({
   className,
