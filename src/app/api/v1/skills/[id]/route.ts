@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { mockSkills, mockVersions } from '../mock-data';
+import { mockSkills } from '../mock-data';
 
 // GET /api/v1/skills/:id - 技能详情
 export async function GET(
@@ -66,10 +66,4 @@ export async function DELETE(
   }
   mockSkills.splice(idx, 1);
   return NextResponse.json({ code: 0, msg: '删除成功', data: null });
-}
-
-// GET /api/v1/skills/:id/versions - 版本历史
-export async function GET_VERSIONS(id: string) {
-  const versions = mockVersions[id] || [];
-  return NextResponse.json({ code: 0, msg: 'success', data: versions });
 }

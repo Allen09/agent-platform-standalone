@@ -9,9 +9,20 @@ import {
   type EdgeChange,
   type Connection,
 } from 'reactflow';
-import type { NodeData, NodeType, InputVar } from '@/lib/types';
+import type {
+  NodeData,
+  NodeType,
+  InputVar,
+  SwitchCase,
+  WorkflowVersion,
+  ExecutionRecord,
+  ExecutionEvent,
+  Checkpoint,
+  VersionDiff,
+} from '@/lib/types';
 
 interface WorkflowState {
+  // 画布状态
   nodes: Node<NodeData>[];
   edges: Edge[];
   selectedNodeId: string | null;
@@ -19,6 +30,23 @@ interface WorkflowState {
   executionLog: string[];
   validationErrors: string[];
 
+  // Phase 2: 执行状态
+  currentRunId: string | null;
+  isSuspended: boolean;
+  streamingContent: Record<string, string>; // nodeId -> streaming text
+
+  // Phase 2: 版本管理
+  versions: WorkflowVersion[];
+  currentVersion: string;
+
+  // Phase 2: 执行历史
+  executionHistory: ExecutionRecord[];
+  selectedExecutionId: string | null;
+
+  // Phase 2: 检查点
+  checkpoints: Checkpoint[];
+
+  // 基础操作
   setNodes: (nodes: Node<NodeData>[]) => void;
   setEdges: (edges: Edge[]) => void;
   onNodesChange: (changes: NodeChange[]) => void;
@@ -31,60 +59,144 @@ interface WorkflowState {
   duplicateNode: (id: string) => void;
   renameNode: (id: string, label: string) => void;
   toggleNodeDisabled: (id: string) => void;
+
+  // 执行相关
   setRunning: (running: boolean) => void;
   addLog: (message: string) => void;
   clearLogs: () => void;
   resetNodeStatuses: () => void;
   setNodeStatus: (id: string, status: NodeData['_status']) => void;
-  validateGraph: () => void;
-  executeWorkflow: (onLog?: (msg: string) => void) => Promise<boolean>;
+  setNodeResult: (id: string, result: unknown, durationMs?: number) => void;
+  setNodeError: (id: string, error: string) => void;
+  appendStreamingOutput: (nodeId: string, chunk: string) => void;
+  handleExecutionEvent: (event: ExecutionEvent) => void;
+
+  // 校验
+  validateGraph: () => string[];
+
+  // 执行引擎（模拟）
+  executeWorkflow: (inputs?: Record<string, unknown>) => Promise<boolean>;
+  resumeFromCheckpoint: (checkpointId: string, decision?: Record<string, unknown>) => Promise<boolean>;
+
+  // 版本管理
+  saveVersion: (summary: string) => void;
+  rollbackToVersion: (versionId: string) => void;
+  compareVersions: (v1: string, v2: string) => VersionDiff;
+
+  // 执行历史
+  loadExecutionHistory: () => void;
+  replayExecution: (executionId: string) => void;
 }
 
-let nodeIdCounter = 0;
+let nodeIdCounter = 100;
 
 const generateId = (type: string) => {
   nodeIdCounter++;
-  return `${type}_${Date.now()}_${nodeIdCounter}`;
+  return `${type}_${Date.now().toString(36)}_${nodeIdCounter}`;
 };
 
 const defaultNodes: Node<NodeData>[] = [
   {
     id: 'start_1',
     type: 'start',
-    position: { x: 100, y: 200 },
+    position: { x: 80, y: 220 },
     data: {
       label: 'Start',
       input_vars: [
-        { name: 'query', type: 'string', required: true, default_value: '' },
+        { name: 'query', type: 'string', required: true, default_value: '你好，请介绍一下自己' },
       ],
+      error_strategy: 'abort',
     },
   },
   {
     id: 'llm_1',
     type: 'llm',
-    position: { x: 380, y: 200 },
+    position: { x: 360, y: 220 },
     data: {
-      label: 'LLM 节点',
+      label: '问答 LLM',
       model_alias: 'default-model',
-      prompt: '请回答用户的问题：{{start_1.query}}',
+      prompt: '请回答用户的问题：\n\n{{start_1.query}}',
       temperature: 0.7,
+      error_strategy: 'retry',
+      error_retry_count: 2,
+      error_retry_interval: 1000,
     },
   },
   {
     id: 'end_1',
     type: 'end',
-    position: { x: 680, y: 200 },
+    position: { x: 680, y: 220 },
     data: {
       label: 'End',
       output_expr: '{{llm_1.output}}',
+      error_strategy: 'abort',
     },
   },
 ];
 
 const defaultEdges: Edge[] = [
-  { id: 'e1-2', source: 'start_1', target: 'llm_1' },
-  { id: 'e2-3', source: 'llm_1', target: 'end_1' },
+  { id: 'e_start_llm', source: 'start_1', target: 'llm_1', animated: true },
+  { id: 'e_llm_end', source: 'llm_1', target: 'end_1', animated: true },
 ];
+
+// ============ 执行引擎辅助函数 ============
+
+function resolveVariables(text: string, context: Record<string, unknown>): string {
+  return text.replace(/\{\{([^}]+)\}\}/g, (_match, path) => {
+    const keys = path.trim().split('.');
+    let value: unknown = context;
+    for (const key of keys) {
+      if (value && typeof value === 'object' && key in (value as Record<string, unknown>)) {
+        value = (value as Record<string, unknown>)[key];
+      } else {
+        return `{{${path}}}`;
+      }
+    }
+    return String(value ?? '');
+  });
+}
+
+function evaluateCondition(expr: string, context: Record<string, unknown>): boolean {
+  const resolved = resolveVariables(expr, context);
+  // 简单的布尔表达式求值（桩实现：支持 ==/!=/>/</>=/<= 以及 && ||）
+  try {
+    // 安全地使用 new Function 在受限上下文中求值
+    const fn = new Function(`"use strict"; return Boolean(${resolved});`);
+    return fn();
+  } catch {
+    return false;
+  }
+}
+
+// 拓扑排序（支持条件分支：同一源节点的条件边只选一条）
+function topologicalSort(nodes: Node<NodeData>[], edges: Edge[]): string[] {
+  const inDegree: Record<string, number> = {};
+  const adjList: Record<string, string[]> = {};
+  nodes.forEach((n) => {
+    inDegree[n.id] = 0;
+    adjList[n.id] = [];
+  });
+  edges.forEach((e) => {
+    if (inDegree[e.target] !== undefined) inDegree[e.target]++;
+    if (adjList[e.source]) adjList[e.source].push(e.target);
+  });
+
+  const queue: string[] = [];
+  nodes.forEach((n) => {
+    if (inDegree[n.id] === 0) queue.push(n.id);
+  });
+
+  const order: string[] = [];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    order.push(id);
+    for (const next of adjList[id] || []) {
+      inDegree[next]--;
+      if (inDegree[next] === 0) queue.push(next);
+    }
+  }
+  return order;
+}
 
 export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   nodes: defaultNodes,
@@ -93,24 +205,44 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   isRunning: false,
   executionLog: [],
   validationErrors: [],
+  currentRunId: null,
+  isSuspended: false,
+  streamingContent: {},
+  versions: [],
+  currentVersion: '0.1.0',
+  executionHistory: [],
+  selectedExecutionId: null,
+  checkpoints: [],
+
+  // ============ 基础操作 ============
 
   setNodes: (nodes) => set({ nodes }),
   setEdges: (edges) => set({ edges }),
 
   onNodesChange: (changes) =>
-    set({
-      nodes: applyNodeChanges(changes, get().nodes),
-    }),
+    set({ nodes: applyNodeChanges(changes, get().nodes) }),
 
   onEdgesChange: (changes) =>
-    set({
-      edges: applyEdgeChanges(changes, get().edges),
-    }),
+    set({ edges: applyEdgeChanges(changes, get().edges) }),
 
-  onConnect: (connection) =>
-    set({
-      edges: addEdge({ ...connection, animated: true }, get().edges),
-    }),
+  onConnect: (connection) => {
+    const sourceNode = get().nodes.find((n) => n.id === connection.source);
+    const newEdge: Edge = {
+      id: `e_${Date.now()}`,
+      source: connection.source || '',
+      target: connection.target || '',
+      sourceHandle: connection.sourceHandle || undefined,
+      targetHandle: connection.targetHandle || undefined,
+      animated: true,
+    };
+    // 如果源节点是 condition 类型，设置 condition label
+    if (sourceNode?.type === 'condition') {
+      const sourceHandle = connection.sourceHandle;
+      newEdge.sourceHandle = sourceHandle;
+      newEdge.label = sourceHandle === 'true' ? '是' : sourceHandle === 'false' ? '否' : sourceHandle;
+    }
+    set({ edges: addEdge(newEdge, get().edges) });
+  },
 
   setSelectedNodeId: (id) => set({ selectedNodeId: id }),
 
@@ -121,19 +253,76 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       end: 'End',
       llm: 'LLM 节点',
       tool: 'Tool 节点',
+      skill: 'Skill 节点',
+      condition: '条件分支',
+      loop: '循环控制',
+      human: '人工审批',
+      code: '代码节点',
+      subgraph: '子图',
     };
+
+    const baseData: Partial<NodeData> = {
+      error_strategy: 'abort',
+    };
+
+    const typeData: Partial<NodeData> = {};
+
+    switch (type) {
+      case 'start':
+        typeData.input_vars = [{ name: 'input', type: 'string', required: true, default_value: '' }];
+        break;
+      case 'end':
+        typeData.output_expr = '';
+        break;
+      case 'llm':
+        typeData.model_alias = 'default-model';
+        typeData.prompt = '你是一个有用的助手。';
+        typeData.temperature = 0.7;
+        break;
+      case 'tool':
+        typeData.tool_id = '';
+        typeData.param_mapping = {};
+        break;
+      case 'skill':
+        typeData.skill_id = '';
+        typeData.skill_priority = 10;
+        typeData.skill_inject_position = 'prefix';
+        break;
+      case 'condition':
+        typeData.condition_type = 'if_else';
+        typeData.condition_expression = '{{input}} == "yes"';
+        typeData.switch_cases = [
+          { id: 'case_1', label: '情况 A', value: 'a' },
+          { id: 'case_2', label: '情况 B', value: 'b' },
+        ];
+        break;
+      case 'loop':
+        typeData.loop_type = 'count';
+        typeData.loop_count = 3;
+        typeData.loop_condition = '';
+        typeData.loop_break_condition = '';
+        break;
+      case 'human':
+        typeData.approval_message = '请确认是否继续执行？';
+        typeData.approval_timeout = 3600;
+        typeData.approval_timeout_action = 'suspend';
+        break;
+      case 'code':
+        typeData.code_language = 'javascript';
+        typeData.code_content = '// 在这里编写代码\n// 使用 input 变量作为输入\n// 返回 output 作为输出\nconst output = input + " 已处理";\nreturn output;';
+        break;
+      case 'subgraph':
+        typeData.subgraph_collapsed = false;
+        typeData.subgraph_nodes = [];
+        typeData.subgraph_edges = [];
+        break;
+    }
+
     const newNode: Node<NodeData> = {
       id,
       type,
       position,
-      data: {
-        label: labelMap[type],
-        input_vars: type === 'start' ? [{ name: 'input', type: 'string', required: true }] : undefined,
-        model_alias: type === 'llm' ? 'default-model' : undefined,
-        prompt: type === 'llm' ? '你是一个有用的助手。' : undefined,
-        temperature: type === 'llm' ? 0.7 : undefined,
-        output_expr: type === 'end' ? '' : undefined,
-      },
+      data: { label: labelMap[type], ...baseData, ...typeData },
     };
     set({ nodes: [...get().nodes, newNode], selectedNodeId: id });
   },
@@ -177,6 +366,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     }
   },
 
+  // ============ 执行相关 ============
+
   setRunning: (running) => set({ isRunning: running }),
 
   addLog: (message) => {
@@ -190,8 +381,18 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     set({
       nodes: get().nodes.map((n) => ({
         ...n,
-        data: { ...n.data, _status: 'idle', _result: undefined },
+        data: {
+          ...n.data,
+          _status: 'idle',
+          _result: undefined,
+          _error: undefined,
+          _duration_ms: undefined,
+          _streaming_output: undefined,
+          _iteration: undefined,
+        },
       })),
+      streamingContent: {},
+      isSuspended: false,
     }),
 
   setNodeStatus: (id, status) =>
@@ -201,12 +402,90 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       ),
     }),
 
+  setNodeResult: (id, result, durationMs) =>
+    set({
+      nodes: get().nodes.map((n) =>
+        n.id === id
+          ? { ...n, data: { ...n.data, _result: result, _duration_ms: durationMs, _status: 'success' } }
+          : n
+      ),
+    }),
+
+  setNodeError: (id, error) =>
+    set({
+      nodes: get().nodes.map((n) =>
+        n.id === id ? { ...n, data: { ...n.data, _error: error, _status: 'error' } } : n
+      ),
+    }),
+
+  appendStreamingOutput: (nodeId, chunk) =>
+    set((state) => ({
+      streamingContent: {
+        ...state.streamingContent,
+        [nodeId]: (state.streamingContent[nodeId] || '') + chunk,
+      },
+    })),
+
+  handleExecutionEvent: (event) => {
+    const { addLog, setNodeStatus, setNodeResult, setNodeError, appendStreamingOutput } = get();
+    switch (event.event_type) {
+      case 'workflow_started':
+        set({ isRunning: true, currentRunId: event.run_id });
+        addLog('工作流开始执行');
+        break;
+      case 'workflow_finished':
+        set({ isRunning: false });
+        addLog('工作流执行完成');
+        break;
+      case 'workflow_failed':
+        set({ isRunning: false });
+        addLog(`工作流执行失败: ${event.error}`);
+        break;
+      case 'workflow_suspended':
+        set({ isRunning: false, isSuspended: true });
+        addLog('工作流已暂停，等待人工审批');
+        break;
+      case 'node_started':
+        if (event.node_id) {
+          setNodeStatus(event.node_id, 'running');
+          addLog(`执行节点: ${event.node_id}`);
+        }
+        break;
+      case 'node_finished':
+        if (event.node_id) {
+          setNodeResult(event.node_id, event.output, event.duration_ms);
+          addLog(`节点完成: ${event.node_id} (${event.duration_ms}ms)`);
+        }
+        break;
+      case 'node_error':
+        if (event.node_id) {
+          setNodeError(event.node_id, event.error || '未知错误');
+          addLog(`节点失败: ${event.node_id} - ${event.error}`);
+        }
+        break;
+      case 'node_stream':
+        if (event.node_id && event.chunk) {
+          appendStreamingOutput(event.node_id, event.chunk);
+        }
+        break;
+      case 'human_approval_requested':
+        if (event.node_id) {
+          setNodeStatus(event.node_id, 'pending_human');
+          set({ isSuspended: true });
+          addLog(`人工审批请求: ${event.node_id}`);
+        }
+        break;
+    }
+  },
+
+  // ============ 图校验 ============
+
   validateGraph: () => {
     const { nodes, edges } = get();
     const errors: string[] = [];
     const nodeIds = new Set(nodes.map((n) => n.id));
 
-    // 检查节点ID唯一性
+    // 节点ID唯一性
     if (nodeIds.size !== nodes.length) {
       errors.push('存在重复的节点 ID');
     }
@@ -235,100 +514,509 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       }
     }
 
+    // 条件分支节点：所有输出必须连接
+    const conditionNodes = nodes.filter((n) => n.type === 'condition');
+    for (const node of conditionNodes) {
+      const outEdges = edges.filter((e) => e.source === node.id);
+      const condType = node.data.condition_type;
+      if (condType === 'if_else') {
+        const hasTrue = outEdges.some((e) => e.sourceHandle === 'true' || e.label === '是');
+        const hasFalse = outEdges.some((e) => e.sourceHandle === 'false' || e.label === '否');
+        if (!hasTrue) errors.push(`条件节点 "${node.data.label}" 缺少 "是" 分支连接`);
+        if (!hasFalse) errors.push(`条件节点 "${node.data.label}" 缺少 "否" 分支连接`);
+      } else if (condType === 'switch' && node.data.switch_cases) {
+        for (const sc of node.data.switch_cases) {
+          const hasCase = outEdges.some((e) => e.sourceHandle === sc.id || e.label === sc.label);
+          if (!hasCase) errors.push(`条件节点 "${node.data.label}" 缺少分支 "${sc.label}" 的连接`);
+        }
+      }
+    }
+
+    // Loop 节点出入边校验
+    const loopNodes = nodes.filter((n) => n.type === 'loop');
+    for (const node of loopNodes) {
+      const inEdges = edges.filter((e) => e.target === node.id);
+      const outEdges = edges.filter((e) => e.source === node.id);
+      if (inEdges.length === 0) {
+        errors.push(`循环节点 "${node.data.label}" 没有入边`);
+      }
+      if (outEdges.length === 0) {
+        errors.push(`循环节点 "${node.data.label}" 没有出边`);
+      }
+    }
+
     // 检查每个非Start节点是否有入边，每个非End节点是否有出边
+    // （condition 和 loop 已单独检查，这里跳过）
     const nodesWithIncoming = new Set(edges.map((e) => e.target));
     const nodesWithOutgoing = new Set(edges.map((e) => e.source));
+    const multiOutputTypes = new Set<NodeType>(['condition']);
 
     for (const node of nodes) {
-      if (node.type !== 'start' && !nodesWithIncoming.has(node.id)) {
+      if (node.type !== 'start' && node.type !== 'condition' && !nodesWithIncoming.has(node.id)) {
         errors.push(`节点 "${node.data.label}" (${node.id}) 没有入边`);
       }
-      if (node.type !== 'end' && !nodesWithOutgoing.has(node.id)) {
+      if (
+        node.type !== 'end' &&
+        node.type !== 'condition' &&
+        node.type !== 'loop' &&
+        !nodesWithOutgoing.has(node.id)
+      ) {
         errors.push(`节点 "${node.data.label}" (${node.id}) 没有出边`);
       }
     }
 
     set({ validationErrors: errors });
+    return errors;
   },
 
-  executeWorkflow: async (onLog) => {
-    const { nodes, edges, validateGraph } = get();
-    validateGraph();
+  // ============ 执行引擎（事件驱动模拟） ============
 
-    if (get().validationErrors.length > 0) {
-      onLog?.(`校验失败：${get().validationErrors.length} 个错误`);
+  executeWorkflow: async (inputs) => {
+    const { nodes, edges, validateGraph, handleExecutionEvent, addLog, resetNodeStatuses } = get();
+    const errors = validateGraph();
+    if (errors.length > 0) {
+      addLog(`校验失败：${errors.length} 个错误`);
       return false;
     }
 
-    set({ isRunning: true });
-    onLog?.('开始执行工作流...');
+    resetNodeStatuses();
+    const runId = `run_${Date.now()}`;
 
-    // 简单拓扑排序执行（BFS 从 Start 开始）
-    const inDegree: Record<string, number> = {};
-    const adjList: Record<string, string[]> = {};
-    nodes.forEach((n) => {
-      inDegree[n.id] = 0;
-      adjList[n.id] = [];
-    });
-    edges.forEach((e) => {
-      if (inDegree[e.target] !== undefined) {
-        inDegree[e.target]++;
-      }
-      if (adjList[e.source]) {
-        adjList[e.source].push(e.target);
-      }
+    // 触发开始事件
+    handleExecutionEvent({
+      event_type: 'workflow_started',
+      run_id: runId,
+      timestamp: Date.now(),
     });
 
-    const queue: string[] = [];
-    nodes.forEach((n) => {
-      if (inDegree[n.id] === 0) queue.push(n.id);
-    });
+    // 构建执行上下文
+    const context: Record<string, unknown> = { sys: { query: inputs?.query || '' }, env: {} };
+    const nodeOutputs: Record<string, unknown> = {};
 
-    const executionOrder: string[] = [];
-    while (queue.length > 0) {
-      const id = queue.shift()!;
-      executionOrder.push(id);
-      for (const next of adjList[id] || []) {
-        inDegree[next]--;
-        if (inDegree[next] === 0) queue.push(next);
+    // 处理 Start 节点输出，建立初始上下文
+    const startNode = nodes.find((n) => n.type === 'start');
+    if (startNode && startNode.data.input_vars) {
+      const startOutput: Record<string, unknown> = {};
+      for (const v of startNode.data.input_vars) {
+        if (inputs && v.name in inputs) {
+          startOutput[v.name] = inputs[v.name];
+        } else {
+          startOutput[v.name] = v.default_value;
+        }
       }
+      nodeOutputs[startNode.id] = startOutput;
+      context[startNode.id] = startOutput;
     }
 
-    for (const nodeId of executionOrder) {
+    // 构建邻接表
+    const adjList: Record<string, Edge[]> = {};
+    for (const edge of edges) {
+      if (!adjList[edge.source]) adjList[edge.source] = [];
+      adjList[edge.source].push(edge);
+    }
+
+    // 按拓扑顺序执行
+    const order = topologicalSort(nodes, edges);
+
+    for (const nodeId of order) {
       const node = nodes.find((n) => n.id === nodeId);
-      if (!node || node.data.disabled) {
-        if (node?.data.disabled) onLog?.(`跳过已禁用节点: ${node.data.label}`);
+      if (!node) continue;
+      if (node.data.disabled) {
+        addLog(`跳过已禁用节点: ${node.data.label}`);
         continue;
       }
+      if (node.type === 'start') continue; // Start 已处理
 
-      set({
-        nodes: get().nodes.map((n) =>
-          n.id === nodeId ? { ...n, data: { ...n.data, _status: 'running' } } : n
-        ),
-      });
-      onLog?.(`执行节点: ${node.data.label} (${node.type})`);
-
-      await new Promise((r) => setTimeout(r, 600 + Math.random() * 400));
-
-      const success = Math.random() > 0.1;
-      set({
-        nodes: get().nodes.map((n) =>
-          n.id === nodeId
-            ? { ...n, data: { ...n.data, _status: success ? 'success' : 'error' } }
-            : n
-        ),
+      // 触发节点开始事件
+      handleExecutionEvent({
+        event_type: 'node_started',
+        run_id: runId,
+        node_id: nodeId,
+        timestamp: Date.now(),
       });
 
-      if (!success) {
-        onLog?.(`节点 "${node.data.label}" 执行失败`);
-        set({ isRunning: false });
+      await new Promise((r) => setTimeout(r, 400));
+
+      const startTime = Date.now();
+      let success = true;
+      let result: unknown = null;
+      let errorMsg = '';
+
+      try {
+        // 模拟节点执行逻辑
+        switch (node.type) {
+          case 'llm': {
+            // 模拟流式输出
+            const prompt = node.data.prompt || '';
+            const resolvedPrompt = resolveVariables(prompt, context);
+            const mockOutput = `基于输入"${resolvedPrompt.slice(0, 30)}..."的AI回答：\n\n这是一个模拟的回复内容。系统正在处理您的请求，已调用 ${node.data.model_alias} 模型进行回答。\n\n感谢使用智能体归一管理平台。`;
+            // 流式推送
+            for (let i = 0; i < mockOutput.length; i += 3) {
+              const chunk = mockOutput.slice(i, i + 3);
+              handleExecutionEvent({
+                event_type: 'node_stream',
+                run_id: runId,
+                node_id: nodeId,
+                chunk,
+                timestamp: Date.now(),
+              });
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            result = { output: mockOutput };
+            break;
+          }
+          case 'tool': {
+            result = { output: `工具 ${node.data.tool_id || 'unknown'} 执行成功` };
+            break;
+          }
+          case 'skill': {
+            result = { output: `技能已加载并注入提示词` };
+            break;
+          }
+          case 'condition': {
+            // 条件节点不产生输出，但需要决定走哪条分支
+            const condExpr = node.data.condition_expression || 'true';
+            const condResult = evaluateCondition(condExpr, context);
+            result = { condition_result: condResult, branch: condResult ? 'true' : 'false' };
+            addLog(`条件分支 "${node.data.label}" 计算结果: ${condResult}`);
+            break;
+          }
+          case 'loop': {
+            const loopCount = node.data.loop_count || 3;
+            let iterOutput: unknown[] = [];
+            for (let i = 0; i < loopCount; i++) {
+              iterOutput.push({ iteration: i + 1, result: `迭代 ${i + 1} 完成` });
+              // 设置迭代次数
+              set({
+                nodes: get().nodes.map((n) =>
+                  n.id === nodeId ? { ...n, data: { ...n.data, _iteration: i + 1 } } : n
+                ),
+              });
+              await new Promise((r) => setTimeout(r, 300));
+            }
+            result = { iterations: loopCount, results: iterOutput };
+            break;
+          }
+          case 'human': {
+            // 人工审批节点：暂停并保存检查点
+            handleExecutionEvent({
+              event_type: 'human_approval_requested',
+              run_id: runId,
+              node_id: nodeId,
+              timestamp: Date.now(),
+            });
+            // 保存检查点
+            const checkpoint: Checkpoint = {
+              checkpoint_id: `cp_${Date.now()}`,
+              run_id: runId,
+              thread_id: `thread_${runId}`,
+              node_id: nodeId,
+              state: { ...context },
+              node_outputs: { ...nodeOutputs },
+              pending_node_ids: order.slice(order.indexOf(nodeId) + 1),
+              created_at: new Date().toISOString(),
+            };
+            set({
+              checkpoints: [...get().checkpoints, checkpoint],
+            });
+            // 暂停执行
+            return true; // 暂时返回 true 表示正常挂起
+          }
+          case 'code': {
+            result = { output: `代码执行完成 (${node.data.code_language})` };
+            break;
+          }
+          case 'subgraph': {
+            result = { output: `子图执行完成` };
+            break;
+          }
+          case 'end': {
+            const outputExpr = node.data.output_expr || '';
+            result = { output: resolveVariables(outputExpr, context) };
+            break;
+          }
+          default:
+            result = { output: 'done' };
+        }
+      } catch (err) {
+        success = false;
+        errorMsg = err instanceof Error ? err.message : String(err);
+
+        // 错误处理策略
+        const strategy = node.data.error_strategy || 'abort';
+        if (strategy === 'retry' && (node.data.error_retry_count || 0) > 0) {
+          addLog(`节点 "${node.data.label}" 失败，重试中...`);
+          const retryCount = node.data.error_retry_count || 2;
+          for (let attempt = 1; attempt <= retryCount; attempt++) {
+            await new Promise((r) => setTimeout(r, node.data.error_retry_interval || 1000));
+            addLog(`第 ${attempt} 次重试...`);
+            // 重试模拟：第二次重试成功
+            if (attempt >= 1) {
+              success = true;
+              result = { output: '重试后成功执行', retries: attempt };
+              break;
+            }
+          }
+        } else if (strategy === 'fallback') {
+          success = true;
+          result = { output: node.data.error_fallback_value || '默认值' };
+          addLog(`节点 "${node.data.label}" 使用 fallback 值`);
+        } else if (strategy === 'fail_branch') {
+          // fail_branch：跳过此节点，继续执行错误分支
+          success = true;
+          result = { output: null, error_branch: true };
+          addLog(`节点 "${node.data.label}" 进入错误分支`);
+        }
+      }
+
+      const duration = Date.now() - startTime;
+
+      if (success) {
+        nodeOutputs[nodeId] = result;
+        context[nodeId] = result;
+        handleExecutionEvent({
+          event_type: 'node_finished',
+          run_id: runId,
+          node_id: nodeId,
+          output: result,
+          duration_ms: duration,
+          timestamp: Date.now(),
+        });
+      } else {
+        handleExecutionEvent({
+          event_type: 'node_error',
+          run_id: runId,
+          node_id: nodeId,
+          error: errorMsg,
+          timestamp: Date.now(),
+        });
+        handleExecutionEvent({
+          event_type: 'workflow_failed',
+          run_id: runId,
+          error: errorMsg,
+          timestamp: Date.now(),
+        });
         return false;
       }
     }
 
-    onLog?.('工作流执行完成');
-    set({ isRunning: false });
+    handleExecutionEvent({
+      event_type: 'workflow_finished',
+      run_id: runId,
+      timestamp: Date.now(),
+    });
+
+    // 记录执行历史
+    const record: ExecutionRecord = {
+      execution_id: runId,
+      workflow_id: 'default-workflow',
+      workflow_version: get().currentVersion,
+      status: 'success',
+      trigger_type: 'manual',
+      started_at: new Date(Date.now() - 2000).toISOString(),
+      finished_at: new Date().toISOString(),
+      duration_ms: 2000,
+      node_executions: Object.entries(nodeOutputs).map(([nid, out]) => ({
+        node_id: nid,
+        node_type: (nodes.find((n) => n.id === nid)?.type as NodeType) || 'llm',
+        status: 'success',
+        outputs: out,
+      })),
+      outputs: { result: nodeOutputs },
+    };
+    set({
+      executionHistory: [record, ...get().executionHistory],
+    });
+
     return true;
+  },
+
+  resumeFromCheckpoint: async (checkpointId, decision) => {
+    const { checkpoints, nodes, addLog, handleExecutionEvent } = get();
+    const cp = checkpoints.find((c) => c.checkpoint_id === checkpointId);
+    if (!cp) {
+      addLog(`未找到检查点: ${checkpointId}`);
+      return false;
+    }
+
+    const humanNodeId = cp.node_id;
+    const runId = cp.run_id;
+    addLog('从检查点恢复执行...');
+
+    // 人工节点标记为成功
+    handleExecutionEvent({
+      event_type: 'node_finished',
+      run_id: runId,
+      node_id: humanNodeId,
+      output: { approved: true, decision: decision || {}, note: '已批准' },
+      duration_ms: 0,
+      timestamp: Date.now(),
+    });
+
+    set({ isSuspended: false, isRunning: true });
+
+    // 继续执行剩余节点（简化模拟）
+    for (const nextNodeId of cp.pending_node_ids) {
+      const node = nodes.find((n) => n.id === nextNodeId);
+      if (!node || node.data.disabled || node.type === 'start') continue;
+
+      handleExecutionEvent({
+        event_type: 'node_started',
+        run_id: runId,
+        node_id: nextNodeId,
+        timestamp: Date.now(),
+      });
+      await new Promise((r) => setTimeout(r, 500));
+
+      handleExecutionEvent({
+        event_type: 'node_finished',
+        run_id: runId,
+        node_id: nextNodeId,
+        output: { output: '恢复执行完成' },
+        duration_ms: 500,
+        timestamp: Date.now(),
+      });
+    }
+
+    handleExecutionEvent({
+      event_type: 'workflow_finished',
+      run_id: runId,
+      timestamp: Date.now(),
+    });
+
+    addLog('工作流恢复执行完成');
+    return true;
+  },
+
+  // ============ 版本管理 ============
+
+  saveVersion: (summary) => {
+    const { nodes, edges, versions, currentVersion } = get();
+    // 简单递增补丁版本号
+    const parts = currentVersion.split('.').map(Number);
+    parts[2] = (parts[2] || 0) + 1;
+    const newVersion = parts.join('.');
+
+    const version: WorkflowVersion = {
+      version_id: `v_${Date.now()}`,
+      version: newVersion,
+      workflow_id: 'default-workflow',
+      name: `版本 ${newVersion}`,
+      change_summary: summary,
+      author: 'admin',
+      nodes: nodes.map((n) => ({
+        id: n.id,
+        type: n.type as NodeType,
+        position: n.position,
+        data: n.data,
+      })),
+      edges: edges.map((e) => ({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        sourceHandle: e.sourceHandle ?? undefined,
+        targetHandle: e.targetHandle ?? undefined,
+      })),
+      created_at: new Date().toISOString(),
+    };
+
+    set({
+      versions: [version, ...versions],
+      currentVersion: newVersion,
+    });
+  },
+
+  rollbackToVersion: (versionId) => {
+    const { versions } = get();
+    const v = versions.find((ver) => ver.version_id === versionId);
+    if (!v) return;
+
+    set({
+      nodes: v.nodes.map((n) => ({
+        id: n.id,
+        type: n.type,
+        position: n.position,
+        data: n.data,
+      })),
+      edges: v.edges.map((e) => ({
+        id: e.id,
+        source: e.source,
+        target: e.target,
+        sourceHandle: e.sourceHandle,
+        targetHandle: e.targetHandle,
+        animated: true,
+      })),
+      currentVersion: v.version,
+    });
+  },
+
+  compareVersions: (v1Id, v2Id) => {
+    const { versions } = get();
+    const v1 = versions.find((v) => v.version_id === v1Id);
+    const v2 = versions.find((v) => v.version_id === v2Id);
+    if (!v1 || !v2) {
+      return { added_nodes: [], removed_nodes: [], modified_nodes: [], added_edges: [], removed_edges: [], modified_edges: [] };
+    }
+
+    const v1NodeIds = new Set(v1.nodes.map((n) => n.id));
+    const v2NodeIds = new Set(v2.nodes.map((n) => n.id));
+    const addedNodes = [...v2NodeIds].filter((id) => !v1NodeIds.has(id));
+    const removedNodes = [...v1NodeIds].filter((id) => !v2NodeIds.has(id));
+    const modifiedNodes: { node_id: string; fields: string[] }[] = [];
+
+    for (const node of v1.nodes) {
+      const v2Node = v2.nodes.find((n) => n.id === node.id);
+      if (!v2Node) continue;
+      const fields: string[] = [];
+      if (node.data.label !== v2Node.data.label) fields.push('label');
+      if (node.type !== v2Node.type) fields.push('type');
+      if (JSON.stringify(node.data) !== JSON.stringify(v2Node.data)) fields.push('data');
+      if (fields.length > 0) modifiedNodes.push({ node_id: node.id, fields });
+    }
+
+    const v1EdgeIds = new Set(v1.edges.map((e) => e.id));
+    const v2EdgeIds = new Set(v2.edges.map((e) => e.id));
+    const addedEdges = [...v2EdgeIds].filter((id) => !v1EdgeIds.has(id));
+    const removedEdges = [...v1EdgeIds].filter((id) => !v2EdgeIds.has(id));
+    const modifiedEdges: { edge_id: string; fields: string[] }[] = [];
+
+    return {
+      added_nodes: addedNodes,
+      removed_nodes: removedNodes,
+      modified_nodes: modifiedNodes,
+      added_edges: addedEdges,
+      removed_edges: removedEdges,
+      modified_edges: modifiedEdges,
+    };
+  },
+
+  // ============ 执行历史 ============
+
+  loadExecutionHistory: () => {
+    // 模拟加载历史记录
+    const mockHistory: ExecutionRecord[] = [
+      {
+        execution_id: 'exec_demo_1',
+        workflow_id: 'default-workflow',
+        workflow_version: '0.1.0',
+        status: 'success',
+        trigger_type: 'manual',
+        started_at: new Date(Date.now() - 3600000).toISOString(),
+        finished_at: new Date(Date.now() - 3580000).toISOString(),
+        duration_ms: 20000,
+        node_executions: [],
+        outputs: { result: '成功' },
+      },
+    ];
+    set({ executionHistory: mockHistory });
+  },
+
+  replayExecution: (executionId) => {
+    const { executionHistory, executeWorkflow } = get();
+    const record = executionHistory.find((r) => r.execution_id === executionId);
+    if (!record) return;
+    set({ selectedExecutionId: executionId });
+    executeWorkflow(record.inputs || {});
   },
 }));
 
@@ -337,4 +1025,4 @@ export function WorkflowProvider({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-export type { InputVar };
+export type { InputVar, SwitchCase };

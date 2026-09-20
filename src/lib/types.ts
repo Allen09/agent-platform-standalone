@@ -168,7 +168,19 @@ export interface ToolDebugResult {
 
 // ============ Workflow ============
 
-export type NodeType = 'start' | 'end' | 'llm' | 'tool';
+export type NodeType =
+  | 'start'
+  | 'end'
+  | 'llm'
+  | 'tool'
+  | 'skill'
+  | 'condition'
+  | 'loop'
+  | 'human'
+  | 'code'
+  | 'subgraph';
+
+export type ErrorStrategy = 'abort' | 'retry' | 'fallback' | 'fail_branch';
 
 export interface WorkflowNode {
   id: string;
@@ -183,34 +195,90 @@ export interface WorkflowEdge {
   target: string;
   sourceHandle?: string;
   targetHandle?: string;
+  // 条件分支边的条件表达式
+  condition?: string;
+  condition_label?: string;
 }
 
 export interface NodeData {
   label: string;
   disabled?: boolean;
   remark?: string;
+  // 错误处理策略
+  error_strategy?: ErrorStrategy;
+  error_retry_count?: number;
+  error_retry_interval?: number; // ms
+  error_fallback_value?: string;
+
   // Start 节点
   input_vars?: InputVar[];
   // End 节点
   output_expr?: string;
   // LLM 节点
   model_alias?: string;
-  skill_id?: string;
+  skill_ids?: string[];
   prompt?: string;
   temperature?: number;
   // Tool 节点
   tool_id?: string;
   param_mapping?: Record<string, string>;
+
+  // --- Phase 2 新增节点类型 ---
+  // Skill 节点
+  skill_id?: string;
+  skill_priority?: number;
+  skill_inject_position?: 'prefix' | 'suffix';
+
+  // Condition 条件节点
+  condition_type?: 'if_else' | 'switch';
+  condition_expression?: string; // if_else 模式下的布尔表达式
+  condition_variable?: string; // switch 模式下的变量引用
+  switch_cases?: SwitchCase[];
+
+  // Loop 循环节点
+  loop_type?: 'count' | 'condition';
+  loop_count?: number;
+  loop_condition?: string;
+  loop_break_condition?: string;
+  loop_body_node_ids?: string[]; // 循环体内的节点（子图形式）
+
+  // Human-in-the-loop 人工审批节点
+  approval_message?: string;
+  approval_timeout?: number; // 秒
+  approval_timeout_action?: 'reject' | 'continue' | 'suspend';
+  approval_status?: 'pending' | 'approved' | 'rejected';
+
+  // Code 代码节点
+  code_language?: 'python' | 'javascript';
+  code_content?: string;
+
+  // Subgraph 子图节点
+  subgraph_id?: string;
+  subgraph_nodes?: WorkflowNode[];
+  subgraph_edges?: WorkflowEdge[];
+  subgraph_collapsed?: boolean;
+
   // 运行时状态
-  _status?: 'idle' | 'running' | 'success' | 'error';
+  _status?: 'idle' | 'running' | 'success' | 'error' | 'skipped' | 'pending_human';
   _result?: unknown;
+  _error?: string;
+  _duration_ms?: number;
+  _streaming_output?: string; // 流式输出内容
+  _iteration?: number; // 循环迭代次数
 }
 
 export interface InputVar {
   name: string;
   type: 'string' | 'number' | 'boolean' | 'object';
   required: boolean;
-  default_value?: string;
+  default_value?: string | number | boolean | Record<string, unknown>;
+}
+
+export interface SwitchCase {
+  id: string;
+  label: string;
+  value: string;
+  expression?: string;
 }
 
 export interface Workflow {
@@ -226,10 +294,117 @@ export interface Workflow {
 
 export interface WorkflowExecutionResult {
   execution_id: string;
-  status: 'running' | 'success' | 'failed';
-  node_statuses: Record<string, 'idle' | 'running' | 'success' | 'error'>;
+  status: 'running' | 'success' | 'failed' | 'suspended' | 'interrupted';
+  node_statuses: Record<string, 'idle' | 'running' | 'success' | 'error' | 'skipped' | 'pending_human'>;
   outputs?: Record<string, unknown>;
   error?: string;
+  started_at?: string;
+  finished_at?: string;
+  duration_ms?: number;
+}
+
+// --- Phase 2: 执行事件 ---
+export type ExecutionEventType =
+  | 'workflow_started'
+  | 'workflow_finished'
+  | 'workflow_failed'
+  | 'workflow_suspended'
+  | 'node_started'
+  | 'node_finished'
+  | 'node_error'
+  | 'node_stream'
+  | 'human_approval_requested';
+
+export interface ExecutionEvent {
+  event_type: ExecutionEventType;
+  run_id: string;
+  node_id?: string;
+  status?: string;
+  output?: unknown;
+  error?: string;
+  duration_ms?: number;
+  chunk?: string; // 流式文本片段
+  iteration?: number;
+  timestamp: number;
+}
+
+// --- Phase 2: 检查点 ---
+export interface Checkpoint {
+  checkpoint_id: string;
+  run_id: string;
+  thread_id: string;
+  node_id: string;
+  state: Record<string, unknown>; // 完整执行状态快照
+  node_outputs: Record<string, unknown>;
+  pending_node_ids: string[];
+  created_at: string;
+}
+
+// --- Phase 2: 版本管理 ---
+export interface WorkflowVersion {
+  version_id: string;
+  version: string;
+  workflow_id: string;
+  name: string;
+  change_summary: string;
+  author: string;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+  created_at: string;
+}
+
+export interface VersionDiff {
+  added_nodes: string[];
+  removed_nodes: string[];
+  modified_nodes: { node_id: string; fields: string[] }[];
+  added_edges: string[];
+  removed_edges: string[];
+  modified_edges: { edge_id: string; fields: string[] }[];
+}
+
+// --- Phase 2: 执行历史 ---
+export interface ExecutionRecord {
+  execution_id: string;
+  workflow_id: string;
+  workflow_version: string;
+  status: 'running' | 'success' | 'failed' | 'suspended';
+  trigger_type: 'manual' | 'api' | 'scheduled';
+  started_at: string;
+  finished_at?: string;
+  duration_ms?: number;
+  node_executions: NodeExecution[];
+  inputs?: Record<string, unknown>;
+  outputs?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface NodeExecution {
+  node_id: string;
+  node_type: NodeType;
+  status: 'idle' | 'running' | 'success' | 'error' | 'skipped' | 'pending_human';
+  started_at?: string;
+  finished_at?: string;
+  duration_ms?: number;
+  inputs?: Record<string, unknown>;
+  outputs?: unknown;
+  error?: string;
+  retry_count?: number;
+}
+
+// --- Phase 2: 人工审批 ---
+export interface ApprovalRequest {
+  approval_id: string;
+  run_id: string;
+  thread_id: string;
+  node_id: string;
+  message: string;
+  status: 'pending' | 'approved' | 'rejected' | 'timeout';
+  created_at: string;
+  expires_at: string;
+  timeout_action: 'reject' | 'continue' | 'suspend';
+  decision_note?: string;
+  decision_by?: string;
+  modified_inputs?: Record<string, unknown>;
 }
 
 // ============ 对话 ============

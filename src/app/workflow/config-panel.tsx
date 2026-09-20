@@ -10,9 +10,11 @@ import {
   Copy,
   Ban,
   Edit3,
+  AlertTriangle,
+  RotateCcw,
+  Shield,
 } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -29,10 +31,19 @@ import { Slider } from '@/components/ui/slider';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { useWorkflowStore } from './workflow-store';
-import type { InputVar } from '@/lib/types';
+import type { InputVar, SwitchCase, ErrorStrategy } from '@/lib/types';
 
 export function ConfigPanel() {
-  const { selectedNodeId, nodes, updateNodeData, deleteNode, duplicateNode, toggleNodeDisabled, renameNode } = useWorkflowStore();
+  const {
+    selectedNodeId,
+    nodes,
+    edges,
+    updateNodeData,
+    deleteNode,
+    duplicateNode,
+    toggleNodeDisabled,
+    renameNode,
+  } = useWorkflowStore();
   const node = nodes.find((n) => n.id === selectedNodeId);
   const [tab, setTab] = useState('params');
 
@@ -48,385 +59,677 @@ export function ConfigPanel() {
     }
   }, [selectedNodeId, duplicateNode]);
 
-  const handleToggleDisabled = useCallback(() => {
-    if (selectedNodeId) {
-      toggleNodeDisabled(selectedNodeId);
-    }
-  }, [selectedNodeId, toggleNodeDisabled]);
+  // 输入变量管理
+  const [inputVars, setInputVars] = useState<InputVar[]>([]);
+  const updateInputVar = (index: number, field: keyof InputVar, value: string | boolean) => {
+    const newVars = [...inputVars];
+    (newVars[index] as unknown as Record<string, unknown>)[field] = value;
+    setInputVars(newVars);
+    updateNodeData(selectedNodeId!, { input_vars: newVars });
+  };
+  const addInputVar = () => {
+    const newVar: InputVar = { name: `var_${inputVars.length + 1}`, type: 'string', required: false, default_value: '' };
+    const newVars = [...inputVars, newVar];
+    setInputVars(newVars);
+    updateNodeData(selectedNodeId!, { input_vars: newVars });
+  };
+  const removeInputVar = (index: number) => {
+    const newVars = inputVars.filter((_, i) => i !== index);
+    setInputVars(newVars);
+    updateNodeData(selectedNodeId!, { input_vars: newVars });
+  };
+
+  // switch case 管理
+  const updateSwitchCase = (index: number, field: keyof SwitchCase, value: string) => {
+    if (!node?.data.switch_cases) return;
+    const newCases = [...node.data.switch_cases];
+    (newCases[index] as unknown as Record<string, unknown>)[field] = value;
+    updateNodeData(selectedNodeId!, { switch_cases: newCases });
+  };
+  const addSwitchCase = () => {
+    const cases = node?.data.switch_cases || [];
+    const newCase: SwitchCase = {
+      id: `case_${Date.now()}`,
+      label: `分支 ${cases.length + 1}`,
+      value: String(cases.length + 1),
+    };
+    updateNodeData(selectedNodeId!, { switch_cases: [...cases, newCase] });
+  };
+  const removeSwitchCase = (index: number) => {
+    if (!node?.data.switch_cases) return;
+    const newCases = node.data.switch_cases.filter((_, i) => i !== index);
+    updateNodeData(selectedNodeId!, { switch_cases: newCases });
+  };
 
   if (!node) {
     return (
-      <Card className="border-0 rounded-none h-full border-l">
-        <CardContent className="h-full flex items-center justify-center text-center">
-          <div className="text-muted-foreground">
-            <Settings className="h-10 w-10 mx-auto mb-3 opacity-30" />
-            <p className="text-sm">选择一个节点以查看配置</p>
-            <p className="text-xs mt-1 opacity-70">
-              点击画布中的节点进行编辑
-            </p>
-          </div>
-        </CardContent>
-      </Card>
+      <div className="w-80 border-l border-slate-800 bg-slate-900/50 flex items-center justify-center h-full">
+        <div className="text-center text-slate-500">
+          <Settings className="h-8 w-8 mx-auto mb-2 opacity-50" />
+          <p className="text-sm">选择一个节点</p>
+          <p className="text-xs mt-1">查看和编辑配置</p>
+        </div>
+      </div>
     );
   }
 
+  const nodeType = node.type;
+  const data = node.data;
+  const status = data._status || 'idle';
+
   return (
-    <Card className="border-0 rounded-none h-full border-l flex flex-col">
-      <CardHeader className="pb-3 border-b flex-shrink-0">
-        <div className="flex items-center justify-between">
-          <CardTitle className="text-sm flex items-center gap-2">
-        <Edit3 className="h-4 w-4" />
-        节点配置
-        </CardTitle>
-        </div>
-        <div className="flex items-center gap-2 mt-2">
-          <Input
-            value={node.data.label}
-            onChange={(e) => renameNode(node.id, e.target.value)}
-            className="h-8 text-sm"
-          />
-          <Badge variant="outline" className="text-xs font-mono">
-            {node.type}
+    <div className="w-80 border-l border-slate-800 bg-slate-900/50 flex flex-col h-full">
+      {/* 头部 */}
+      <div className="p-3 border-b border-slate-800">
+        <div className="flex items-center gap-2 mb-2">
+          <Badge variant="outline" className="bg-slate-800 text-xs">
+            {nodeType}
           </Badge>
+          {data.disabled && <Badge variant="secondary" className="text-xs">已禁用</Badge>}
+          {status !== 'idle' && (
+            <Badge
+              className={
+                status === 'running' ? 'bg-blue-500/20 text-blue-400 text-xs' :
+                status === 'success' ? 'bg-emerald-500/20 text-emerald-400 text-xs' :
+                status === 'error' ? 'bg-red-500/20 text-red-400 text-xs' :
+                status === 'pending_human' ? 'bg-amber-500/20 text-amber-400 text-xs' :
+                'text-xs'
+              }
+            >
+              {status === 'running' ? '执行中' : status === 'success' ? '成功' : status === 'error' ? '失败' : status === 'pending_human' ? '等待审批' : status}
+            </Badge>
+          )}
         </div>
-      </CardHeader>
+        <div className="flex items-center gap-2">
+          <Input
+            value={data.label}
+            onChange={(e) => renameNode(node.id, e.target.value)}
+            className="h-8 text-sm font-medium bg-slate-800 border-slate-700"
+          />
+        </div>
+      </div>
 
-      <div className="flex-1 overflow-hidden flex flex-col">
-        <Tabs value={tab} onValueChange={setTab} className="flex-1 flex flex-col">
-          <div className="px-4 pt-2 border-b flex-shrink-0">
-            <TabsList className="mb-0 bg-transparent h-9 p-0 gap-4 w-full justify-start">
-              <TabsTrigger
-                value="params"
-                className="data-[state=active]:bg-transparent data-[state=active]:shadow-none relative h-9 px-1 rounded-none border-b-2 border-transparent data-[state=active]:border-blue-500 text-xs"
-              >
-                参数
-              </TabsTrigger>
-              <TabsTrigger
-                value="settings"
-                className="data-[state=active]:bg-transparent data-[state=active]:shadow-none relative h-9 px-1 rounded-none border-b-2 border-transparent data-[state=active]:border-blue-500 text-xs"
-              >
-                设置
-              </TabsTrigger>
-              <TabsTrigger
-                value="remark"
-                className="data-[state=active]:bg-transparent data-[state=active]:shadow-none relative h-9 px-1 rounded-none border-b-2 border-transparent data-[state=active]:border-blue-500 text-xs"
-              >
-                备注
-              </TabsTrigger>
-            </TabsList>
-          </div>
+      {/* Tab 内容 */}
+      <Tabs value={tab} onValueChange={setTab} className="flex-1 flex flex-col overflow-hidden">
+        <TabsList className="mx-3 mt-2 h-8 bg-slate-800/50">
+          <TabsTrigger value="params" className="h-7 text-xs">参数</TabsTrigger>
+          <TabsTrigger value="settings" className="h-7 text-xs">设置</TabsTrigger>
+          <TabsTrigger value="remark" className="h-7 text-xs">备注</TabsTrigger>
+        </TabsList>
 
-          <div className="flex-1 overflow-y-auto p-4">
-            <TabsContent value="params" className="m-0 space-y-4">
-              {node.type === 'start' && (
-                <StartNodeConfig node={node} updateNodeData={updateNodeData} />
-              )}
-              {node.type === 'end' && (
-                <EndNodeConfig node={node} updateNodeData={updateNodeData} />
-              )}
-              {node.type === 'llm' && (
-                <LLMNodeConfig node={node} updateNodeData={updateNodeData} />
-              )}
-              {node.type === 'tool' && (
-                <ToolNodeConfig node={node} updateNodeData={updateNodeData} />
-              )}
-            </TabsContent>
-
-            <TabsContent value="settings" className="m-0 space-y-4">
+        <div className="flex-1 overflow-y-auto">
+          {/* ========== 参数 Tab ========== */}
+          <TabsContent value="params" className="p-3 space-y-4 m-0">
+            {/* Start: 输入变量 */}
+            {nodeType === 'start' && (
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm font-medium">节点ID</p>
-                    <p className="text-xs text-muted-foreground font-mono">{node.id}</p>
-                  </div>
+                  <Label className="text-xs font-medium text-slate-300">输入变量</Label>
+                  <Button variant="ghost" size="sm" className="h-6 text-xs gap-1" onClick={addInputVar}>
+                    <Plus className="h-3 w-3" /> 添加
+                  </Button>
                 </div>
-                <Separator />
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm">禁用节点</p>
-                    <p className="text-xs text-muted-foreground">跳过此节点将不被执行</p>
+                {(data.input_vars || []).map((v: InputVar, i: number) => (
+                  <div key={i} className="p-2 rounded-md bg-slate-800/50 border border-slate-700/50 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <Input
+                        value={v.name}
+                        onChange={(e) => updateInputVar(i, 'name', e.target.value)}
+                        className="h-7 text-xs bg-slate-900 border-slate-700 flex-1"
+                        placeholder="变量名"
+                      />
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7 text-red-400 hover:text-red-300 hover:bg-red-500/10"
+                        onClick={() => removeInputVar(i)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </Button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Select value={v.type} onValueChange={(val) => updateInputVar(i, 'type', val)}>
+                        <SelectTrigger className="h-7 text-xs bg-slate-900 border-slate-700 flex-1">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="string">string</SelectItem>
+                          <SelectItem value="number">number</SelectItem>
+                          <SelectItem value="boolean">boolean</SelectItem>
+                          <SelectItem value="object">object</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Switch
+                        checked={v.required}
+                        onCheckedChange={(c) => updateInputVar(i, 'required', c)}
+                        className="scale-75 data-[state=checked]:bg-blue-500"
+                      />
+                      <span className="text-xs text-slate-400">必填</span>
+                    </div>
+                    <div>
+                      <Input
+                        value={String(v.default_value ?? '')}
+                        onChange={(e) => updateInputVar(i, 'default_value', e.target.value)}
+                        className="h-7 text-xs bg-slate-900 border-slate-700"
+                        placeholder="默认值"
+                      />
+                    </div>
                   </div>
-                  <Switch
-                    checked={!!node.data.disabled}
-                    onCheckedChange={handleToggleDisabled}
+                ))}
+              </div>
+            )}
+
+            {/* End: 输出表达式 */}
+            {nodeType === 'end' && (
+              <div className="space-y-3">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">输出表达式</Label>
+                  <Textarea
+                    value={data.output_expr || ''}
+                    onChange={(e) => updateNodeData(node.id, { output_expr: e.target.value })}
+                    className="h-20 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                    placeholder="{{node_id.field}}"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">使用 {'{{'}node_id.field{'}}'} 引用节点输出</p>
+                </div>
+              </div>
+            )}
+
+            {/* LLM 节点 */}
+            {nodeType === 'llm' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">模型别名</Label>
+                  <Select value={data.model_alias || ''} onValueChange={(v) => updateNodeData(node.id, { model_alias: v })}>
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="default-model">default-model</SelectItem>
+                      <SelectItem value="fast-model">fast-model</SelectItem>
+                      <SelectItem value="coding-model">coding-model</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">提示词</Label>
+                  <Textarea
+                    value={data.prompt || ''}
+                    onChange={(e) => updateNodeData(node.id, { prompt: e.target.value })}
+                    className="h-32 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                    placeholder="你是一个有用的助手..."
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">支持 {'{{'}node_id.field{'}}'} 变量引用</p>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs font-medium text-slate-300">温度</Label>
+                    <span className="text-xs text-slate-400 font-mono">{data.temperature ?? 0.7}</span>
+                  </div>
+                  <Slider
+                    value={[data.temperature ?? 0.7]}
+                    min={0}
+                    max={2}
+                    step={0.1}
+                    onValueChange={([v]) => updateNodeData(node.id, { temperature: v })}
+                    className="mt-2"
                   />
                 </div>
-                <Separator />
-                <div className="space-y-2">
-                  <p className="text-sm font-medium">节点操作</p>
-                  <div className="flex gap-2">
-                    <Button variant="outline" size="sm" className="flex-1" onClick={handleDuplicate}>
-                      <Copy className="h-3.5 w-3.5 mr-1.5" />
-                      复制
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="flex-1 text-red-400"
-                      onClick={handleDelete}
-                    >
-                      <Trash2 className="h-3.5 w-3.5 mr-1.5" />
-                      删除
-                    </Button>
+              </div>
+            )}
+
+            {/* Tool 节点 */}
+            {nodeType === 'tool' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">MCP 工具</Label>
+                  <Select value={data.tool_id || ''} onValueChange={(v) => updateNodeData(node.id, { tool_id: v })}>
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="database_query">database_query</SelectItem>
+                      <SelectItem value="web_search">web_search</SelectItem>
+                      <SelectItem value="file_read">file_read</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">参数映射</Label>
+                  <div className="mt-1.5 space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] text-slate-500 w-24 truncate">参数名</span>
+                      <span className="text-[10px] text-slate-500 flex-1">值 / 表达式</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Input className="h-7 text-xs bg-slate-800 border-slate-700 w-24" defaultValue="query" readOnly />
+                      <Input
+                        className="h-7 text-xs font-mono bg-slate-800 border-slate-700 flex-1"
+                        placeholder="{{start_1.query}}"
+                        value={(data.param_mapping?.query as string) || ''}
+                        onChange={(e) =>
+                          updateNodeData(node.id, {
+                            param_mapping: { ...(data.param_mapping || {}), query: e.target.value },
+                          })
+                        }
+                      />
+                    </div>
                   </div>
+                  <Button variant="ghost" size="sm" className="h-6 text-xs gap-1 mt-2 w-full">
+                    <Plus className="h-3 w-3" /> 添加参数映射
+                  </Button>
                 </div>
               </div>
-            </TabsContent>
+            )}
 
-            <TabsContent value="remark" className="m-0">
-              <div className="space-y-2">
-                <Label>节点备注</Label>
-                <Textarea
-                  placeholder="添加节点说明或备注信息..."
-                  value={node.data.remark || ''}
-                  onChange={(e) => updateNodeData(node.id, { remark: e.target.value })}
-                  className="min-h-[200px] resize-none"
-                />
+            {/* Skill 节点 */}
+            {nodeType === 'skill' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">技能 ID</Label>
+                  <Select value={data.skill_id || ''} onValueChange={(v) => updateNodeData(node.id, { skill_id: v })}>
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="code-review">code-review</SelectItem>
+                      <SelectItem value="data-analyst">data-analyst</SelectItem>
+                      <SelectItem value="doc-translator">doc-translator</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">优先级</Label>
+                  <Input
+                    type="number"
+                    value={data.skill_priority ?? 10}
+                    onChange={(e) => updateNodeData(node.id, { skill_priority: Number(e.target.value) })}
+                    className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">数字越大优先级越高</p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">注入位置</Label>
+                  <Select
+                    value={data.skill_inject_position || 'prefix'}
+                    onValueChange={(v: 'prefix' | 'suffix') => updateNodeData(node.id, { skill_inject_position: v })}
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="prefix">前缀（系统提示词前）</SelectItem>
+                      <SelectItem value="suffix">后缀（系统提示词后）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
-            </TabsContent>
-          </div>
-        </Tabs>
-      </div>
-    </Card>
-  );
-}
+            )}
 
-function StartNodeConfig({ node, updateNodeData }: { node: { id: string; data: { input_vars?: InputVar[] } }; updateNodeData: (id: string, data: Partial<{ input_vars?: InputVar[] }>) => void }) {
-  const vars = node.data.input_vars || [];
+            {/* Condition 条件节点 */}
+            {nodeType === 'condition' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">分支类型</Label>
+                  <Select
+                    value={data.condition_type || 'if_else'}
+                    onValueChange={(v: 'if_else' | 'switch') => updateNodeData(node.id, { condition_type: v })}
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="if_else">If / Else（双分支）</SelectItem>
+                      <SelectItem value="switch">Switch（多分支）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
 
-  const addVar = () => {
-    updateNodeData(node.id, {
-      input_vars: [...vars, { name: '', type: 'string', required: true, default_value: '' }],
-    });
-  };
+                {data.condition_type === 'if_else' ? (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">条件表达式</Label>
+                    <Textarea
+                      value={data.condition_expression || ''}
+                      onChange={(e) => updateNodeData(node.id, { condition_expression: e.target.value })}
+                      className="h-20 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                      placeholder={'{{start_1.query}} == "yes"'}
+                    />
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      支持 == != {'>>'} {'<<'} {'>>='} {'<<='} && 等运算符
+                    </p>
+                    <div className="mt-3 flex gap-2">
+                      <Badge className="bg-emerald-500/20 text-emerald-400 border-emerald-500/30">是 → true</Badge>
+                      <Badge className="bg-red-500/20 text-red-400 border-red-500/30">否 → false</Badge>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <Label className="text-xs font-medium text-slate-300">分支变量</Label>
+                    </div>
+                    <Input
+                      value={data.condition_variable || ''}
+                      onChange={(e) => updateNodeData(node.id, { condition_variable: e.target.value })}
+                      className="h-8 text-xs font-mono bg-slate-800 border-slate-700"
+                      placeholder="{{node.field}}"
+                    />
+                    <div className="flex items-center justify-between pt-2">
+                      <Label className="text-xs font-medium text-slate-300">分支列表</Label>
+                      <Button variant="ghost" size="sm" className="h-6 text-xs gap-1" onClick={addSwitchCase}>
+                        <Plus className="h-3 w-3" /> 添加
+                      </Button>
+                    </div>
+                    {(data.switch_cases || []).map((sc: SwitchCase, i: number) => (
+                      <div key={sc.id} className="p-2 rounded-md bg-slate-800/50 border border-slate-700/50 space-y-1.5">
+                        <div className="flex items-center gap-2">
+                          <Input
+                            value={sc.label}
+                            onChange={(e) => updateSwitchCase(i, 'label', e.target.value)}
+                            className="h-7 text-xs bg-slate-900 border-slate-700 flex-1"
+                            placeholder="分支名"
+                          />
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-red-400 hover:text-red-300 hover:bg-red-500/10"
+                            onClick={() => removeSwitchCase(i)}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </div>
+                        <Input
+                          value={sc.value}
+                          onChange={(e) => updateSwitchCase(i, 'value', e.target.value)}
+                          className="h-7 text-xs font-mono bg-slate-900 border-slate-700"
+                          placeholder="匹配值"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
-  const updateVar = (idx: number, field: keyof InputVar, value: unknown) => {
-    const newVars = [...vars];
-    newVars[idx] = { ...newVars[idx], [field]: value };
-    updateNodeData(node.id, { input_vars: newVars });
-  };
+            {/* Loop 循环节点 */}
+            {nodeType === 'loop' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">循环类型</Label>
+                  <Select
+                    value={data.loop_type || 'count'}
+                    onValueChange={(v: 'count' | 'condition') => updateNodeData(node.id, { loop_type: v })}
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="count">按次数循环</SelectItem>
+                      <SelectItem value="condition">按条件循环</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
 
-  const removeVar = (idx: number) => {
-    updateNodeData(node.id, {
-      input_vars: vars.filter((_, i) => i !== idx),
-    });
-  };
+                {data.loop_type === 'count' ? (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">循环次数</Label>
+                    <Input
+                      type="number"
+                      value={data.loop_count ?? 3}
+                      onChange={(e) => updateNodeData(node.id, { loop_count: Number(e.target.value) })}
+                      className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5"
+                      min={1}
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">循环条件</Label>
+                    <Textarea
+                      value={data.loop_condition || ''}
+                      onChange={(e) => updateNodeData(node.id, { loop_condition: e.target.value })}
+                      className="h-16 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                      placeholder="{{loop.output.count}} < 10"
+                    />
+                  </div>
+                )}
 
-  return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between">
-        <Label>输入变量</Label>
-        <Button variant="outline" size="sm" onClick={addVar}>
-          <Plus className="h-3 w-3 mr-1" />
-          添加
-        </Button>
-      </div>
-      <div className="space-y-2">
-        {vars.map((v, idx) => (
-          <div key={idx} className="p-3 rounded-lg border bg-muted/30 space-y-2">
-            <div className="flex items-center gap-2">
-              <Input
-                placeholder="变量名"
-                value={v.name}
-                onChange={(e) => updateVar(idx, 'name', e.target.value)}
-                className="flex-1 h-8 text-sm"
-              />
-              <select
-                className="h-8 px-2 rounded-md border border-input bg-transparent text-sm"
-                value={v.type}
-                onChange={(e) => updateVar(idx, 'type', e.target.value)}
-              >
-                <option value="string">string</option>
-                <option value="number">number</option>
-                <option value="boolean">boolean</option>
-                <option value="object">object</option>
-              </select>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">跳出条件（可选）</Label>
+                  <Textarea
+                    value={data.loop_break_condition || ''}
+                    onChange={(e) => updateNodeData(node.id, { loop_break_condition: e.target.value })}
+                    className="h-16 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                    placeholder="{{current.output.should_break}} == true"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Human 人工审批节点 */}
+            {nodeType === 'human' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">审批消息</Label>
+                  <Textarea
+                    value={data.approval_message || ''}
+                    onChange={(e) => updateNodeData(node.id, { approval_message: e.target.value })}
+                    className="h-20 text-xs bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                    placeholder="请审批此操作..."
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">超时时间（秒）</Label>
+                  <Input
+                    type="number"
+                    value={data.approval_timeout ?? 3600}
+                    onChange={(e) => updateNodeData(node.id, { approval_timeout: Number(e.target.value) })}
+                    className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5"
+                    min={60}
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">超时处理</Label>
+                  <Select
+                    value={data.approval_timeout_action || 'suspend'}
+                    onValueChange={(v: 'reject' | 'continue' | 'suspend') =>
+                      updateNodeData(node.id, { approval_timeout_action: v })
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="reject">拒绝并终止</SelectItem>
+                      <SelectItem value="continue">自动批准继续</SelectItem>
+                      <SelectItem value="suspend">挂起等待</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            )}
+
+            {/* Code 代码节点 */}
+            {nodeType === 'code' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">编程语言</Label>
+                  <Select
+                    value={data.code_language || 'javascript'}
+                    onValueChange={(v: 'python' | 'javascript') =>
+                      updateNodeData(node.id, { code_language: v })
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="javascript">JavaScript</SelectItem>
+                      <SelectItem value="python">Python</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">代码内容</Label>
+                  <Textarea
+                    value={data.code_content || ''}
+                    onChange={(e) => updateNodeData(node.id, { code_content: e.target.value })}
+                    className="h-48 text-xs font-mono bg-slate-950 border-slate-700 mt-1.5 resize-none leading-relaxed"
+                    placeholder="// 编写代码..."
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    使用 <code className="bg-slate-800 px-1 rounded">input</code> 获取输入，<code className="bg-slate-800 px-1 rounded">return</code> 返回输出
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Subgraph 子图节点 */}
+            {nodeType === 'subgraph' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">子图 ID</Label>
+                  <Input
+                    value={data.subgraph_id || ''}
+                    onChange={(e) => updateNodeData(node.id, { subgraph_id: e.target.value })}
+                    className="h-8 text-sm font-mono bg-slate-800 border-slate-700 mt-1.5"
+                    placeholder="subgraph_xxx"
+                  />
+                </div>
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-medium text-slate-300">折叠显示</Label>
+                  <Switch
+                    checked={data.subgraph_collapsed || false}
+                    onCheckedChange={(c) => updateNodeData(node.id, { subgraph_collapsed: c })}
+                    className="scale-90"
+                  />
+                </div>
+                <Button variant="outline" size="sm" className="w-full text-xs">
+                  编辑子图内容
+                </Button>
+                <div className="text-xs text-slate-500 bg-slate-800/50 p-2 rounded">
+                  <p>子图节点数: {data.subgraph_nodes?.length || 0}</p>
+                  <p>子图边数: {data.subgraph_edges?.length || 0}</p>
+                </div>
+              </div>
+            )}
+          </TabsContent>
+
+          {/* ========== 设置 Tab ========== */}
+          <TabsContent value="settings" className="p-3 space-y-4 m-0">
+            {/* 错误处理策略 */}
+            {nodeType !== 'start' && nodeType !== 'end' && (
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <Shield className="h-4 w-4 text-slate-400" />
+                  <Label className="text-xs font-medium text-slate-300">错误处理策略</Label>
+                </div>
+                <Select
+                  value={data.error_strategy || 'abort'}
+                  onValueChange={(v: ErrorStrategy) => updateNodeData(node.id, { error_strategy: v })}
+                >
+                  <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="abort">中止（立即停止）</SelectItem>
+                    <SelectItem value="retry">重试</SelectItem>
+                    <SelectItem value="fallback">使用默认值</SelectItem>
+                    <SelectItem value="fail_branch">错误分支</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                {data.error_strategy === 'retry' && (
+                  <div className="space-y-2 pl-2 border-l-2 border-slate-700">
+                    <div>
+                      <Label className="text-[11px] text-slate-400">最大重试次数</Label>
+                      <Input
+                        type="number"
+                        value={data.error_retry_count ?? 2}
+                        onChange={(e) => updateNodeData(node.id, { error_retry_count: Number(e.target.value) })}
+                        className="h-7 text-xs bg-slate-800 border-slate-700 mt-1"
+                        min={0}
+                      />
+                    </div>
+                    <div>
+                      <Label className="text-[11px] text-slate-400">重试间隔 (ms)</Label>
+                      <Input
+                        type="number"
+                        value={data.error_retry_interval ?? 1000}
+                        onChange={(e) => updateNodeData(node.id, { error_retry_interval: Number(e.target.value) })}
+                        className="h-7 text-xs bg-slate-800 border-slate-700 mt-1"
+                        min={0}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {data.error_strategy === 'fallback' && (
+                  <div className="pl-2 border-l-2 border-slate-700">
+                    <Label className="text-[11px] text-slate-400">默认值</Label>
+                    <Input
+                      value={data.error_fallback_value || ''}
+                      onChange={(e) => updateNodeData(node.id, { error_fallback_value: e.target.value })}
+                      className="h-7 text-xs font-mono bg-slate-800 border-slate-700 mt-1"
+                      placeholder="fallback value"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <Separator />
+
+            {/* 节点操作 */}
+            <div className="space-y-2">
+              <Label className="text-xs font-medium text-slate-300">节点操作</Label>
+              <div className="grid grid-cols-2 gap-2">
+                <Button variant="outline" size="sm" className="text-xs gap-1" onClick={handleDuplicate}>
+                  <Copy className="h-3 w-3" /> 复制
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-xs gap-1"
+                  onClick={() => toggleNodeDisabled(node.id)}
+                >
+                  {data.disabled ? <Ban className="h-3 w-3" /> : <Ban className="h-3 w-3" />}
+                  {data.disabled ? '启用' : '禁用'}
+                </Button>
+              </div>
               <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 text-red-400"
-                onClick={() => removeVar(idx)}
+                variant="destructive"
+                size="sm"
+                className="w-full text-xs gap-1 mt-2"
+                onClick={handleDelete}
               >
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="h-3 w-3" /> 删除节点
               </Button>
             </div>
-            <div className="flex items-center gap-3">
-              <label className="flex items-center gap-1.5 text-xs">
-                <input type="checkbox" checked={v.required} onChange={(e) => updateVar(idx, 'required', e.target.checked)} />
-                必填
-              </label>
-              <Input
-                placeholder="默认值"
-                value={v.default_value || ''}
-                onChange={(e) => updateVar(idx, 'default_value', e.target.value)}
-                className="h-7 text-xs flex-1"
-              />
+
+            <Separator />
+
+            {/* 节点信息 */}
+            <div className="space-y-1.5 text-[10px] text-slate-500 font-mono bg-slate-800/30 p-2 rounded">
+              <p>ID: {node.id}</p>
+              <p>类型: {nodeType}</p>
+              <p>位置: ({Math.round(node.position.x)}, {Math.round(node.position.y)})</p>
+              {data._duration_ms && <p>耗时: {data._duration_ms}ms</p>}
             </div>
-          </div>
-        ))}
-        {vars.length === 0 && (
-          <div className="text-center py-4 text-sm text-muted-foreground">
-          暂无变量，点击上方添加
-          </div>
-        )}
-      </div>
-      <p className="text-xs text-muted-foreground">
-        变量引用方式: <code className="font-mono">{'{{node_id.field}}'}</code>
-      </p>
-    </div>
-  );
-}
+          </TabsContent>
 
-function EndNodeConfig({ node, updateNodeData }: { node: { id: string; data: { output_expr?: string } }; updateNodeData: (id: string, data: Partial<{ output_expr?: string }>) => void }) {
-  return (
-    <div className="space-y-3">
-      <div className="space-y-2">
-        <Label>输出表达式</Label>
-        <Textarea
-          placeholder="{{llm_1.output}}"
-          value={node.data.output_expr || ''}
-          onChange={(e) => updateNodeData(node.id, { output_expr: e.target.value })}
-          className="min-h-[100px resize-none font-mono text-sm"
-        />
-      </div>
-      <p className="text-xs text-muted-foreground">
-        使用 {'{{node_id.field}}'} 语法引用其他节点的输出
-      </p>
-    </div>
-  );
-}
-
-function LLMNodeConfig({ node, updateNodeData }: { node: { id: string; data: { model_alias?: string; skill_id?: string; prompt?: string; temperature?: number } }; updateNodeData: (id: string, data: Partial<{ model_alias?: string; skill_id?: string; prompt?: string; temperature?: number }>) => void }) {
-  return (
-    <div className="space-y-4">
-      <div className="space-y-2">
-        <Label>模型别名</Label>
-        <Select
-          value={node.data.model_alias || 'default-model'}
-          onValueChange={(v) => updateNodeData(node.id, { model_alias: v })}
-        >
-          <SelectTrigger>
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="default-model">default-model</SelectItem>
-            <SelectItem value="fast-model">fast-model</SelectItem>
-            <SelectItem value="coding-model">coding-model</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
-
-      <div className="space-y-2">
-        <Label>关联技能</Label>
-        <Select
-          value={node.data.skill_id || ''}
-          onValueChange={(v) => updateNodeData(node.id, { skill_id: v })}
-        >
-          <SelectTrigger>
-            <SelectValue placeholder="选择技能（可选）" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="">无</SelectItem>
-            <SelectItem value="skill-001">code-review</SelectItem>
-            <SelectItem value="skill-002">data-analysis</SelectItem>
-            <SelectItem value="skill-003">customer-service</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
-
-      <div className="space-y-2">
-        <div className="flex items-center justify-between">
-          <Label>温度 (Temperature)</Label>
-          <span className="text-sm font-mono">{node.data.temperature ?? 0.7}</span>
+          {/* ========== 备注 Tab ========== */}
+          <TabsContent value="remark" className="p-3 m-0">
+            <Label className="text-xs font-medium text-slate-300">备注</Label>
+            <Textarea
+              value={data.remark || ''}
+              onChange={(e) => updateNodeData(node.id, { remark: e.target.value })}
+              className="h-40 text-xs bg-slate-800 border-slate-700 mt-1.5 resize-none"
+              placeholder="添加节点备注说明..."
+            />
+          </TabsContent>
         </div>
-        <Slider
-          value={[(node.data.temperature ?? 0.7) * 100]}
-          min={0}
-          max={200}
-          step={10}
-          onValueChange={([v]) => updateNodeData(node.id, { temperature: v / 100 })}
-        />
-        <div className="flex justify-between text-xs text-muted-foreground">
-          <span>精确</span>
-          <span>创意</span>
-        </div>
-      </div>
-
-      <div className="space-y-2">
-        <Label>提示词</Label>
-        <Textarea
-          placeholder="你是一个有用的助手..."
-          value={node.data.prompt || ''}
-          onChange={(e) => updateNodeData(node.id, { prompt: e.target.value })}
-          className="min-h-[120px] resize-none font-mono text-sm"
-        />
-        <p className="text-xs text-muted-foreground">
-          支持变量引用: {'{{start_1.query}}'}、{'{{sys.query}}'}
-        </p>
-      </div>
-    </div>
-  );
-}
-
-function ToolNodeConfig({ node, updateNodeData }: { node: { id: string; data: { tool_id?: string; param_mapping?: Record<string, string> } }; updateNodeData: (id: string, data: Partial<{ tool_id?: string; param_mapping?: Record<string, string> }>) => void }) {
-  const mapping = node.data.param_mapping || {};
-
-  // 模拟工具参数
-  const toolParams = [
-    { name: 'query', type: 'string', required: true },
-    { name: 'database', type: 'string', required: false },
-  ];
-
-  return (
-    <div className="space-y-4">
-      <div className="space-y-2">
-        <Label>选择工具</Label>
-        <Select
-          value={node.data.tool_id || ''}
-          onValueChange={(v) => updateNodeData(node.id, { tool_id: v })}
-        >
-          <SelectTrigger>
-            <SelectValue placeholder="选择 MCP 工具" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="tool-001">database_query</SelectItem>
-            <SelectItem value="tool-002">web_search</SelectItem>
-            <SelectItem value="tool-003">file_read</SelectItem>
-            <SelectItem value="tool-005">calculator</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
-
-      {node.data.tool_id && (
-        <div className="space-y-2">
-          <Label>参数映射</Label>
-          <div className="space-y-2">
-            {toolParams.map((param) => (
-            <div key={param.name} className="flex items-center gap-2">
-              <span className="text-xs font-mono w-24 truncate" title={param.name}>
-                {param.name}
-              </span>
-              <Badge variant="outline" className="text-xs h-6">
-                {param.type}
-              </Badge>
-              <Input
-                placeholder="{{node.field}}"
-                value={mapping[param.name] || ''}
-                onChange={(e) =>
-                  updateNodeData(node.id, {
-                    param_mapping: { ...mapping, [param.name]: e.target.value },
-                  })
-                }
-                className="flex-1 h-8 text-xs font-mono"
-              />
-            </div>
-          ))}
-          </div>
-          <p className="text-xs text-muted-foreground">
-            使用 {'{{node_id.field}}'} 引用其他节点输出
-          </p>
-        </div>
-      )}
+      </Tabs>
     </div>
   );
 }
