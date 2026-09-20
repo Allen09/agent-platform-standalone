@@ -1,4 +1,8 @@
-# 项目上下文
+# 智能体归一管理平台 - AGENTS.md
+
+## 项目概览
+
+**智能体归一管理平台 (Agent Unified Management Platform)** 是一个企业级 AI 智能体管理系统，提供模型管理、技能管理、MCP 工具管理、Workflow 编排和对话能力的一站式平台。
 
 ### 版本技术栈
 
@@ -7,59 +11,216 @@
 - **Language**: TypeScript 5
 - **UI 组件**: shadcn/ui (基于 Radix UI)
 - **Styling**: Tailwind CSS 4
+- **状态管理**: Zustand
+- **流程图**: React Flow
+- **图标**: Lucide React
+- **Markdown**: @uiw/react-md-editor + react-markdown
+
+### 设计风格
+
+- **主题**: 深色科技风格（深空蓝灰底色 + 蓝紫色主色调）
+- **布局**: 左侧导航 + 顶部栏 + 主内容区的经典中后台布局
+- **细节**: 毛玻璃效果、渐变点缀、精致的微交互
 
 ## 目录结构
 
 ```
-├── public/                 # 静态资源
-├── scripts/                # 构建与启动脚本
-│   ├── build.sh            # 构建脚本
-│   ├── dev.sh              # 开发环境启动脚本
-│   ├── prepare.sh          # 预处理脚本
-│   └── start.sh            # 生产环境启动脚本
-├── src/
-│   ├── app/                # 页面路由与布局
-│   ├── components/ui/      # Shadcn UI 组件库
-│   ├── hooks/              # 自定义 Hooks
-│   ├── lib/                # 工具库
-│   │   └── utils.ts        # 通用工具函数 (cn)
-│   └── server.ts           # 自定义服务端入口
-├── next.config.ts          # Next.js 配置
-├── package.json            # 项目依赖管理
-└── tsconfig.json           # TypeScript 配置
+src/
+├── app/
+│   ├── layout.tsx                # 根布局（侧边栏+顶栏）
+│   ├── page.tsx                  # 首页/工作台概览
+│   ├── globals.css               # 全局样式 + Tailwind 配置
+│   │
+│   ├── models/                   # === 模型管理模块 ===
+│   │   ├── page.tsx              # 模型列表页
+│   │   ├── model-edit-dialog.tsx # 模型新增/编辑模态框
+│   │   ├── alias-manager.tsx     # 模型别名管理
+│   │   └── virtual-key-manager.tsx # 虚拟密钥管理
+│   │
+│   ├── skills/                   # === 技能管理模块 ===
+│   │   ├── page.tsx              # 技能列表页
+│   │   └── [id]/page.tsx         # 技能编辑页（Markdown+frontmatter）
+│   │
+│   ├── tools/                    # === MCP 工具管理模块 ===
+│   │   ├── page.tsx              # 工具列表+详情+调试
+│   │   ├── tool-debug-panel.tsx  # 工具调试面板
+│   │   └── connection-manager.tsx # MCP 连接管理
+│   │
+│   ├── workflow/                 # === Workflow 编排模块 ===
+│   │   ├── page.tsx              # 画布页面
+│   │   ├── workflow-canvas.tsx   # 画布主体（React Flow）
+│   │   ├── workflow-store.tsx    # 画布状态管理 (Zustand)
+│   │   ├── custom-node.tsx       # 自定义节点组件
+│   │   ├── node-palette.tsx      # 左侧节点库面板
+│   │   └── config-panel.tsx      # 右侧节点配置面板
+│   │
+│   ├── chat/                     # === 对话界面模块 ===
+│   │   ├── page.tsx              # 对话主页面
+│   │   ├── chat-sidebar.tsx      # 历史会话侧边栏
+│   │   ├── chat-main.tsx         # 消息列表+输入区
+│   │   └── chat-store.ts         # 对话状态管理
+│   │
+│   ├── system/                   # === 系统设置模块 ===
+│   │   └── page.tsx              # Agent配置/用户管理/系统设置
+│   │
+│   └── api/v1/                   # === REST API 桩接口 ===
+│       ├── models/               # 模型管理 API
+│       │   ├── route.ts          # GET（列表/分页/搜索）+ POST（新增）
+│       │   ├── mock-data.ts      # 模拟数据
+│       │   └── [id]/
+│       │       ├── route.ts      # GET/PUT/DELETE
+│       │       └── test/route.ts # POST 测试连接
+│       ├── model-aliases/        # 模型别名 API
+│       │   ├── route.ts          # GET + POST
+│       │   ├── mock-data.ts
+│       │   └── [id]/route.ts     # GET/PUT/DELETE
+│       ├── virtual-keys/         # 虚拟密钥 API
+│       │   ├── route.ts          # GET + POST
+│       │   └── mock-data.ts
+│       ├── skills/               # 技能管理 API
+│       │   ├── route.ts          # GET（分页/搜索/筛选）+ POST
+│       │   ├── mock-data.ts
+│       │   └── [id]/route.ts     # GET/PUT/DELETE
+│       └── mcp/                  # MCP 工具 API
+│           ├── mock-data.ts      # 工具+连接 模拟数据
+│           ├── tools/
+│           │   ├── route.ts      # GET 列表
+│           │   └── [id]/route.ts # GET 详情 + POST 执行
+│           └── connections/
+│               ├── route.ts      # GET 列表 + POST 新增
+│               └── [id]/reconnect/route.ts # POST 重连
+│
+├── components/
+│   ├── layout/                   # 布局组件
+│   │   ├── app-sidebar.tsx       # 左侧主导航栏
+│   │   └── top-bar.tsx           # 顶部工具栏
+│   └── ui/                       # shadcn/ui 组件库
+│
+├── lib/
+│   ├── types.ts                  # 全局类型定义
+│   ├── api.ts                    # API 客户端封装
+│   └── utils.ts                  # 通用工具函数 (cn 等)
+│
+└── hooks/                        # 自定义 Hooks
 ```
 
-- 项目文件（如 app 目录、pages 目录、components 等）默认初始化到 `src/` 目录下。
+## 模块功能说明
 
-## 包管理规范
+### 1. 模型管理 (Model Gateway)
+- **列表页**: 名称/Provider/Model Name/状态/今日调用量/今日成本；支持搜索、筛选、排序、分页
+- **新增/编辑**: 完整模型配置（Provider、API Base/Key、超时、重试、退避算法、token 价格）
+- **密钥安全**: 加密存储，界面仅显示后四位
+- **测试连接**: 一键测试模型连通性并反馈延迟
+- **模型别名**: 别名绑定多个物理模型，支持权重/优先级配置
+- **虚拟密钥**: 绑定用户/团队，月度预算上限，使用统计
 
-**仅允许使用 pnpm** 作为包管理器，**严禁使用 npm 或 yarn**。
-**常用命令**：
-- 安装依赖：`pnpm add <package>`
-- 安装开发依赖：`pnpm add -D <package>`
-- 安装所有依赖：`pnpm install`
-- 移除依赖：`pnpm remove <package>`
+### 2. 技能管理 (Skills)
+- **列表页**: name/description/version/category/tags/状态/最后修改时间；分页、模糊搜索、多维度筛选
+- **编辑页**: Markdown 编辑器（左编辑右预览）+ YAML frontmatter 可视化表单
+- **表单校验**: name 必填、小写字母数字连字符 3-50 位；description 10-500 字
+- **状态管理**: Draft（草稿，不可被引用）/ Published（已发布，可引用）
+- **版本管理**: SemVer 版本号，版本历史，支持回滚
+
+### 3. MCP 工具管理
+- **工具列表**: 名称/描述/参数数量/来源服务/可见性/状态；搜索筛选
+- **工具详情**: inputSchema 参数定义、今日调用量/成功率/平均耗时
+- **启用/禁用**: 一键切换工具状态
+- **调试面板**: 根据 schema 动态生成表单，执行并展示返回结果
+- **连接管理**: MCP Client 连接外部服务器（STDIO/SSE/Streamable HTTP）
+- **连接状态**: 已连接/断开/错误，支持手动重连
+
+### 4. Workflow 编排画布
+- **可视化画布**: 基于 React Flow，节点拖拽、连线、删除
+- **交互**: Ctrl+滚轮缩放、空格+拖拽平移、选中节点可删除
+- **节点类型**: Start（输入变量）、End（输出）、LLM（模型+技能+提示词）、Tool（MCP工具+参数映射）
+- **配置面板**: 右侧三 Tab（参数/设置/备注）
+- **节点操作**: 复制/粘贴/删除/禁用/重命名
+- **变量引用**: `{{node_id.field}}`、`{{sys.query}}`、`{{env.VAR}}` 语法
+- **图校验**: 节点ID唯一、恰一个Start、至少一个End、边引用有效
+- **模拟执行**: 按拓扑排序依次执行节点，高亮状态，输出执行日志
+
+### 5. 对话界面
+- **流式聊天**: 打字机效果的流式回复（模拟）
+- **工具调用卡片**: 展示工具名称、参数、执行状态、返回结果
+- **历史会话**: 侧边栏展示，支持新建/重命名/删除
+- **Agent 配置**: 模型别名 + 技能列表 + 工具列表 + 系统提示词
+
+### 6. 系统设置
+- **Agent 配置**: 默认对话 Agent 的完整配置
+- **用户管理**: RBAC 角色（管理员/编辑者/查看者）
+- **系统状态**: 统计信息、服务状态概览
+
+## API 规范
+
+### 统一响应格式
+```typescript
+interface ApiResponse<T = unknown> {
+  code: number;   // 0=成功, 非0=错误
+  msg: string;    // 消息
+  data: T;        // 数据
+}
+```
+
+### 分页响应格式
+```typescript
+interface PaginatedResponse<T> {
+  list: T[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+```
+
+### RESTful 接口列表
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/v1/models` | 模型列表（分页+搜索+筛选） |
+| POST | `/api/v1/models` | 新增模型 |
+| GET | `/api/v1/models/:id` | 模型详情 |
+| PUT | `/api/v1/models/:id` | 更新模型 |
+| DELETE | `/api/v1/models/:id` | 删除模型 |
+| POST | `/api/v1/models/:id/test` | 测试连接 |
+| GET | `/api/v1/model-aliases` | 模型别名列表 |
+| POST | `/api/v1/model-aliases` | 新增别名 |
+| GET | `/api/v1/virtual-keys` | 虚拟密钥列表 |
+| GET | `/api/v1/skills` | 技能列表（分页+搜索+筛选） |
+| GET | `/api/v1/skills/:id` | 技能详情 |
+| GET | `/api/v1/mcp/tools` | MCP 工具列表 |
+| GET | `/api/v1/mcp/tools/:id` | 工具详情 |
+| POST | `/api/v1/mcp/tools/:id` | 执行工具 |
+| GET | `/api/v1/mcp/connections` | MCP 连接列表 |
+| POST | `/api/v1/mcp/connections` | 新增连接 |
+| POST | `/api/v1/mcp/connections/:id/reconnect` | 手动重连 |
+
+## 构建与运行
+
+```bash
+# 安装依赖
+pnpm install
+
+# 开发模式
+pnpm run dev
+
+# 生产构建
+pnpm run build
+
+# 生产启动
+pnpm run start
+```
 
 ## 开发规范
 
-### 编码规范
+- **TypeScript**: strict 模式，禁止隐式 any，禁止 as any
+- **组件**: 默认使用 shadcn/ui 组件库
+- **状态管理**: 页面级状态用 Zustand，局部状态用 useState
+- **命名**: 文件名 kebab-case，组件名 PascalCase，变量 camelCase
+- **API 调用**: 统一使用 `@/lib/api.ts` 中的封装
+- **路径别名**: `@/` 指向 `src/` 目录
 
-- 默认按 TypeScript `strict` 心智写代码；优先复用当前作用域已声明的变量、函数、类型和导入，禁止引用未声明标识符或拼错变量名。
-- 禁止隐式 `any` 和 `as any`；函数参数、返回值、解构项、事件对象、`catch` 错误在使用前应有明确类型或先完成类型收窄，并清理未使用的变量和导入。
+## 关键技术点
 
-### next.config 配置规范
-
-- 配置的路径不要写死绝对路径，必须使用 path.resolve(__dirname, ...)、import.meta.dirname 或 process.cwd() 动态拼接。
-
-### Hydration 问题防范
-
-1. 严禁在 JSX 渲染逻辑中直接使用 typeof window、Date.now()、Math.random() 等动态数据。**必须使用 'use client' 并配合 useEffect + useState 确保动态内容仅在客户端挂载后渲染**；同时严禁非法 HTML 嵌套（如 <p> 嵌套 <div>）。
-2. **禁止使用 head 标签**，优先使用 metadata，详见文档：https://nextjs.org/docs/app/api-reference/functions/generate-metadata
-   1. 三方 CSS、字体等资源可在 `globals.css` 中顶部通过 `@import` 引入或使用 next/font
-   2. preload, preconnect, dns-prefetch 通过 ReactDOM 的 preload、preconnect、dns-prefetch 方法引入
-   3. json-ld 可阅读 https://nextjs.org/docs/app/guides/json-ld
-
-## UI 设计与组件规范 (UI & Styling Standards)
-
-- 模板默认预装核心组件库 `shadcn/ui`，位于`src/components/ui/`目录下
-- Next.js 项目**必须默认**采用 shadcn/ui 组件、风格和规范，**除非用户指定用其他的组件和规范。**
+1. **Hydration 安全**: 所有客户端组件使用 `'use client'` 指令
+2. **流式输出**: 对话模块采用模拟流式输出，真实接入后可替换为 SSE
+3. **桩实现**: 所有第三方集成（LiteLLM/FastMCP/LangGraph）均为可运行的桩实现，保留接口契约，方便后续替换为真实实现
+4. **类型安全**: 前后端共享类型定义，API 响应有明确类型

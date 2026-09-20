@@ -1,0 +1,222 @@
+import type { ModelConfig, ModelAlias, VirtualKey, ModelProvider } from '@/lib/types';
+
+// 模拟数据
+export const mockModels: ModelConfig[] = [
+  {
+    id: 'model-001',
+    name: 'GPT-4o',
+    provider: 'openai',
+    model_name: 'gpt-4o',
+    api_base: 'https://api.openai.com/v1',
+    api_key: '****sk-1234',
+    api_key_masked: true,
+    connect_timeout: 30000,
+    read_timeout: 60000,
+    max_retries: 3,
+    retry_interval: 1000,
+    backoff_algorithm: 'exponential',
+    input_price_per_million: 5.0,
+    output_price_per_million: 15.0,
+    enabled: true,
+    today_calls: 3520,
+    today_cost: 125.8,
+    created_at: '2024-01-15T10:00:00Z',
+    updated_at: '2024-03-20T14:30:00Z',
+  },
+  {
+    id: 'model-002',
+    name: 'GPT-4o Mini',
+    provider: 'openai',
+    model_name: 'gpt-4o-mini',
+    api_base: 'https://api.openai.com/v1',
+    api_key: '****sk-1234',
+    api_key_masked: true,
+    connect_timeout: 30000,
+    read_timeout: 60000,
+    max_retries: 3,
+    retry_interval: 1000,
+    backoff_algorithm: 'exponential',
+    input_price_per_million: 0.15,
+    output_price_per_million: 0.6,
+    enabled: true,
+    today_calls: 12450,
+    today_cost: 8.32,
+    created_at: '2024-02-10T08:00:00Z',
+    updated_at: '2024-03-18T09:15:00Z',
+  },
+  {
+    id: 'model-003',
+    name: 'Claude 3.5 Sonnet',
+    provider: 'anthropic',
+    model_name: 'claude-3-5-sonnet-20240620',
+    api_base: 'https://api.anthropic.com/v1',
+    api_key: '****ant-5678',
+    api_key_masked: true,
+    connect_timeout: 30000,
+    read_timeout: 120000,
+    max_retries: 2,
+    retry_interval: 2000,
+    backoff_algorithm: 'exponential',
+    input_price_per_million: 3.0,
+    output_price_per_million: 15.0,
+    enabled: true,
+    today_calls: 2180,
+    today_cost: 67.5,
+    created_at: '2024-01-20T11:00:00Z',
+    updated_at: '2024-03-15T16:45:00Z',
+  },
+  {
+    id: 'model-004',
+    name: 'Azure GPT-4',
+    provider: 'azure',
+    model_name: 'gpt-4-32k',
+    api_base: 'https://eastus.api.cognitive.microsoft.com',
+    api_key: '****azu-9012',
+    api_key_masked: true,
+    connect_timeout: 30000,
+    read_timeout: 60000,
+    max_retries: 3,
+    retry_interval: 1500,
+    backoff_algorithm: 'linear',
+    input_price_per_million: 6.0,
+    output_price_per_million: 18.0,
+    enabled: false,
+    today_calls: 0,
+    today_cost: 0,
+    created_at: '2024-02-05T13:00:00Z',
+    updated_at: '2024-02-28T10:00:00Z',
+  },
+  {
+    id: 'model-005',
+    name: 'Bedrock Claude',
+    provider: 'bedrock',
+    model_name: 'anthropic.claude-3-sonnet-20240229-v1:0',
+    api_base: 'https://bedrock-runtime.us-east-1.amazonaws.com',
+    api_key: '****bed-3456',
+    api_key_masked: true,
+    connect_timeout: 30000,
+    read_timeout: 60000,
+    max_retries: 2,
+    retry_interval: 1000,
+    backoff_algorithm: 'exponential',
+    input_price_per_million: 3.0,
+    output_price_per_million: 15.0,
+    enabled: true,
+    today_calls: 890,
+    today_cost: 24.1,
+    created_at: '2024-03-01T09:00:00Z',
+    updated_at: '2024-03-19T11:30:00Z',
+  },
+  {
+    id: 'model-006',
+    name: '私有部署 LLaMA 3',
+    provider: 'custom',
+    model_name: 'llama-3-70b-instruct',
+    api_base: 'https://llama.internal.example.com/v1',
+    api_key: '****cus-7890',
+    api_key_masked: true,
+    connect_timeout: 60000,
+    read_timeout: 120000,
+    max_retries: 1,
+    retry_interval: 3000,
+    backoff_algorithm: 'none',
+    input_price_per_million: 0.5,
+    output_price_per_million: 1.0,
+    enabled: true,
+    today_calls: 560,
+    today_cost: 2.15,
+    created_at: '2024-03-10T14:00:00Z',
+    updated_at: '2024-03-20T08:00:00Z',
+  },
+];
+
+export const mockAliases: ModelAlias[] = [
+  {
+    id: 'alias-001',
+    alias: 'default-model',
+    description: '默认模型，适用于通用对话场景',
+    models: [
+      { model_id: 'model-001', model_name: 'GPT-4o', weight: 70, priority: 1 },
+      { model_id: 'model-003', model_name: 'Claude 3.5 Sonnet', weight: 30, priority: 2 },
+    ],
+    created_at: '2024-01-16T10:00:00Z',
+  },
+  {
+    id: 'alias-002',
+    alias: 'fast-model',
+    description: '快速响应模型，用于简单任务',
+    models: [
+      { model_id: 'model-002', model_name: 'GPT-4o Mini', weight: 100, priority: 1 },
+    ],
+    created_at: '2024-02-12T08:00:00Z',
+  },
+  {
+    id: 'alias-003',
+    alias: 'coding-model',
+    description: '代码生成专用模型',
+    models: [
+      { model_id: 'model-001', model_name: 'GPT-4o', weight: 60, priority: 1 },
+      { model_id: 'model-003', model_name: 'Claude 3.5 Sonnet', weight: 40, priority: 2 },
+    ],
+    created_at: '2024-02-20T11:00:00Z',
+  },
+];
+
+export const mockVirtualKeys: VirtualKey[] = [
+  {
+    id: 'vk-001',
+    key: 'sk-proj-abc123def456ghi789',
+    name: '团队 A 生产密钥',
+    team_id: 'team-a',
+    monthly_budget: 5000,
+    used_budget: 3248.5,
+    call_count: 125430,
+    enabled: true,
+    created_at: '2024-01-15T10:00:00Z',
+    expires_at: '2024-12-31T23:59:59Z',
+  },
+  {
+    id: 'vk-002',
+    key: 'sk-proj-xyz987uvw654rts321',
+    name: '测试环境密钥',
+    user_id: 'user-001',
+    monthly_budget: 200,
+    used_budget: 45.2,
+    call_count: 3200,
+    enabled: true,
+    created_at: '2024-02-01T08:00:00Z',
+  },
+  {
+    id: 'vk-003',
+    key: 'sk-proj-mno456pqr789stu012',
+    name: '数据分析团队',
+    team_id: 'team-data',
+    monthly_budget: 2000,
+    used_budget: 1890.3,
+    call_count: 45600,
+    enabled: false,
+    created_at: '2024-02-15T13:00:00Z',
+  },
+];
+
+let nextModelId = 7;
+let nextAliasId = 4;
+let nextKeyId = 4;
+
+export function getNextModelId() {
+  return `model-${String(nextModelId++).padStart(3, '0')}`;
+}
+export function getNextAliasId() {
+  return `alias-${String(nextAliasId++).padStart(3, '0')}`;
+}
+export function getNextKeyId() {
+  return `vk-${String(nextKeyId++).padStart(3, '0')}`;
+}
+
+export const providerLabels: Record<ModelProvider, string> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  azure: 'Azure OpenAI',
+  bedrock: 'AWS Bedrock',
+  custom: '自定义',
+};
