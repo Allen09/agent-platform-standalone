@@ -129,7 +129,7 @@ export function VirtualKeyManager() {
                 </TableCell>
                 <TableCell>
                   <div className="flex items-center gap-2">
-                    <Switch checked={vk.enabled} />
+                    <Switch checked={vk.enabled} onCheckedChange={() => {}} />
                     <span className={`text-sm ${vk.enabled ? 'text-emerald-400' : 'text-muted-foreground'}`}>
                       {vk.enabled ? '启用' : '禁用'}
                     </span>

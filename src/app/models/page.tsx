@@ -162,7 +162,7 @@ export default function ModelsPage() {
         <Card className="border">
           <CardContent className="p-5 flex items-center gap-4">
             <div className="p-2.5 rounded-lg bg-emerald-500/10 text-emerald-400">
-              <Switch className="!scale-75" checked={true} />
+              <div className="w-5 h-5 rounded-full bg-emerald-500" />
             </div>
             <div>
               <p className="text-2xl font-bold">{stats.enabled}</p>

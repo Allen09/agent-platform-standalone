@@ -36,7 +36,7 @@ import { apiGet } from '@/lib/api';
 import type { Skill } from '@/lib/types';
 
 const categories = [
-  { id: '', name: '全部分类' },
+  { id: 'all', name: '全部分类' },
   { id: 'development', name: '开发' },
   { id: 'data', name: '数据' },
   { id: 'business', name: '业务' },
@@ -59,7 +59,7 @@ export default function SkillsPage() {
   const [page, setPage] = useState(1);
   const [pageSize] = useState(20);
   const [keyword, setKeyword] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
 
   const fetchSkills = useCallback(async () => {
@@ -71,7 +71,7 @@ export default function SkillsPage() {
           page,
           page_size: pageSize,
           keyword,
-          category: categoryFilter || undefined,
+          category: categoryFilter === 'all' ? undefined : categoryFilter,
           status: statusFilter === 'all' ? undefined : statusFilter,
         }
       );
