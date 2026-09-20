@@ -70,8 +70,8 @@ export default function ModelsPage() {
   const [models, setModels] = useState<ModelConfig[]>([]);
   const [loading, setLoading] = useState(false);
   const [keyword, setKeyword] = useState('');
-  const [providerFilter, setProviderFilter] = useState<string>('');
-  const [statusFilter, setStatusFilter] = useState<string>('');
+  const [providerFilter, setProviderFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState('created_at');
   const [sortOrder, setSortOrder] = useState('desc');
 
@@ -86,8 +86,8 @@ export default function ModelsPage() {
         '/models',
         {
           keyword,
-          provider: providerFilter,
-          status: statusFilter,
+          provider: providerFilter === 'all' ? undefined : providerFilter,
+          status: statusFilter === 'all' ? undefined : statusFilter,
           sort_by: sortBy,
           sort_order: sortOrder,
         }
@@ -248,7 +248,7 @@ export default function ModelsPage() {
                     <SelectValue placeholder="Provider" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="">全部 Provider</SelectItem>
+                    <SelectItem value="all">全部 Provider</SelectItem>
                     <SelectItem value="openai">OpenAI</SelectItem>
                     <SelectItem value="anthropic">Anthropic</SelectItem>
                     <SelectItem value="azure">Azure OpenAI</SelectItem>
@@ -261,7 +261,7 @@ export default function ModelsPage() {
                     <SelectValue placeholder="状态" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="">全部状态</SelectItem>
+                    <SelectItem value="all">全部状态</SelectItem>
                     <SelectItem value="enabled">已启用</SelectItem>
                     <SelectItem value="disabled">已禁用</SelectItem>
                   </SelectContent>

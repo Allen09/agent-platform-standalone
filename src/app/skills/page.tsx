@@ -60,7 +60,7 @@ export default function SkillsPage() {
   const [pageSize] = useState(20);
   const [keyword, setKeyword] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
 
   const fetchSkills = useCallback(async () => {
     setLoading(true);
@@ -71,8 +71,8 @@ export default function SkillsPage() {
           page,
           page_size: pageSize,
           keyword,
-          category: categoryFilter,
-          status: statusFilter,
+          category: categoryFilter || undefined,
+          status: statusFilter === 'all' ? undefined : statusFilter,
         }
       );
       if (res.code === 0) {
@@ -123,7 +123,7 @@ export default function SkillsPage() {
               <SelectValue placeholder="状态" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="">全部状态</SelectItem>
+              <SelectItem value="all">全部状态</SelectItem>
               <SelectItem value="draft">草稿</SelectItem>
               <SelectItem value="published">已发布</SelectItem>
             </SelectContent>

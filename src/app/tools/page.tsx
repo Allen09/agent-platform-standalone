@@ -52,9 +52,9 @@ export default function ToolsPage() {
   const [connections, setConnections] = useState<MCPConnection[]>([]);
   const [loading, setLoading] = useState(false);
   const [keyword, setKeyword] = useState('');
-  const [sourceFilter, setSourceFilter] = useState('');
-  const [visibilityFilter, setVisibilityFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
+  const [sourceFilter, setSourceFilter] = useState('all');
+  const [visibilityFilter, setVisibilityFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
   const [activeTab, setActiveTab] = useState('tools');
 
   const [debugTool, setDebugTool] = useState<MCPTool | null>(null);
@@ -65,9 +65,9 @@ export default function ToolsPage() {
     try {
       const res = await apiGet<MCPTool[]>('/mcp/tools', {
         keyword,
-        source: sourceFilter,
-        visibility: visibilityFilter,
-        status: statusFilter,
+        source: sourceFilter === 'all' ? undefined : sourceFilter,
+        visibility: visibilityFilter === 'all' ? undefined : visibilityFilter,
+        status: statusFilter === 'all' ? undefined : statusFilter,
       });
       if (res.code === 0) {
         setTools(res.data);
@@ -197,7 +197,7 @@ export default function ToolsPage() {
                     <SelectValue placeholder="来源服务" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="">全部服务</SelectItem>
+                    <SelectItem value="all">全部服务</SelectItem>
                     <SelectItem value="database-mcp">Database MCP</SelectItem>
                     <SelectItem value="search-mcp">Search MCP</SelectItem>
                     <SelectItem value="filesystem-mcp">Filesystem MCP</SelectItem>
@@ -211,7 +211,7 @@ export default function ToolsPage() {
                     <SelectValue placeholder="可见性" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="">全部</SelectItem>
+                    <SelectItem value="all">全部</SelectItem>
                     <SelectItem value="model_visible">模型可见</SelectItem>
                     <SelectItem value="ui_only">仅 UI</SelectItem>
                   </SelectContent>
@@ -221,7 +221,7 @@ export default function ToolsPage() {
                     <SelectValue placeholder="状态" />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="">全部状态</SelectItem>
+                    <SelectItem value="all">全部状态</SelectItem>
                     <SelectItem value="enabled">已启用</SelectItem>
                     <SelectItem value="disabled">已禁用</SelectItem>
                   </SelectContent>
