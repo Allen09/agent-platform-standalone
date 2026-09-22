@@ -361,8 +361,10 @@ export async function executeWorkflow(
 
   const path = getExecutionPath(graph);
   const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
-  // 执行上下文：{ input: {...}, nodeId: { output: ... } }
-  const context: Record<string, unknown> = { input: {} };
+  // 执行上下文：
+  //   - 顶层平铺 Start 输出的所有变量（如 input、query 等），供 {{input}} 直接引用
+  //   - 每个节点 id 对应其输出对象（如 { output: ... }），供 {{node_id.output}} 引用
+  const context: Record<string, unknown> = {};
   let lastOutput: unknown = null;
   let runStatus: 'success' | 'failed' = 'success';
   let errorMessage: string | undefined;
@@ -383,12 +385,28 @@ export async function executeWorkflow(
         nodeInput = triggerInput;
         const r = await executeStartNode(node, triggerInput);
         nodeOutput = r.output;
-        context.input = r.output;
+        // Start 输出 = 合并默认值后的运行入参对象
+        // 1) 平铺到 context 顶层，使 {{input}}、{{query}} 直接取值
+        // 2) 也存到节点命名空间下，使 {{start_1.query}} 也能取值
+        for (const [k, v] of Object.entries(r.output)) {
+          if (!(k in context)) {
+            context[k] = v;
+          }
+        }
         context[nodeId] = r.output;
       } else if (node.type === 'llm') {
-        nodeInput = { prompt: node.data.prompt, temperature: node.data.temperature, model_alias: node.data.model_alias };
+        const promptTpl = node.data.prompt || '';
+        const renderedPrompt = renderTemplate(promptTpl, context);
+        nodeInput = {
+          prompt_template: promptTpl,
+          prompt: renderedPrompt,
+          temperature: node.data.temperature,
+          model_alias: node.data.model_alias,
+        };
         const r = await executeLlmNode(node, context);
         nodeOutput = r.output;
+        // LLM 输出是 { output: "文本" }，节点命名空间直接存该对象
+        // 支持 {{llm-1.output}} 写法
         context[nodeId] = r.output;
       } else if (node.type === 'tool') {
         nodeInput = { tool_id: node.data.tool_id, param_mapping: node.data.param_mapping };

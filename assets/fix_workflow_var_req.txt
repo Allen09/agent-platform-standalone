@@ -1,0 +1,32 @@
+# 需求（二次修复）：Workflow 变量没有从 Start 传递到下游，导致 LLM 答非所问
+
+## 已确认的事实（用真实运行排查，不是猜测）
+对一条 Start → LLM(prompt=`请只回答结果，不要解释：{{input}}`) → End(output_expr=`{{llm-1.output}}`) 的工作流传入 `{"inputs":{"input":"3加4等于几"}}`，运行成功后查库：
+- `workflow_runs.trigger_input` = `{"input":"3加4等于几"}` ✅（入参已正确接收，input/inputs 兼容已生效）
+- start 节点：input=`{"input":"3加4等于几"}`，但 **output=`{}`（空）❌**
+- llm 节点：**input=`{}`（空）❌**，output=`你好！很高兴见到你…`（自我介绍，答非所问）
+- end 节点：input=`{}`，输出同 LLM。
+
+结论：**Start 节点没有把入参作为自己的 output 输出；变量替换的取值上下文里也没有这份入参**，所以 LLM prompt 中的 `{{input}}` 被替换成空字符串，模型收不到具体问题。
+
+## 必须修复的点
+1. **Start 节点输出**：执行 Start 时，output 必须等于"合并默认值后的运行入参对象"。本例应为 `{"input":"3加4等于几"}`，并写入 workflow_node_runs.output（不能再是 `{}`）。
+2. **变量替换上下文**：模板 `{{xxx}}` 的解析上下文必须包含：
+   - 运行入参 / Start 输出（使顶层的 `{{input}}`、以及 `{{start-1.input}}` 这类引用都能取到值）；
+   - 所有已执行节点的输出（`{{node_id.field}}`）。
+   请确认 LLM 节点真正发给网关前，prompt 已用该上下文替换；并把替换后用于调用的实际 messages/入参记录到该 LLM 节点的 workflow_node_runs.input（当前落库是 `{}`，无法核对）。
+3. 同理保证 End 的 output_expr、Tool 的 param_mapping 都能从同一份上下文取值。
+4. 响应体：run 接口返回的 data 里建议带上 trigger_input（当前响应 JSON 中该字段是 null，但库里其实有值），方便前端与排查。
+
+## 硬性验收（必须真实跑通，不要只靠静态检查）
+- 用上面那条工作流传入 `{"inputs":{"input":"3加4等于几"}}`：
+  - Start 节点 output 必须是 `{"input":"3加4等于几"}`；
+  - LLM 节点 input 落库应能看到替换后的 prompt（含"3加4等于几"）；
+  - final_output 必须是针对该问题的回答（内容包含数字 **7**），而**不能**是"你好/自我介绍/很高兴见到你"之类与问题无关的固定话术。
+- 再换一个问题（如"中国的首都是哪里"）回归，回答必须包含"北京"。
+- `next build`（或项目既有构建自检）通过。
+
+## 约束
+- 只修执行引擎的变量传递与 Start 输出，不要回退上次已完成的 input/inputs 兼容、模型别名下拉等改动。
+- 凭证走服务端 env；不造 mock/假数据；不影响其它模块。
+- 交付时说明：变量上下文如何构建、Start 输出为何此前为空、改动了哪些文件。

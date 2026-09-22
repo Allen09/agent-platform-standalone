@@ -30,6 +30,7 @@ export async function POST(
       {
         run_id: result.runId,
         status: result.status,
+        trigger_input: triggerInput,
         final_output: result.finalOutput,
         error_message: result.errorMessage,
         started_at: result.startedAt.toISOString(),
