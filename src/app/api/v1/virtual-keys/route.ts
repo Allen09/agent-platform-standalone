@@ -1,4 +1,4 @@
-import { queryDb, apiError, apiSuccess, fixNumericFields, paginatedResponse } from '@/lib/db';
+import { queryDb, apiError, apiSuccess, fixNumericFields } from '@/lib/db';
 import type { VirtualKey } from '@/lib/types';
 
 const VK_NUMERIC_FIELDS = ['monthly_budget', 'used_budget', 'call_count'];
@@ -20,14 +20,12 @@ function rowToVirtualKey(row: Record<string, unknown>): VirtualKey {
   };
 }
 
-// GET /api/v1/virtual-keys - 虚拟密钥列表
+// GET /api/v1/virtual-keys - 虚拟密钥列表（data 直接为数组，与 mcp/tools 风格一致）
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
     const keyword = searchParams.get('keyword') || '';
     const status = searchParams.get('status') || '';
-    const page = parseInt(searchParams.get('page') || '1');
-    const pageSize = parseInt(searchParams.get('page_size') || '20');
 
     const conditions: string[] = [];
     const params: unknown[] = [];
@@ -46,23 +44,14 @@ export async function GET(request: Request) {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    const countResult = await queryDb<{ count: string }>(
-      `SELECT COUNT(*) as count FROM virtual_keys ${whereClause}`,
-      params,
-    );
-    const total = parseInt(countResult.rows[0].count, 10);
-
-    const offset = (page - 1) * pageSize;
-    params.push(pageSize, offset);
-
-    const listResult = await queryDb(
-      `SELECT * FROM virtual_keys ${whereClause} ORDER BY created_at DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
+    const result = await queryDb(
+      `SELECT * FROM virtual_keys ${whereClause} ORDER BY created_at DESC`,
       params,
     );
 
-    const list = listResult.rows.map((row) => rowToVirtualKey(row as Record<string, unknown>));
+    const list = result.rows.map((row) => rowToVirtualKey(row as Record<string, unknown>));
 
-    return paginatedResponse(list, total, page, pageSize);
+    return apiSuccess(list);
   } catch (err) {
     console.error('[virtual-keys GET] error:', err);
     return apiError('获取虚拟密钥列表失败', 1, 500);
