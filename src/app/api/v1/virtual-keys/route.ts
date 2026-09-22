@@ -1,20 +1,22 @@
-import { NextResponse } from 'next/server';
-import { queryDb, apiError, apiSuccess } from '@/lib/db';
+import { queryDb, apiError, apiSuccess, fixNumericFields, paginatedResponse } from '@/lib/db';
 import type { VirtualKey } from '@/lib/types';
 
+const VK_NUMERIC_FIELDS = ['monthly_budget', 'used_budget', 'call_count'];
+
 function rowToVirtualKey(row: Record<string, unknown>): VirtualKey {
+  const r = fixNumericFields(row, VK_NUMERIC_FIELDS);
   return {
-    id: row.id as string,
-    key: (row.key as string) || '',
-    name: row.name as string,
-    team_id: (row.team_id as string) || '',
-    user_id: (row.user_id as string) || '',
-    monthly_budget: (row.monthly_budget as number) || 0,
-    used_budget: (row.used_budget as number) || 0,
-    call_count: (row.call_count as number) || 0,
-    enabled: row.enabled as boolean,
-    created_at: row.created_at ? new Date(row.created_at as string).toISOString() : '',
-    expires_at: row.expires_at ? new Date(row.expires_at as string).toISOString() : '',
+    id: r.id as string,
+    key: (r.key as string) || '',
+    name: r.name as string,
+    team_id: (r.team_id as string) || '',
+    user_id: (r.user_id as string) || '',
+    monthly_budget: (r.monthly_budget as number) || 0,
+    used_budget: (r.used_budget as number) || 0,
+    call_count: (r.call_count as number) || 0,
+    enabled: r.enabled as boolean,
+    created_at: r.created_at ? new Date(r.created_at as string).toISOString() : '',
+    expires_at: r.expires_at ? new Date(r.expires_at as string).toISOString() : '',
   };
 }
 
@@ -60,11 +62,7 @@ export async function GET(request: Request) {
 
     const list = listResult.rows.map((row) => rowToVirtualKey(row as Record<string, unknown>));
 
-    return NextResponse.json({
-      code: 0,
-      msg: 'success',
-      data: { list, total, page, page_size: pageSize },
-    });
+    return paginatedResponse(list, total, page, pageSize);
   } catch (err) {
     console.error('[virtual-keys GET] error:', err);
     return apiError('获取虚拟密钥列表失败', 1, 500);

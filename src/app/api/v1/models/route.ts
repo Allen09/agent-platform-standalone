@@ -1,4 +1,4 @@
-import { queryDb, apiError, paginatedResponse, apiSuccess } from '@/lib/db';
+import { queryDb, apiError, paginatedResponse, apiSuccess, fixNumericFields } from '@/lib/db';
 import type { ModelConfig } from '@/lib/types';
 
 function maskKey(key: string): string {
@@ -6,27 +6,39 @@ function maskKey(key: string): string {
   return `****${key.slice(-4)}`;
 }
 
+const MODEL_NUMERIC_FIELDS = [
+  'input_price_per_million',
+  'output_price_per_million',
+  'today_cost',
+  'connect_timeout',
+  'read_timeout',
+  'max_retries',
+  'retry_interval',
+  'today_calls',
+];
+
 function rowToModel(row: Record<string, unknown>): ModelConfig {
+  const r = fixNumericFields(row, MODEL_NUMERIC_FIELDS);
   return {
-    id: row.id as string,
-    name: row.name as string,
-    provider: row.provider as ModelConfig['provider'],
-    model_name: row.model_name as string,
-    api_base: row.api_base as string,
-    api_key: row.api_key ? maskKey(row.api_key as string) : '',
+    id: r.id as string,
+    name: r.name as string,
+    provider: r.provider as ModelConfig['provider'],
+    model_name: r.model_name as string,
+    api_base: r.api_base as string,
+    api_key: r.api_key ? maskKey(r.api_key as string) : '',
     api_key_masked: true,
-    connect_timeout: row.connect_timeout as number,
-    read_timeout: row.read_timeout as number,
-    max_retries: row.max_retries as number,
-    retry_interval: row.retry_interval as number,
-    backoff_algorithm: row.backoff_algorithm as ModelConfig['backoff_algorithm'],
-    input_price_per_million: row.input_price_per_million as number,
-    output_price_per_million: row.output_price_per_million as number,
-    enabled: row.enabled as boolean,
-    today_calls: (row.today_calls as number) || 0,
-    today_cost: (row.today_cost as number) || 0,
-    created_at: row.created_at ? new Date(row.created_at as string).toISOString() : '',
-    updated_at: row.updated_at ? new Date(row.updated_at as string).toISOString() : '',
+    connect_timeout: (r.connect_timeout as number) || 0,
+    read_timeout: (r.read_timeout as number) || 0,
+    max_retries: (r.max_retries as number) || 0,
+    retry_interval: (r.retry_interval as number) || 0,
+    backoff_algorithm: r.backoff_algorithm as ModelConfig['backoff_algorithm'],
+    input_price_per_million: (r.input_price_per_million as number) || 0,
+    output_price_per_million: (r.output_price_per_million as number) || 0,
+    enabled: r.enabled as boolean,
+    today_calls: (r.today_calls as number) || 0,
+    today_cost: (r.today_cost as number) || 0,
+    created_at: r.created_at ? new Date(r.created_at as string).toISOString() : '',
+    updated_at: r.updated_at ? new Date(r.updated_at as string).toISOString() : '',
   };
 }
 

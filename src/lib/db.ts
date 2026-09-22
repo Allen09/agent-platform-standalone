@@ -49,6 +49,38 @@ export function camelToSnake(obj: Record<string, unknown>): Record<string, unkno
   return result;
 }
 
+/**
+ * 将 PostgreSQL numeric/decimal 返回的字符串转为 JS number
+ * null/undefined 保持原值，非数字字符串原样返回（安全兜底）
+ */
+export function toNumber(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    const n = Number(value);
+    return isNaN(n) ? null : n;
+  }
+  return null;
+}
+
+/**
+ * 通用行映射器：对指定字段列表做 numeric → number 转换
+ * @param row 数据库行对象
+ * @param numericFields 需要转成 number 的字段名数组（蛇形或驼峰均可，调用时需与 row 的 key 一致）
+ */
+export function fixNumericFields<T extends Record<string, unknown>>(
+  row: T,
+  numericFields: string[],
+): T {
+  const result = { ...row };
+  for (const field of numericFields) {
+    if (field in result && result[field as keyof T] !== null && result[field as keyof T] !== undefined) {
+      (result as Record<string, unknown>)[field] = toNumber(result[field as keyof T]);
+    }
+  }
+  return result;
+}
+
 export function apiSuccess<T>(data: T, msg = 'success') {
   return Response.json({ code: 0, msg, data });
 }

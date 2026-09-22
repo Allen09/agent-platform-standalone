@@ -1,23 +1,25 @@
-import { NextResponse } from 'next/server';
-import { queryDb, apiError, apiSuccess } from '@/lib/db';
+import { queryDb, apiError, apiSuccess, fixNumericFields } from '@/lib/db';
 import type { MCPTool, ToolParam } from '@/lib/types';
 
+const TOOL_NUMERIC_FIELDS = ['param_count', 'today_calls', 'success_rate', 'avg_latency_ms'];
+
 function rowToTool(row: Record<string, unknown>): MCPTool {
-  const inputSchemaRaw = row.input_schema as Array<Record<string, unknown>> | undefined;
+  const r = fixNumericFields(row, TOOL_NUMERIC_FIELDS);
+  const inputSchemaRaw = r.input_schema as Array<Record<string, unknown>> | undefined;
   return {
-    id: row.id as string,
-    name: row.name as string,
-    description: (row.description as string) || '',
-    param_count: (row.param_count as number) || 0,
-    source_service: (row.source_service as string) || '',
-    visibility: (row.visibility as MCPTool['visibility']) || 'model_visible',
-    status: (row.status as MCPTool['status']) || 'enabled',
+    id: r.id as string,
+    name: r.name as string,
+    description: (r.description as string) || '',
+    param_count: (r.param_count as number) || 0,
+    source_service: (r.source_service as string) || '',
+    visibility: (r.visibility as MCPTool['visibility']) || 'model_visible',
+    status: (r.status as MCPTool['status']) || 'enabled',
     inputSchema: Array.isArray(inputSchemaRaw)
       ? (inputSchemaRaw as unknown as ToolParam[])
       : [],
-    today_calls: (row.today_calls as number) || 0,
-    success_rate: (row.success_rate as number) || 0,
-    avg_latency_ms: (row.avg_latency_ms as number) || 0,
+    today_calls: (r.today_calls as number) || 0,
+    success_rate: (r.success_rate as number) || 0,
+    avg_latency_ms: (r.avg_latency_ms as number) || 0,
   };
 }
 
