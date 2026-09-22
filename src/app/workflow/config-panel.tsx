@@ -59,24 +59,22 @@ export function ConfigPanel() {
     }
   }, [selectedNodeId, duplicateNode]);
 
-  // 输入变量管理
-  const [inputVars, setInputVars] = useState<InputVar[]>([]);
+  // 输入变量管理（直接基于节点 data.input_vars，不使用本地 state）
+  const currentInputVars = (node?.data as unknown as Record<string, unknown>)?.input_vars as InputVar[] || [];
   const updateInputVar = (index: number, field: keyof InputVar, value: string | boolean) => {
-    const newVars = [...inputVars];
-    (newVars[index] as unknown as Record<string, unknown>)[field] = value;
-    setInputVars(newVars);
-    updateNodeData(selectedNodeId!, { input_vars: newVars });
+    if (!selectedNodeId) return;
+    const next = currentInputVars.map((v, i) => i === index ? { ...v, [field]: value } : v);
+    updateNodeData(selectedNodeId, { input_vars: next });
   };
   const addInputVar = () => {
-    const newVar: InputVar = { name: `var_${inputVars.length + 1}`, type: 'string', required: false, default_value: '' };
-    const newVars = [...inputVars, newVar];
-    setInputVars(newVars);
-    updateNodeData(selectedNodeId!, { input_vars: newVars });
+    if (!selectedNodeId) return;
+    const newVar: InputVar = { name: `var_${currentInputVars.length + 1}`, type: 'string', required: false, default_value: '' };
+    updateNodeData(selectedNodeId, { input_vars: [...currentInputVars, newVar] });
   };
   const removeInputVar = (index: number) => {
-    const newVars = inputVars.filter((_, i) => i !== index);
-    setInputVars(newVars);
-    updateNodeData(selectedNodeId!, { input_vars: newVars });
+    if (!selectedNodeId) return;
+    const next = currentInputVars.filter((_, i) => i !== index);
+    updateNodeData(selectedNodeId, { input_vars: next });
   };
 
   // switch case 管理
@@ -169,7 +167,7 @@ export function ConfigPanel() {
                     <Plus className="h-3 w-3" /> 添加
                   </Button>
                 </div>
-                {(data.input_vars || []).map((v: InputVar, i: number) => (
+                {currentInputVars.map((v: InputVar, i: number) => (
                   <div key={i} className="p-2 rounded-md bg-slate-800/50 border border-slate-700/50 space-y-2">
                     <div className="flex items-center gap-2">
                       <Input

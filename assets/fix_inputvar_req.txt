@@ -1,0 +1,42 @@
+# 需求（前端修复）：Start 节点"输入变量"的值无法修改
+
+## 现象
+在 Workflow 画布选中 Start 节点，配置面板"输入变量"里，修改变量名 / 默认值（以及类型、必填等）时输入不生效、无法修改。
+
+## 根因（已定位到代码）
+文件 `src/app/workflow/config-panel.tsx`：
+- 面板渲染输入变量列表用的是当前节点数据：`(data.input_vars || []).map(...)`，每个输入框 onChange 调用 `updateInputVar(i, field, value)`。
+- 但 `updateInputVar` 操作的是一个**独立的本地 state**：`const [inputVars, setInputVars] = useState([])`，该 state **初始为空数组、且从未用选中节点的 `data.input_vars` 初始化或同步**。
+- 于是：
+  ```
+  const updateInputVar = (index, field, value) => {
+    const newVars = [...inputVars];        // inputVars 恒为 []
+    newVars[index][field] = value;         // newVars[index] 是 undefined，直接报错/无效
+    setInputVars(newVars);
+    updateNodeData(selectedNodeId, { input_vars: newVars }); // 写回的也不是节点真实数据
+  };
+  ```
+  `addInputVar` / `removeInputVar` 同样基于这个空的本地 state，所以新增/删除变量也不会正确作用到节点。
+
+## 修复要求
+让变量编辑**直接基于当前选中节点的 `data.input_vars`** 做不可变更新，不要依赖那个未同步的本地 state：
+1. 删除（或废弃）`inputVars` 本地 state；从当前节点取数据源（ConfigPanel 内已有 `const node = nodes.find(...)`，用 `node.data.input_vars || []`）。
+2. 改写三个函数，统一对节点数据做不可变更新后调 `updateNodeData`：
+   - 更新：
+     ```
+     const updateInputVar = (index, field, value) => {
+       const list = node?.data?.input_vars || [];
+       const next = list.map((v, i) => i === index ? { ...v, [field]: value } : v);
+       updateNodeData(selectedNodeId, { input_vars: next });
+     };
+     ```
+   - 新增：基于节点现有 input_vars 追加 `{ name: \`var_${len+1}\`, type:'string', required:false, default_value:'' }`。
+   - 删除：基于节点现有 input_vars filter。
+3. 确保变量名、类型、必填勾选、默认值这些控件修改后都能立即反映到界面，并随【保存】写入 graph_json。
+4. 不要引入新的本地不同步状态；如确需本地 state，必须用 useEffect 在 selectedNodeId / node.data.input_vars 变化时同步。
+
+## 验收（界面手工）
+- 选中 Start 节点：能正常改变量名、改默认值、勾选必填、切换类型；新增一个变量、删除一个变量都立即生效。
+- 改完点【保存】→ 重新选中/刷新，变量配置仍在。
+- 运行弹窗输入的 query 仍能正常传入并得到针对性回答（不要回归已修好的链路）。
+- `next build`（或项目既有构建自检）通过；不影响其它节点配置与其它模块。
