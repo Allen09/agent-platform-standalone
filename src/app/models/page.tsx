@@ -13,6 +13,7 @@ import {
   Trash2,
   Activity,
   DollarSign,
+  Zap,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -45,7 +46,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { toast } from 'sonner';
 import type { ModelConfig, ModelProvider } from '@/lib/types';
-import { apiGet, apiDelete } from '@/lib/api';
+import { apiGet, apiDelete, apiPost } from '@/lib/api';
 import { ModelEditDialog } from './model-edit-dialog';
 import { AliasManager } from './alias-manager';
 import { VirtualKeyManager } from './virtual-key-manager';
@@ -78,6 +79,7 @@ export default function ModelsPage() {
   const [editOpen, setEditOpen] = useState(false);
   const [editingModel, setEditingModel] = useState<ModelConfig | null>(null);
   const [activeTab, setActiveTab] = useState('models');
+  const [testingId, setTestingId] = useState<string | null>(null);
 
   const fetchModels = useCallback(async () => {
     setLoading(true);
@@ -135,6 +137,31 @@ export default function ModelsPage() {
       )
     );
     toast.success(model.enabled ? '已禁用' : '已启用');
+  };
+
+  const handleTestConnection = async (model: ModelConfig) => {
+    setTestingId(model.id);
+    try {
+      const res = await apiPost<{
+        success: boolean;
+        latency_ms: number;
+        model_name?: string;
+        error?: string;
+        error_type?: string;
+      }>(`/models/${model.id}/test`);
+      if (res.code === 0 && res.data?.success) {
+        toast.success(
+          `连接成功 · 延迟 ${res.data.latency_ms}ms · 模型 ${res.data.model_name || model.model_name}`
+        );
+      } else {
+        const errMsg = res.data?.error || res.msg || '连接失败';
+        toast.error(errMsg);
+      }
+    } catch {
+      toast.error('测试请求失败，请稍后重试');
+    } finally {
+      setTestingId(null);
+    }
   };
 
   const stats = {
@@ -360,6 +387,13 @@ export default function ModelsPage() {
                               <DropdownMenuContent align="end" className="w-40">
                                 <DropdownMenuLabel>操作</DropdownMenuLabel>
                                 <DropdownMenuSeparator />
+                                <DropdownMenuItem
+                                  disabled={testingId === model.id}
+                                  onClick={() => handleTestConnection(model)}
+                                >
+                                  <Zap className={`h-4 w-4 mr-2 ${testingId === model.id ? 'animate-pulse' : ''}`} />
+                                  {testingId === model.id ? '测试中...' : '测试连接'}
+                                </DropdownMenuItem>
                                 <DropdownMenuItem onClick={() => handleEdit(model)}>
                                   <Pencil className="h-4 w-4 mr-2" />
                                   编辑
