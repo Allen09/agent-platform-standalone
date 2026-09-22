@@ -157,6 +157,7 @@ export interface MCPConnection {
   status: MCPConnectionStatus;
   last_connected_at?: string;
   error_message?: string;
+  created_at?: string;
 }
 
 export interface ToolDebugResult {

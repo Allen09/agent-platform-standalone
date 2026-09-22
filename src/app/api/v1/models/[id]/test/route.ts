@@ -1,45 +1,37 @@
-import { NextResponse } from 'next/server';
-import { mockModels } from '../../mock-data';
+import { queryDb, apiError, apiSuccess } from '@/lib/db';
 
 // POST /api/v1/models/:id/test - 测试连接
 export async function POST(
   _request: Request,
-  { params }: { params: Promise<{ id: string }> }
+  { params }: { params: Promise<{ id: string }> },
 ) {
-  const { id } = await params;
-  const model = mockModels.find((m) => m.id === id);
+  try {
+    const { id } = await params;
+    const result = await queryDb('SELECT * FROM models WHERE id = $1', [id]);
+    if (result.rows.length === 0) {
+      return apiError('模型不存在', 404, 404);
+    }
+    const m = result.rows[0] as Record<string, unknown>;
 
-  if (!model) {
-    return NextResponse.json(
-      { code: 404, msg: '模型不存在', data: null },
-      { status: 404 }
+    // 桩实现：模拟连接测试，延迟随机
+    const latency = 200 + Math.floor(Math.random() * 400);
+    await new Promise((resolve) => setTimeout(resolve, latency));
+
+    // 模拟 80% 成功率
+    const success = Math.random() > 0.2;
+    if (!success) {
+      return apiSuccess(
+        { success: false, latency_ms: latency, error: '连接失败：超时或认证错误' },
+        '连接失败',
+      );
+    }
+
+    return apiSuccess(
+      { success: true, latency_ms: latency, model_name: m.model_name },
+      '连接成功',
     );
-  }
-
-  // 模拟测试延迟
-  await new Promise((r) => setTimeout(r, 800 + Math.random() * 700));
-
-  // 90% 概率成功
-  const success = Math.random() > 0.1;
-
-  if (success) {
-    return NextResponse.json({
-      code: 0,
-      msg: '连接成功',
-      data: {
-        success: true,
-        latency_ms: Math.floor(300 + Math.random() * 500),
-        model_name: model.model_name,
-      },
-    });
-  } else {
-    return NextResponse.json({
-      code: 1,
-      msg: '连接失败: API 请求超时，请检查网络或 API Key',
-      data: {
-        success: false,
-        error: 'Connection timeout after 30000ms',
-      },
-    });
+  } catch (err) {
+    console.error('[models/:id/test POST] error:', err);
+    return apiError('测试连接失败', 1, 500);
   }
 }
