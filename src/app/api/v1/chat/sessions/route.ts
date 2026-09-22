@@ -1,0 +1,42 @@
+import { queryDb, apiSuccess, apiError } from '@/lib/db';
+import { rowToSession } from '../utils';
+
+// GET /api/v1/chat/sessions - 会话列表（按 updated_at 倒序）
+export async function GET() {
+  try {
+    const result = await queryDb(
+      'SELECT * FROM chat_sessions ORDER BY updated_at DESC',
+    );
+    const sessions = (result.rows as unknown[]).map((r) =>
+      rowToSession(r as Record<string, unknown>),
+    );
+    return apiSuccess(sessions);
+  } catch (err) {
+    console.error('[chat/sessions GET] error:', err);
+    return apiError('获取会话列表失败', 1, 500);
+  }
+}
+
+// POST /api/v1/chat/sessions - 新建会话
+export async function POST(request: Request) {
+  try {
+    const body = await request.json().catch(() => ({}));
+    const title = body.title || '新会话';
+    const model = body.model || 'deepseek-chat';
+    const systemPrompt = body.system_prompt || '';
+    const id = `chat-${Math.random().toString(36).slice(2, 10)}`;
+
+    const result = await queryDb(
+      `INSERT INTO chat_sessions (id, title, model, system_prompt)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [id, title, model, systemPrompt],
+    );
+
+    const session = rowToSession(result.rows[0] as Record<string, unknown>);
+    return apiSuccess(session, '创建成功');
+  } catch (err) {
+    console.error('[chat/sessions POST] error:', err);
+    return apiError('创建会话失败', 1, 500);
+  }
+}

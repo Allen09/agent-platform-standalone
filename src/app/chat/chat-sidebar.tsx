@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import {
   MessageSquarePlus,
   MoreHorizontal,
@@ -8,6 +8,7 @@ import {
   Pencil,
   Search,
   Clock,
+  Bot,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -23,28 +24,51 @@ import { useChatStore } from './chat-store';
 import { cn } from '@/lib/utils';
 
 export function ChatSidebar() {
-  const { sessions, activeSessionId, setActiveSession, createSession, renameSession, deleteSession } = useChatStore();
+  const {
+    sessions,
+    activeSessionId,
+    setActiveSession,
+    createSession,
+    renameSession,
+    deleteSession,
+    loadSessions,
+  } = useChatStore();
   const [search, setSearch] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    loadSessions().finally(() => setLoading(false));
+  }, [loadSessions]);
 
   const filteredSessions = sessions.filter((s) =>
     s.title.toLowerCase().includes(search.toLowerCase())
   );
+
+  const handleCreate = async () => {
+    await createSession();
+  };
 
   const handleRename = (id: string, currentName: string) => {
     setEditingId(id);
     setEditName(currentName);
   };
 
-  const saveRename = (id: string) => {
+  const saveRename = async (id: string) => {
     if (editName.trim()) {
-      renameSession(id, editName.trim());
+      await renameSession(id, editName.trim());
     }
     setEditingId(null);
   };
 
+  const handleDelete = async (id: string) => {
+    if (!confirm('确定删除此会话？删除后无法恢复。')) return;
+    await deleteSession(id);
+  };
+
   const formatTime = (dateStr: string) => {
+    if (!dateStr) return '';
     const date = new Date(dateStr);
     const now = new Date();
     const diff = now.getTime() - date.getTime();
@@ -59,8 +83,17 @@ export function ChatSidebar() {
     <Card className="border-0 rounded-none h-full border-r flex flex-col">
       <CardHeader className="pb-3 border-b flex-shrink-0">
         <div className="flex items-center justify-between">
-          <CardTitle className="text-sm">对话历史</CardTitle>
-          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={createSession}>
+          <CardTitle className="text-sm flex items-center gap-2">
+            <Bot className="h-4 w-4 text-primary" />
+            对话
+          </CardTitle>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            onClick={handleCreate}
+            title="新建会话"
+          >
             <MessageSquarePlus className="h-4 w-4" />
           </Button>
         </div>
@@ -76,9 +109,13 @@ export function ChatSidebar() {
       </CardHeader>
 
       <CardContent className="flex-1 overflow-y-auto p-2 space-y-1">
-        {filteredSessions.length === 0 ? (
+        {loading ? (
           <div className="text-center py-8 text-sm text-muted-foreground">
-            暂无会话
+            加载中...
+          </div>
+        ) : filteredSessions.length === 0 ? (
+          <div className="text-center py-8 text-sm text-muted-foreground">
+            {search ? '未找到匹配会话' : '暂无会话，点击右上角新建'}
           </div>
         ) : (
           filteredSessions.map((session) => (
@@ -113,8 +150,6 @@ export function ChatSidebar() {
                     <p className="text-[10px] text-muted-foreground flex items-center gap-1">
                       <Clock className="h-2.5 w-2.5" />
                       {formatTime(session.updated_at)}
-                      <span className="mx-1">·</span>
-                      {session.message_count} 条
                     </p>
                   </>
                 )}
@@ -145,9 +180,7 @@ export function ChatSidebar() {
                     className="text-red-500"
                     onClick={(e) => {
                       e.stopPropagation();
-                      if (confirm('确定删除此会话？')) {
-                        deleteSession(session.id);
-                      }
+                      handleDelete(session.id);
                     }}
                   >
                     <Trash2 className="h-3.5 w-3.5 mr-2" />
