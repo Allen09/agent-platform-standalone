@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Plus, Pencil, Trash2, GitMerge, GripVertical } from 'lucide-react';
+import { Plus, Pencil, Trash2, GripVertical } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -15,6 +15,13 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import {
   Table,
   TableBody,
   TableCell,
@@ -25,6 +32,13 @@ import {
 import { toast } from 'sonner';
 import { apiGet, apiPost, apiPut, apiDelete } from '@/lib/api';
 import type { ModelAlias } from '@/lib/types';
+
+interface SimpleModel {
+  id: string;
+  name: string;
+  model_name: string;
+  provider: string;
+}
 
 export function AliasManager() {
   const [aliases, setAliases] = useState<ModelAlias[]>([]);
@@ -83,27 +97,20 @@ export function AliasManager() {
             <TableHead>描述</TableHead>
             <TableHead>绑定模型</TableHead>
             <TableHead>创建时间</TableHead>
-            <TableHead className="w-[100px] text-right">操作</TableHead>
+            <TableHead className="text-right">操作</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {aliases.map((alias) => (
             <TableRow key={alias.id}>
-              <TableCell>
-                <div className="flex items-center gap-2">
-                  <GitMerge className="h-4 w-4 text-violet-400" />
-                  <span className="font-mono text-sm font-medium">
-                    {alias.alias}
-                  </span>
-                </div>
-              </TableCell>
+              <TableCell className="font-mono text-sm">{alias.alias}</TableCell>
               <TableCell className="text-muted-foreground">
                 {alias.description}
               </TableCell>
               <TableCell>
                 <div className="flex flex-wrap gap-1.5">
                   {alias.models.map((m) => (
-                    <Badge key={m.model_id} variant="outline" className="text-xs">
+                    <Badge key={m.model_id || m.model_name} variant="outline" className="text-xs">
                       {m.model_name}
                       <span className="ml-1 text-muted-foreground">
                         {m.weight}%
@@ -163,24 +170,64 @@ function AliasEditDialog({
   onSaved: () => void;
 }) {
   const isEdit = !!alias;
+  const [models, setModels] = useState<SimpleModel[]>([]);
+  const [loading, setLoading] = useState(false);
   const [form, setForm] = useState({
-    alias: alias?.alias || '',
-    description: alias?.description || '',
-    models: alias?.models || [
-      { model_id: 'model-001', model_name: 'GPT-4o', weight: 100, priority: 1 },
-    ],
+    alias: '',
+    description: '',
+    models: [] as ModelAlias['models'],
   });
+
+  // 弹窗打开时加载模型列表并初始化表单
+  useEffect(() => {
+    if (!open) return;
+    setLoading(true);
+    apiGet<{ list: SimpleModel[]; total: number }>(
+      '/models?page=1&page_size=100&status=all'
+    ).then((res) => {
+      if (res.code === 0) {
+        setModels(res.data.list);
+      }
+      // 初始化表单
+      if (alias) {
+        setForm({
+          alias: alias.alias,
+          description: alias.description,
+          models: alias.models.map((m, i) => ({
+            model_id: m.model_id || '',
+            model_name: m.model_name,
+            weight: m.weight,
+            priority: m.priority || i + 1,
+          })),
+        });
+      } else {
+        // 新增：默认给一条空选择
+        setForm({
+          alias: '',
+          description: '',
+          models: [{ model_id: '', model_name: '', weight: 100, priority: 1 }],
+        });
+      }
+      setLoading(false);
+    });
+  }, [open, alias]);
 
   const handleSave = async () => {
     if (!form.alias) {
       toast.error('请输入别名');
       return;
     }
+    const validModels = form.models.filter((m) => m.model_id && m.model_name);
+    if (validModels.length === 0) {
+      toast.error('请至少绑定一个有效模型');
+      return;
+    }
+    const payload = { ...form, models: validModels };
     let res;
     if (isEdit && alias) {
-      res = await apiPut(`/model-aliases/${alias.id}`, form);
+      res = await apiPut(`/model-aliases/${alias.id}`, payload);
     } else {
-      res = await apiPost('/model-aliases', form);
+      res = await apiPost('/model-aliases', payload);
     }
     if (res.code === 0) {
       toast.success(isEdit ? '更新成功' : '创建成功');
@@ -212,6 +259,23 @@ function AliasEditDialog({
         i === idx ? { ...m, [key]: value } : m
       ),
     }));
+  };
+
+  const handleModelSelect = (idx: number, modelId: string) => {
+    const found = models.find((m) => m.id === modelId);
+    if (found) {
+      updateModel(idx, 'model_id', found.id);
+      updateModel(idx, 'model_name', found.model_name);
+    } else {
+      updateModel(idx, 'model_id', '');
+      updateModel(idx, 'model_name', '');
+    }
+  };
+
+  // 检查某个 model_id 是否在真实列表中
+  const isModelValid = (modelId: string) => {
+    if (!modelId) return false;
+    return models.some((m) => m.id === modelId);
   };
 
   return (
@@ -250,36 +314,72 @@ function AliasEditDialog({
               </Button>
             </div>
             <div className="space-y-2">
-              {form.models.map((m, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-center gap-2 p-3 rounded-lg border bg-muted/30"
-                >
-                  <GripVertical className="h-4 w-4 text-muted-foreground cursor-grab" />
-                  <Input
-                    placeholder="模型名称"
-                    className="flex-1"
-                    value={m.model_name}
-                    onChange={(e) => updateModel(idx, 'model_name', e.target.value)}
-                  />
-                  <Input
-                    type="number"
-                    className="w-20"
-                    placeholder="权重"
-                    value={m.weight}
-                    onChange={(e) => updateModel(idx, 'weight', parseInt(e.target.value) || 0)}
-                  />
-                  <span className="text-xs text-muted-foreground w-4">%</span>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8 text-red-400"
-                    onClick={() => removeModel(idx)}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
+              {loading ? (
+                <div className="text-sm text-muted-foreground py-4 text-center">
+                  加载模型列表中...
                 </div>
-              ))}
+              ) : (
+                form.models.map((m, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center gap-2 p-3 rounded-lg border bg-muted/30"
+                  >
+                    <GripVertical className="h-4 w-4 text-muted-foreground cursor-grab flex-shrink-0" />
+                    <div className="flex-1 min-w-0">
+                      <Select
+                        value={m.model_id || '__invalid__'}
+                        onValueChange={(val) => handleModelSelect(idx, val)}
+                      >
+                        <SelectTrigger className={!isModelValid(m.model_id) && m.model_id ? 'border-amber-500' : ''}>
+                          <SelectValue placeholder="请选择模型" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {models.map((model) => (
+                            <SelectItem key={model.id} value={model.id}>
+                              <span className="flex items-center gap-2">
+                                <span>{model.name}</span>
+                                <span className="text-xs text-muted-foreground">
+                                  ({model.provider})
+                                </span>
+                              </span>
+                            </SelectItem>
+                          ))}
+                          {!isModelValid(m.model_id) && m.model_id && (
+                            <SelectItem value="__invalid__" disabled>
+                              <span className="text-amber-500">
+                                {m.model_name || m.model_id} （已失效，请重新选择）
+                              </span>
+                            </SelectItem>
+                          )}
+                        </SelectContent>
+                      </Select>
+                      {!isModelValid(m.model_id) && m.model_id && (
+                        <p className="text-xs text-amber-500 mt-1">
+                          该模型已失效，请重新选择
+                        </p>
+                      )}
+                    </div>
+                    <Input
+                      type="number"
+                      className="w-20 flex-shrink-0"
+                      placeholder="权重"
+                      value={m.weight}
+                      onChange={(e) =>
+                        updateModel(idx, 'weight', parseInt(e.target.value) || 0)
+                      }
+                    />
+                    <span className="text-xs text-muted-foreground w-4 flex-shrink-0">%</span>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 text-red-400 flex-shrink-0"
+                      onClick={() => removeModel(idx)}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </div>
+                ))
+              )}
             </div>
             <p className="text-xs text-muted-foreground">
               权重总和应为 100%，优先级数字越大越先尝试
@@ -291,7 +391,7 @@ function AliasEditDialog({
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             取消
           </Button>
-          <Button onClick={handleSave}>保存</Button>
+          <Button onClick={handleSave} disabled={loading}>保存</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

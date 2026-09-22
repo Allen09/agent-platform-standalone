@@ -1091,9 +1091,11 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
                   setNodeStatus(nr.node_id, 'running');
                 } else if (nr.status === 'success') {
                   setNodeResult(nr.node_id, nr.output, nr.duration_ms || 0);
-                  // LLM 节点把 output.content 设为 streaming 输出
-                  if (nr.node_type === 'llm' && nr.output && typeof nr.output === 'object' && 'content' in nr.output) {
-                    appendStreamingOutput(nr.node_id, String((nr.output as Record<string, unknown>).content || ''));
+                  // LLM 节点把 output.output 设为 streaming 输出（兼容 content 字段）
+                  if (nr.node_type === 'llm' && nr.output && typeof nr.output === 'object') {
+                    const outObj = nr.output as Record<string, unknown>;
+                    const text = String(outObj.output ?? outObj.content ?? '');
+                    if (text) appendStreamingOutput(nr.node_id, text);
                   }
                 } else if (nr.status === 'failed') {
                   setNodeError(nr.node_id, nr.error || '执行失败');

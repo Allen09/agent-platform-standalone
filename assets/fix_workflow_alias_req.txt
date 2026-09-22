@@ -1,0 +1,32 @@
+# 需求：修复 Workflow 运行无结果 + 模型别名绑定模型改为从真实模型列表选择
+
+## Bug 1：Workflow 点"运行"后输入丢失、结果与提问无关（前后端字段不一致）
+- 现象：画布点运行、输入问题后，返回内容和提问无关；后端记录 trigger_input 为 null。
+- 根因：前端 `runWorkflowRemote(inputs)` 用 `body: JSON.stringify({ inputs })` 发送，但执行接口 `POST /api/v1/workflows/:id/run` 读取的是 `{ input }`。字段名不一致导致整个入参被丢弃。
+- 修复要求（二选一，推荐统一前端对齐后端）：
+  - 前端把请求体改为 `{ input: inputs }`，与后端契约一致；
+  - 同时建议后端做兼容：同时接受 `input` 和 `inputs`（优先 input，回退 inputs），避免再出现同类问题。
+  - 确保 trigger_input 正确落库，LLM prompt 中的 `{{input}}` 能取到用户真正输入的值。
+- 另修一处字段名不匹配（导致 LLM 节点不显示输出文本）：
+  - 轮询节点详情时，前端对 llm 节点用 `nr.output.content` 取文本，但执行引擎实际输出结构是 `{ output: "<文本>" }`（无 content 字段），导致打字机/节点结果为空。
+  - 改为读取 `nr.output.output`（兼容 content：`nr.output.output ?? nr.output.content`）。
+- 验证：在画布 Start→LLM(prompt 含 {{input}})→End 运行，输入"1+1等于几"，节点与 final_output 应真实回答该问题（而非无关内容），且界面能显示 LLM 文本。
+
+## Bug 2：模型别名"新增/编辑"弹窗中绑定模型应从真实模型列表选择
+- 文件：`src/app/models/alias-manager.tsx`。
+- 现状问题：
+  - "绑定模型"每行的模型名称是一个**纯文本手填 Input**（placeholder "模型名称"），且新增弹窗默认塞了假数据 `{model_id:'model-001', model_name:'GPT-4o'}`。
+  - 种子别名里绑定的也是 GPT-4o / Claude 3.5 Sonnet / GPT-4o Mini 等**库里并不存在的旧假模型名**，与真实模型（model-001 deepseek-chat、model-002 deepseek-reasoner、model-003 moonshot-v1-8k、model-004 doubao、model-005 Bedrock Claude、model-006 LLaMA 3）完全对不上。
+- 修复要求：
+  1. 弹窗打开时从真实接口 `GET /api/v1/models` 拉取模型列表。
+  2. 每行把"模型名称"手填框改为**下拉选择（Select）**：选项来自真实模型，显示用模型名（如 deepseek-chat，可同时展示平台名称），值同时写入该行的 `model_id`（用真实模型 id，如 model-001）与 `model_name`（用真实模型名）。用户不能再手填不存在的模型。
+  3. 删除新增弹窗里 GPT-4o 的硬编码默认项；默认给一条空选择（model_id 为空、提示"请选择模型"），或不预置模型由用户点"添加模型"。
+  4. 权重仍保留数字输入；priority 按顺序自动维护即可。
+  5. 编辑已有别名时：若某行 model_id 在真实列表中存在则正常回显选中；若已失效（如旧的 GPT-4o 假数据），该行下拉显示"模型已失效，请重新选择"，不要静默保留假模型。
+- 数据一致性：本次只改交互与前端取数，不要求批量改写已有别名数据；但用户在弹窗里重新保存后应写入真实 model_id/model_name。如方便，可顺手把种子别名 default-model/fast-model/coding 等的绑定更新为真实存在的模型（default-model 绑定 model-001 deepseek-chat 即可），这一条可选。
+
+## 约束与验收
+- 凭证只走服务端 env，不硬编码、不进前端 bundle；不新增 mock/假数据。
+- 不破坏画布编辑/连线/保存、模型管理列表与别名列表其它功能。
+- 完成后执行 `next build`（或项目既有构建自检）必须通过。
+- 交付时说明改了哪些文件/接口契约，并给出两条 Bug 的手工验证步骤。

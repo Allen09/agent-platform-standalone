@@ -9,7 +9,7 @@ export async function POST(
   try {
     const { id } = await params;
     const body = await request.json().catch(() => ({}));
-    const triggerInput = body.inputs || {};
+    const triggerInput = body.input ?? body.inputs ?? {};
 
     // 读取工作流
     const wfRes = await queryDb('SELECT * FROM workflows WHERE id = $1', [id]);
