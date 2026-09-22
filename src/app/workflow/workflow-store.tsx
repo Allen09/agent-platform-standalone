@@ -90,7 +90,15 @@ interface WorkflowState {
   // 真实后端
   workflowId: string;
   workflowName: string;
-  runDetail: { status: string; node_runs?: { node_id: string; node_type: string; status: string; output?: unknown; error?: string; duration_ms?: number }[] } | null;
+  runDetail: {
+    status: string;
+    run_id?: string;
+    trigger_input?: Record<string, unknown>;
+    final_output?: unknown;
+    duration_ms?: number;
+    error_message?: string;
+    node_runs?: { node_id: string; node_type: string; status: string; input?: unknown; output?: unknown; error?: string; duration_ms?: number }[];
+  } | null;
   finalOutput: unknown | undefined;
   saveWorkflowRemote: () => Promise<boolean>;
   runWorkflowRemote: (inputs: Record<string, unknown>) => Promise<boolean>;
@@ -1024,7 +1032,15 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
 
   workflowId: 'wf-default',
   workflowName: '默认工作流',
-  runDetail: null as { status: string; node_runs?: { node_id: string; node_type: string; status: string; output?: unknown; error?: string; duration_ms?: number }[] } | null,
+  runDetail: null as {
+    status: string;
+    run_id?: string;
+    trigger_input?: Record<string, unknown>;
+    final_output?: unknown;
+    duration_ms?: number;
+    error_message?: string;
+    node_runs?: { node_id: string; node_type: string; status: string; input?: unknown; output?: unknown; error?: string; duration_ms?: number }[];
+  } | null,
   finalOutput: undefined as unknown | undefined,
 
   saveWorkflowRemote: async () => {
@@ -1072,61 +1088,84 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         throw new Error(data.msg || '执行失败');
       }
       const run = data.data;
-      set({ currentRunId: run.id });
-      addLog(`运行 ${run.id}，状态: ${run.status}`);
+      const runId = run.run_id ?? run.id;
+      set({ currentRunId: runId, runDetail: run, finalOutput: run.final_output });
+      addLog(`运行 ${runId}，状态: ${run.status}`);
 
-      // 轮询获取节点运行详情
-      const pollDetail = async (): Promise<void> => {
-        return new Promise((resolve) => {
-          const interval = setInterval(async () => {
-          try {
-            const r = await fetch(`/api/v1/workflows/runs/${run.id}`);
-            const d = await r.json();
-            if (d.code === 0 && d.data) {
-              const detail = d.data;
-              set({ runDetail: detail });
-              // 更新节点状态
-              for (const nr of detail.node_runs || []) {
-                if (nr.status === 'running') {
-                  setNodeStatus(nr.node_id, 'running');
-                } else if (nr.status === 'success') {
-                  setNodeResult(nr.node_id, nr.output, nr.duration_ms || 0);
-                  // LLM 节点把 output.output 设为 streaming 输出（兼容 content 字段）
-                  if (nr.node_type === 'llm' && nr.output && typeof nr.output === 'object') {
-                    const outObj = nr.output as Record<string, unknown>;
-                    const text = String(outObj.output ?? outObj.content ?? '');
-                    if (text) appendStreamingOutput(nr.node_id, text);
+      // 先用同步返回的完整结果立即渲染节点状态
+      for (const nr of run.node_runs || []) {
+        if (nr.status === 'running') {
+          setNodeStatus(nr.node_id, 'running');
+        } else if (nr.status === 'success') {
+          setNodeResult(nr.node_id, nr.output, nr.duration_ms || 0);
+          if (nr.node_type === 'llm' && nr.output && typeof nr.output === 'object') {
+            const outObj = nr.output as Record<string, unknown>;
+            const text = String(outObj.output ?? outObj.content ?? '');
+            if (text) appendStreamingOutput(nr.node_id, text);
+          }
+        } else if (nr.status === 'failed') {
+          setNodeError(nr.node_id, nr.error || '执行失败');
+        }
+      }
+
+      const isTerminal = run.status === 'success' || run.status === 'failed';
+      if (isTerminal) {
+        set({ isRunning: false });
+        if (run.status === 'success') {
+          addLog(`工作流执行成功，耗时 ${run.duration_ms || 0}ms`);
+        } else {
+          addLog(`工作流执行失败：${run.error_message || '未知错误'}`);
+        }
+      } else {
+        // 还在运行时启动轮询（兜底），已完成则跳过
+        addLog('等待执行完成...');
+        const pollDetail = async (): Promise<void> => {
+          return new Promise((resolve) => {
+            const interval = setInterval(async () => {
+              try {
+                const r = await fetch(`/api/v1/workflows/runs/${runId}`);
+                const d = await r.json();
+                if (d.code === 0 && d.data) {
+                  const detail = d.data;
+                  set({ runDetail: detail });
+                  for (const nr of detail.node_runs || []) {
+                    if (nr.status === 'running') {
+                      setNodeStatus(nr.node_id, 'running');
+                    } else if (nr.status === 'success') {
+                      setNodeResult(nr.node_id, nr.output, nr.duration_ms || 0);
+                      if (nr.node_type === 'llm' && nr.output && typeof nr.output === 'object') {
+                        const outObj = nr.output as Record<string, unknown>;
+                        const text = String(outObj.output ?? outObj.content ?? '');
+                        if (text) appendStreamingOutput(nr.node_id, text);
+                      }
+                    } else if (nr.status === 'failed') {
+                      setNodeError(nr.node_id, nr.error || '执行失败');
+                    }
                   }
-                } else if (nr.status === 'failed') {
-                  setNodeError(nr.node_id, nr.error || '执行失败');
+                  if (detail.status === 'success' || detail.status === 'failed') {
+                    clearInterval(interval);
+                    set({ isRunning: false, finalOutput: detail.final_output });
+                    if (detail.status === 'success') {
+                      addLog(`工作流执行成功，耗时 ${detail.duration_ms || 0}ms`);
+                    } else {
+                      addLog(`工作流执行失败：${detail.error_message || '未知错误'}`);
+                    }
+                    resolve();
+                  }
                 }
+              } catch {
+                // ignore
               }
-              if (detail.status === 'success' || detail.status === 'failed') {
-                clearInterval(interval);
-                set({ isRunning: false, finalOutput: detail.final_output });
-                if (detail.status === 'success') {
-                  addLog(`工作流执行成功，耗时 ${detail.duration_ms || 0}ms`);
-                } else {
-                  addLog(`工作流执行失败：${detail.error_message || '未知错误'}`);
-                }
-                resolve();
-              }
-            }
-          } catch {
-              // ignore
-            }
-          }, 1000);
-          // 超时保护
-          setTimeout(() => { clearInterval(interval); resolve(); }, 120000);
-        });
-      };
-
-      // 初始加载一次详情后开始轮询
-      await pollDetail();
+            }, 1000);
+            setTimeout(() => { clearInterval(interval); resolve(); }, 120000);
+          });
+        };
+        await pollDetail();
+      }
 
       handleExecutionEvent({
         event_type: 'workflow_finished',
-        run_id: run.id,
+        run_id: runId,
         timestamp: Date.now(),
       });
 

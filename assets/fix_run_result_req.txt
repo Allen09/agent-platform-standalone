@@ -1,0 +1,53 @@
+# 需求（前端修复）：Workflow 执行后界面不显示结果
+
+## 现象（用户实测日志）
+点"运行"后日志显示：
+- `运行 undefined，状态: success`
+- 2 分钟后 `工作流执行完成`，但界面上看不到执行结果在哪里。
+
+后端实际完全正常。问题全在前端字段对接和结果展示缺失。
+
+## 根因1：字段名对不上，run.id 恒为 undefined
+`POST /api/v1/workflows/:id/run` 的响应结构实测为：
+```
+{ code:0, msg:"执行成功", data:{
+   run_id:"run-q212wzqupukq",     // 注意是 run_id，不是 id
+   status:"success",
+   trigger_input:{...},
+   final_output:"5",
+   started_at, finished_at, duration_ms:1159,
+   node_runs:[ {node_id,node_type,status,input,output,duration_ms}, ... ]  // 同步已带完整节点结果
+}}
+```
+但前端 `runWorkflowRemote` 里读的是 `run.id`（不存在），导致：
+- `set({ currentRunId: run.id })` 写入 undefined；
+- 日志打印"运行 undefined"；
+- 轮询请求 `/api/v1/workflows/runs/${run.id}` = `/runs/undefined`，永远拿不到数据，空转到 120s 超时，节点状态和结果都不会更新。
+
+### 修复要求
+1. 全部改用正确字段：`run.run_id`（建议兼容 `run.run_id ?? run.id`）。
+2. **run 接口响应已同步包含完整 node_runs 与 final_output，应直接使用，不要再依赖轮询**：
+   - 收到响应后立即把该 data 作为本次 runDetail：`set({ runDetail: run, currentRunId: run.run_id, finalOutput: run.final_output, isRunning:false })`；
+   - 立即遍历 `run.node_runs` 更新画布节点状态/结果/耗时（复用现有 setNodeStatus/setNodeResult/setNodeError）；
+   - 现有轮询逻辑可删除，或仅作为长耗时场景的兜底（用正确的 run_id，且首次先用同步数据渲染）。
+3. LLM 文本展示兼容输出字段：节点输出为 `{ output:"文本" }`，取文本用 `nr.output?.output ?? nr.output?.content ?? nr.output`。
+4. 日志改为打印真实 run_id、状态、耗时，如 `运行 run-xxx 成功，耗时 1159ms`。
+
+## 根因2：界面没有展示结果的区域
+目前底部 h-32 面板只有"执行日志"，没有任何地方呈现 final_output 与各节点输出，用户不知道去哪看结果。
+
+### 修复要求（文件 workflow-canvas.tsx）
+在底部面板增加"执行结果"展示，二选一：
+- 方案A（推荐）：底部面板改为两个 Tab：【执行结果】【执行日志】，默认运行结束后停在"执行结果"；
+  - 执行结果区展示：整体状态（成功/失败，带颜色）、总耗时、**最终输出 final_output**（等宽字体、可换行、较长可滚动、可一键复制）；
+  - 下方按执行顺序列出每个节点：节点名/类型、状态色块、单节点耗时；可展开看该节点的 input 与 output（JSON，折叠展示）。
+- 方案B：在"执行日志"旁并列一个"执行结果"抽屉/面板，内容同上。
+要求：未运行时有空状态提示（"点击运行查看结果"）；运行失败时在结果区显示 error_message（红色），同样能逐节点看到失败点；不要只放在 console 或日志里。
+
+## 验收（必须真实点界面，不要只做静态检查）
+- 拖出 Start→LLM(prompt 含 {{query}})→End，保存运行，输入"2加3等于几"：
+  - 日志显示真实 run_id（非 undefined），且很快完成（不再空等2分钟）；
+  - 画布节点变绿；
+  - "执行结果"区直接可见 final_output = 5、总耗时，并能展开各节点查看输入输出。
+- 失败用例（如模型不可用）：结果区显示失败状态与错误信息、失败节点标红。
+- `next build`（或项目既有构建自检）通过；不破坏画布编辑、变量编辑、别名选择等已修好的功能。

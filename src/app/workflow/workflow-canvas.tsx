@@ -43,6 +43,7 @@ import {
   Edit3,
   GripVertical,
   Pause,
+  Copy,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
@@ -59,6 +60,62 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Collapsible, CollapsibleTrigger, CollapsibleContent } from '@/components/ui/collapsible';
+
+// 单个节点执行结果（可展开）
+function NodeRunItem({ nr }: {
+  nr: { node_id: string; node_type: string; status: string; duration_ms?: number; output?: unknown; input?: unknown; error?: string };
+}) {
+  const statusIcon = nr.status === 'success' ? (
+    <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+  ) : nr.status === 'failed' ? (
+    <XCircle className="h-3 w-3 text-red-400" />
+  ) : (
+    <Clock className="h-3 w-3 text-amber-400 animate-pulse" />
+  );
+  const text = (v: unknown): string => {
+    if (v === undefined || v === null) return '';
+    if (typeof v === 'string') return v;
+    return JSON.stringify(v, null, 2);
+  };
+
+  return (
+    <Collapsible className="border border-slate-700 rounded-md bg-slate-800/40">
+      <CollapsibleTrigger className="w-full flex items-center gap-2 px-2 py-1.5 text-left hover:bg-slate-700/40 transition-colors">
+        {statusIcon}
+        <span className="text-[11px] font-medium text-slate-200">{nr.node_id}</span>
+        <Badge variant="outline" className="text-[9px] h-4 font-mono text-slate-400 border-slate-600">{nr.node_type}</Badge>
+        <span className="ml-auto text-[10px] text-slate-500 font-mono">
+          {nr.duration_ms !== undefined ? `${nr.duration_ms}ms` : '-'}
+        </span>
+        <GripVertical className="h-3 w-3 text-slate-600" />
+      </CollapsibleTrigger>
+      <CollapsibleContent className="px-2 pb-2 space-y-1.5">
+        {nr.error && (
+          <div className="text-[10px] text-red-300 font-mono bg-red-900/20 px-2 py-1 rounded break-words">
+            {nr.error}
+          </div>
+        )}
+        {nr.input !== undefined && (
+          <div>
+            <div className="text-[10px] text-slate-500 mb-0.5">输入</div>
+            <pre className="bg-slate-950/80 rounded p-1.5 text-[10px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-words">
+              {text(nr.input)}
+            </pre>
+          </div>
+        )}
+        {nr.output !== undefined && (
+          <div>
+            <div className="text-[10px] text-slate-500 mb-0.5">输出</div>
+            <pre className="bg-slate-950/80 rounded p-1.5 text-[10px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-words">
+              {text(nr.output)}
+            </pre>
+          </div>
+        )}
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
 
 const nodeTypes: NodeTypes = {
   start: CustomNode,
@@ -103,6 +160,8 @@ function WorkflowCanvasInner() {
     runWorkflowRemote,
     saveWorkflowRemote,
     loadRunsRemote,
+    runDetail,
+    finalOutput,
   } = useWorkflowStore();
 
   const [nodes, setNodes] = useState<Node<NodeData>[]>(storeNodes);
@@ -479,29 +538,111 @@ function WorkflowCanvasInner() {
             )}
           </div>
 
-          {/* 底部执行日志 */}
-          <div className="h-32 border-t border-slate-800 bg-slate-900/80 flex-shrink-0 flex flex-col">
-            <div className="h-7 px-3 flex items-center justify-between border-b border-slate-800 bg-slate-800/30">
-              <div className="flex items-center gap-2">
-                <GripVertical className="h-3 w-3 text-slate-600" />
-                <span className="text-[11px] font-medium text-slate-400">执行日志</span>
-                <Badge variant="outline" className="text-[9px] h-4 font-mono">{executionLog.length} 条</Badge>
-              </div>
-              <Button variant="ghost" size="sm" className="h-5 text-[10px]" onClick={clearLogs}>清空</Button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-2 font-mono text-[11px] space-y-0.5 leading-relaxed">
-              {executionLog.length === 0 ? (
-                <p className="text-slate-600">点击「执行」按钮运行工作流...</p>
-              ) : (
-                executionLog.map((log, i) => (
-                  <p key={i} className={
-                    log.includes('失败') || log.includes('错误') ? 'text-red-400' :
-                    log.includes('完成') ? 'text-emerald-400' :
-                    log.includes('审批') || log.includes('暂停') ? 'text-amber-400' :
-                    'text-slate-400'
-                  }>{log}</p>
-                ))
-              )}
+          {/* 底部面板：执行结果 + 执行日志 */}
+          <div className="h-44 border-t border-slate-800 bg-slate-900/80 flex-shrink-0 flex flex-col">
+            <div className="h-7 px-2 flex items-center justify-between border-b border-slate-800 bg-slate-800/30">
+              <Tabs defaultValue="result" className="w-full" onValueChange={() => {}}>
+                <TabsList className="h-6 bg-slate-800/60 gap-1 p-0.5">
+                  <TabsTrigger value="result" className="h-5 text-[11px] data-[state=active]:bg-slate-700">执行结果</TabsTrigger>
+                  <TabsTrigger value="log" className="h-5 text-[11px] data-[state=active]:bg-slate-700">
+                    执行日志
+                    <Badge variant="outline" className="ml-1 text-[9px] h-3 font-mono border-slate-600 text-slate-400">{executionLog.length}</Badge>
+                  </TabsTrigger>
+                </TabsList>
+                <TabsContent value="result" className="mt-1 p-0 h-[calc(100%-28px)]">
+                  {!runDetail ? (
+                    <div className="h-full flex flex-col items-center justify-center text-slate-500 text-xs gap-1">
+                      <Play className="h-4 w-4 text-slate-600" />
+                      点击「运行」按钮查看执行结果
+                    </div>
+                  ) : (
+                    <div className="h-full flex flex-col px-3 py-2 gap-2 overflow-y-auto">
+                      {/* 整体状态 */}
+                      <div className="flex items-center gap-3">
+                        {runDetail.status === 'success' ? (
+                          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                        ) : runDetail.status === 'failed' ? (
+                          <XCircle className="h-4 w-4 text-red-400" />
+                        ) : (
+                          <Clock className="h-4 w-4 text-amber-400 animate-pulse" />
+                        )}
+                        <span className={`text-sm font-medium ${
+                          runDetail.status === 'success' ? 'text-emerald-300' :
+                          runDetail.status === 'failed' ? 'text-red-300' :
+                          'text-amber-300'
+                        }`}>
+                          {runDetail.status === 'success' ? '执行成功' :
+                           runDetail.status === 'failed' ? '执行失败' :
+                           runDetail.status === 'running' ? '执行中' : runDetail.status}
+                        </span>
+                        <Badge variant="outline" className="text-[10px] h-4 font-mono ml-auto text-slate-400 border-slate-700">
+                          总耗时 {runDetail.duration_ms ?? 0}ms
+                        </Badge>
+                      </div>
+
+                      {/* 错误信息 */}
+                      {runDetail.status === 'failed' && (runDetail as { error_message?: string }).error_message && (
+                        <div className="bg-red-900/20 border border-red-800/50 rounded-md px-3 py-2 text-xs text-red-300 font-mono break-words">
+                          {runDetail.error_message}
+                        </div>
+                      )}
+
+                      {/* 最终输出 */}
+                      <div>
+                        <div className="text-[11px] text-slate-400 mb-1 flex items-center justify-between">
+                          <span>最终输出</span>
+                          {finalOutput !== undefined && finalOutput !== null && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-4 text-[10px] text-slate-400 hover:text-slate-200 px-1"
+                              onClick={() => navigator.clipboard?.writeText(String(finalOutput))}
+                            >
+                              <Copy className="h-3 w-3 mr-1" />复制
+                            </Button>
+                          )}
+                        </div>
+                        <div className="bg-slate-950 border border-slate-700 rounded-md p-2 font-mono text-[11px] text-slate-200 max-h-24 overflow-y-auto whitespace-pre-wrap break-words">
+                          {finalOutput === undefined || finalOutput === null ? (
+                            <span className="text-slate-600">暂无输出</span>
+                          ) : typeof finalOutput === 'string' ? (
+                            finalOutput
+                          ) : (
+                            JSON.stringify(finalOutput, null, 2)
+                          )}
+                        </div>
+                      </div>
+
+                      {/* 节点列表 */}
+                      <div className="mt-1">
+                        <div className="text-[11px] text-slate-400 mb-1">节点执行顺序</div>
+                        <div className="space-y-1">
+                          {(runDetail.node_runs || []).map((nr: { node_id: string; node_type: string; status: string; duration_ms?: number; output?: unknown; input?: unknown; error?: string }) => (
+                            <NodeRunItem key={nr.node_id} nr={nr} />
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </TabsContent>
+                <TabsContent value="log" className="mt-1 p-0 h-[calc(100%-28px)]">
+                  <div className="h-full overflow-y-auto p-2 font-mono text-[11px] space-y-0.5 leading-relaxed">
+                    {executionLog.length === 0 ? (
+                      <p className="text-slate-600">点击「运行」按钮运行工作流...</p>
+                    ) : (
+                      executionLog.map((log, i) => (
+                        <p key={i} className={
+                          log.includes('失败') || log.includes('错误') ? 'text-red-400' :
+                          log.includes('成功') ? 'text-emerald-400' :
+                          log.includes('审批') || log.includes('暂停') ? 'text-amber-400' :
+                          'text-slate-400'
+                        }>{log}</p>
+                      ))
+                    )}
+                  </div>
+                </TabsContent>
+              </Tabs>
+              <Button variant="ghost" size="sm" className="h-5 text-[10px] ml-2" onClick={clearLogs}>清空</Button>
             </div>
           </div>
         </div>
