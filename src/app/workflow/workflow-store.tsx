@@ -86,6 +86,15 @@ interface WorkflowState {
   // 执行历史
   loadExecutionHistory: () => void;
   replayExecution: (executionId: string) => void;
+
+  // 真实后端
+  workflowId: string;
+  workflowName: string;
+  runDetail: { status: string; node_runs?: { node_id: string; node_type: string; status: string; output?: unknown; error?: string; duration_ms?: number }[] } | null;
+  finalOutput: unknown | undefined;
+  saveWorkflowRemote: () => Promise<boolean>;
+  runWorkflowRemote: (inputs: Record<string, unknown>) => Promise<boolean>;
+  loadRunsRemote: () => Promise<void>;
 }
 
 let nodeIdCounter = 100;
@@ -1009,6 +1018,148 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       },
     ];
     set({ executionHistory: mockHistory });
+  },
+
+  // ========== 真实后端执行 ==========
+
+  workflowId: 'wf-default',
+  workflowName: '默认工作流',
+  runDetail: null as { status: string; node_runs?: { node_id: string; node_type: string; status: string; output?: unknown; error?: string; duration_ms?: number }[] } | null,
+  finalOutput: undefined as unknown | undefined,
+
+  saveWorkflowRemote: async () => {
+    const { nodes, edges, workflowId, workflowName, addLog } = get();
+    try {
+      const graph = {
+        version: '1.0', nodes, edges };
+      const res = await fetch(`/api/v1/workflows/${workflowId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: workflowName, graph_json: graph }),
+      });
+      const data = await res.json();
+      if (data.code !== 0) throw new Error(data.msg || '保存失败');
+      addLog('工作流已保存到服务端');
+      return true;
+    } catch (e) {
+      addLog(`保存失败：${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  },
+
+  runWorkflowRemote: async (inputs: Record<string, unknown>) => {
+    const { nodes, edges, workflowId, validateGraph, addLog, resetNodeStatuses, setNodeStatus, setNodeResult, setNodeError, appendStreamingOutput, handleExecutionEvent } = get();
+    const errors = validateGraph();
+    if (errors.length > 0) {
+      addLog(`校验失败：${errors.length} 个错误`);
+      return false;
+    }
+    resetNodeStatuses();
+    set({ isRunning: true, runDetail: null, finalOutput: undefined });
+
+    try {
+      // 先保存最新图
+      await get().saveWorkflowRemote();
+
+      addLog('开始执行工作流...');
+      const res = await fetch(`/api/v1/workflows/${workflowId}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ inputs }),
+      });
+      const data = await res.json();
+      if (data.code !== 0 || !data.data) {
+        throw new Error(data.msg || '执行失败');
+      }
+      const run = data.data;
+      set({ currentRunId: run.id });
+      addLog(`运行 ${run.id}，状态: ${run.status}`);
+
+      // 轮询获取节点运行详情
+      const pollDetail = async (): Promise<void> => {
+        return new Promise((resolve) => {
+          const interval = setInterval(async () => {
+          try {
+            const r = await fetch(`/api/v1/workflows/runs/${run.id}`);
+            const d = await r.json();
+            if (d.code === 0 && d.data) {
+              const detail = d.data;
+              set({ runDetail: detail });
+              // 更新节点状态
+              for (const nr of detail.node_runs || []) {
+                if (nr.status === 'running') {
+                  setNodeStatus(nr.node_id, 'running');
+                } else if (nr.status === 'success') {
+                  setNodeResult(nr.node_id, nr.output, nr.duration_ms || 0);
+                  // LLM 节点把 output.content 设为 streaming 输出
+                  if (nr.node_type === 'llm' && nr.output && typeof nr.output === 'object' && 'content' in nr.output) {
+                    appendStreamingOutput(nr.node_id, String((nr.output as Record<string, unknown>).content || ''));
+                  }
+                } else if (nr.status === 'failed') {
+                  setNodeError(nr.node_id, nr.error || '执行失败');
+                }
+              }
+              if (detail.status === 'success' || detail.status === 'failed') {
+                clearInterval(interval);
+                set({ isRunning: false, finalOutput: detail.final_output });
+                if (detail.status === 'success') {
+                  addLog(`工作流执行成功，耗时 ${detail.duration_ms || 0}ms`);
+                } else {
+                  addLog(`工作流执行失败：${detail.error_message || '未知错误'}`);
+                }
+                resolve();
+              }
+            }
+          } catch {
+              // ignore
+            }
+          }, 1000);
+          // 超时保护
+          setTimeout(() => { clearInterval(interval); resolve(); }, 120000);
+        });
+      };
+
+      // 初始加载一次详情后开始轮询
+      await pollDetail();
+
+      handleExecutionEvent({
+        event_type: 'workflow_finished',
+        run_id: run.id,
+        timestamp: Date.now(),
+      });
+
+      return true;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      addLog(`执行失败：${msg}`);
+      set({ isRunning: false });
+      return false;
+    }
+  },
+
+  loadRunsRemote: async () => {
+    const { workflowId } = get();
+    try {
+      const res = await fetch(`/api/v1/workflows/${workflowId}/runs`);
+      const d = await res.json();
+      if (d.code === 0 && d.data) {
+        const mapped = d.data.map((r: Record<string, unknown>) => ({
+          execution_id: r.id,
+          workflow_id: r.workflow_id,
+          workflow_version: '1.0',
+          status: r.status as 'success' | 'failed' | 'running',
+          trigger_type: 'manual',
+          started_at: r.started_at as string,
+          finished_at: r.finished_at as string,
+          duration_ms: (r.duration_ms as number) || 0,
+          node_executions: [],
+          outputs: r.final_output as Record<string, unknown>,
+        }));
+        set({ executionHistory: mapped });
+      }
+    } catch {
+        // ignore
+      }
   },
 
   replayExecution: (executionId) => {

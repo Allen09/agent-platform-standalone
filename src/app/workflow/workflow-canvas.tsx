@@ -100,6 +100,9 @@ function WorkflowCanvasInner() {
     executionHistory,
     replayExecution,
     resetNodeStatuses,
+    runWorkflowRemote,
+    saveWorkflowRemote,
+    loadRunsRemote,
   } = useWorkflowStore();
 
   const [nodes, setNodes] = useState<Node<NodeData>[]>(storeNodes);
@@ -109,6 +112,8 @@ function WorkflowCanvasInner() {
   const [versionPanelOpen, setVersionPanelOpen] = useState(false);
   const [historyPanelOpen, setHistoryPanelOpen] = useState(false);
   const [approvalNote, setApprovalNote] = useState('');
+  const [runDialogOpen, setRunDialogOpen] = useState(false);
+  const [runInput, setRunInput] = useState('');
 
   // 同步 store 到本地
   useEffect(() => {
@@ -231,12 +236,32 @@ function WorkflowCanvasInner() {
     addLog(`版本 ${currentVersion} 已保存`);
   }, [saveVersion, versionSummary, currentVersion, addLog]);
 
-  // 执行
-  const handleExecute = useCallback(async () => {
+  // 执行 - 打开输入弹窗
+  const handleExecute = useCallback(() => {
+    setRunInput('你好，请介绍一下自己');
+    setRunDialogOpen(true);
+  }, []);
+
+  const confirmRun = useCallback(async () => {
+    setRunDialogOpen(false);
     clearLogs();
     resetNodeStatuses();
-    await executeWorkflow({ query: '你好，请介绍一下自己' });
-  }, [executeWorkflow, clearLogs, resetNodeStatuses]);
+    await runWorkflowRemote({ query: runInput });
+    // 刷新历史
+    loadRunsRemote();
+  }, [runWorkflowRemote, clearLogs, resetNodeStatuses, runInput, loadRunsRemote]);
+
+  // 历史面板打开时刷新
+  useEffect(() => {
+    if (historyPanelOpen) {
+      loadRunsRemote();
+    }
+  }, [historyPanelOpen, loadRunsRemote]);
+
+  // 保存到服务端
+  const handleSaveRemote = useCallback(async () => {
+    await saveWorkflowRemote();
+  }, [saveWorkflowRemote]);
 
   // 恢复执行（审批通过）
   const handleApprove = useCallback(async () => {
@@ -288,7 +313,7 @@ function WorkflowCanvasInner() {
           <Clock className="h-3.5 w-3.5 mr-1.5" />
           历史
         </Button>
-        <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleSave}>
+        <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleSaveRemote}>
           <Save className="h-3.5 w-3.5 mr-1.5" />
           保存
         </Button>
@@ -484,6 +509,35 @@ function WorkflowCanvasInner() {
         {/* 右侧配置面板 */}
         <ConfigPanel />
       </div>
+
+      {/* 运行输入对话框 */}
+      <Dialog open={runDialogOpen} onOpenChange={setRunDialogOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>运行工作流</DialogTitle>
+            <DialogDescription>
+              输入初始参数，将作为 Start 节点的输入传递给工作流。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            <div>
+              <Label className="text-xs">query (输入文本)</Label>
+              <Textarea
+                value={runInput}
+                onChange={(e) => setRunInput(e.target.value)}
+                className="mt-1 h-28 text-sm resize-none font-mono"
+                placeholder="输入你想发送给工作流的文本..."
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" size="sm" onClick={() => setRunDialogOpen(false)}>取消</Button>
+            <Button size="sm" onClick={confirmRun} disabled={isRunning} className="bg-emerald-600 hover:bg-emerald-700">
+              {isRunning ? '运行中...' : '开始运行'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* 保存版本对话框 */}
       <Dialog open={saveDialogOpen} onOpenChange={setSaveDialogOpen}>

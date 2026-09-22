@@ -1,0 +1,52 @@
+import { queryDb, apiSuccess, apiError } from '@/lib/db';
+
+function genId(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// GET /api/v1/workflows - 工作流列表
+export async function GET() {
+  try {
+    const { rows } = await queryDb(
+      'SELECT id, name, description, created_at, updated_at FROM workflows ORDER BY updated_at DESC LIMIT 50'
+    );
+    const list = (rows as Record<string, unknown>[]).map((r) => ({
+      id: r.id,
+      name: r.name,
+      description: r.description || '',
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    }));
+    return apiSuccess(list);
+  } catch (e) {
+    return apiError(e instanceof Error ? e.message : '查询失败');
+  }
+}
+
+// POST /api/v1/workflows - 新建工作流
+export async function POST(request: Request) {
+  try {
+    const body = await request.json();
+    const id = body.id || genId('wf');
+    const name = body.name || '未命名工作流';
+    const description = body.description || '';
+    const graphJson = body.graph_json || { nodes: [], edges: [] };
+
+    const { rows } = await queryDb(
+      'INSERT INTO workflows (id, name, description, graph_json) VALUES ($1, $2, $3, $4) RETURNING id, name, description, graph_json, created_at, updated_at',
+      [id, name, description, graphJson]
+    );
+    const list = rows as Record<string, unknown>[];
+    const r = list[0];
+    return apiSuccess({
+      id: r.id,
+      name: r.name,
+      description: r.description || '',
+      graph_json: r.graph_json,
+      created_at: r.created_at,
+      updated_at: r.updated_at,
+    }, '创建成功');
+  } catch (e) {
+    return apiError(e instanceof Error ? e.message : '创建失败');
+  }
+}

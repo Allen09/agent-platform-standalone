@@ -50,6 +50,7 @@ export async function POST(
   try {
     const { id } = await params;
     const body = await request.json();
+    const inputArgs = body.input_args ?? body.arguments ?? body ?? {};
 
     const toolResult = await queryDb('SELECT * FROM mcp_tools WHERE id = $1', [id]);
     if (toolResult.rows.length === 0) {
@@ -61,22 +62,36 @@ export async function POST(
       return apiError('工具已禁用，无法执行', 1, 400);
     }
 
-    // 桩实现：模拟工具执行
-    const latency = 100 + Math.floor(Math.random() * 300);
-    await new Promise((resolve) => setTimeout(resolve, latency));
+    // 查找所属 MCP 连接
+    const sourceService = tool.source_service as string;
+    const connResult = await queryDb(
+      'SELECT id, status, transport, url FROM mcp_connections WHERE name = $1 LIMIT 1',
+      [sourceService],
+    );
 
-    return apiSuccess(
-      {
-        success: true,
-        result: {
-          tool: tool.name,
-          params: body,
-          output: `工具执行结果（模拟）：${tool.description}`,
-          timestamp: new Date().toISOString(),
-        },
-        latency_ms: latency,
-      },
-      '执行成功',
+    if (connResult.rows.length === 0) {
+      return apiError(
+        `工具执行失败：未找到所属 MCP 连接「${sourceService}」，请先在连接管理中配置`,
+        2,
+        400,
+      );
+    }
+
+    const conn = connResult.rows[0] as Record<string, unknown>;
+    if (conn.status !== 'connected') {
+      return apiError(
+        `工具执行失败：所属 MCP 连接「${sourceService}」当前状态为 ${conn.status}，未就绪，请先检查连接`,
+        3,
+        400,
+      );
+    }
+
+    // 当前版本未接入真实 MCP 客户端调用，返回连接未就绪的可读错误
+    // 后续接入 FastMCP/SDK 时在此处替换为真实调用
+    return apiError(
+      `工具执行失败：所属 MCP 连接「${sourceService}」的客户端调用尚未接入，当前为只读模式`,
+      4,
+      501,
     );
   } catch (err) {
     console.error('[mcp/tools/:id POST] error:', err);

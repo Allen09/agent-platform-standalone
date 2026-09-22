@@ -1,0 +1,52 @@
+import { queryDb, apiSuccess, apiError } from '@/lib/db';
+
+// GET /api/v1/workflows/runs/:runId - 运行详情（含节点执行）
+export async function GET(
+  _request: Request,
+  { params }: { params: Promise<{ runId: string }> },
+) {
+  try {
+    const { runId } = await params;
+
+    const runRes = await queryDb('SELECT * FROM workflow_runs WHERE id = $1', [runId]);
+    if (runRes.rows.length === 0) {
+      return apiError('运行记录不存在', 404, 404);
+    }
+
+    const r = runRes.rows[0] as Record<string, unknown>;
+
+    const nodesRes = await queryDb(
+      `SELECT * FROM workflow_node_runs WHERE run_id = $1 ORDER BY started_at ASC`,
+      [runId],
+    );
+
+    const nodeRuns = (nodesRes.rows as Record<string, unknown>[]).map((n) => ({
+      id: n.id,
+      node_id: n.node_id,
+      node_type: n.node_type,
+      status: n.status,
+      input: n.input,
+      output: n.output,
+      error: n.error,
+      started_at: n.started_at ? new Date(n.started_at as string).toISOString() : '',
+      finished_at: n.finished_at ? new Date(n.finished_at as string).toISOString() : '',
+      duration_ms: n.duration_ms,
+    }));
+
+    return apiSuccess({
+      id: r.id,
+      workflow_id: r.workflow_id,
+      status: r.status,
+      trigger_input: r.trigger_input,
+      final_output: r.final_output,
+      error_message: r.error_message,
+      started_at: r.started_at ? new Date(r.started_at as string).toISOString() : '',
+      finished_at: r.finished_at ? new Date(r.finished_at as string).toISOString() : null,
+      duration_ms: r.duration_ms ?? null,
+      node_runs: nodeRuns,
+    });
+  } catch (err) {
+    console.error('[workflows/runs/:runId GET] error:', err);
+    return apiError('获取运行详情失败', 1, 500);
+  }
+}
