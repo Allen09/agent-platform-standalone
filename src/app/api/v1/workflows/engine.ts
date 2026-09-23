@@ -1,6 +1,7 @@
 import { queryDb } from '@/lib/db';
-import { chatCompletion } from '@/lib/litellm';
+import { chatCompletion, chatCompletionStream } from '@/lib/litellm';
 import { safeEvalBoolean, safeEvalValue, renderTemplate } from '@/lib/safe-expr';
+import { emitWorkflowEvent } from './workflow-events';
 
 // ========== Schema 保障 ==========
 
@@ -388,6 +389,15 @@ async function runAndRecord(
   let nodeError: string | undefined;
   let status: 'success' | 'failed' = 'success';
 
+  // 发射 node_started 事件
+  emitWorkflowEvent({
+    type: 'node_started',
+    run_id: ctx.runId,
+    node_id: node.id,
+    node_type: node.type,
+    iteration: iteration ?? null,
+  });
+
   try {
     const r = await executor();
     nodeOutput = r.output;
@@ -432,6 +442,29 @@ async function runAndRecord(
     iteration,
   };
   ctx.nodeResults.push(result);
+
+  // 发射 node_completed / node_failed 事件
+  if (status === 'success') {
+    emitWorkflowEvent({
+      type: 'node_completed',
+      run_id: ctx.runId,
+      node_id: node.id,
+      node_type: node.type,
+      iteration: iteration ?? null,
+      output: nodeOutput,
+      duration_ms: durationMs,
+    });
+  } else {
+    emitWorkflowEvent({
+      type: 'node_failed',
+      run_id: ctx.runId,
+      node_id: node.id,
+      node_type: node.type,
+      iteration: iteration ?? null,
+      error: nodeError || '',
+      duration_ms: durationMs,
+    });
+  }
 
   return { status, output: nodeOutput, error: nodeError };
 }
@@ -480,6 +513,77 @@ async function executeStartNode(
   return 'continue';
 }
 
+// LLM 流式调用辅助：流式读取网关 SSE，逐 token 发 llm_chunk 事件，返回完整文本
+async function streamLlmCall(
+  ctx: ExecContext,
+  nodeId: string,
+  model: string,
+  messages: Array<{ role: string; content: string }>,
+  options: { temperature?: number; max_tokens?: number } = {},
+): Promise<string> {
+  const result = await chatCompletionStream(model, messages as never, options as never);
+  if (!result.success || !result.stream) {
+    // 流式失败，回退到非流式
+    const fallback = await chatCompletion(model, messages as never, options as never);
+    if (!fallback.success || !fallback.data) {
+      throw new Error(fallback.error?.message || 'LLM 调用失败');
+    }
+    const content = fallback.data.content || '';
+    // 回退情况下也发一个 chunk 表示完整内容
+    emitWorkflowEvent({
+      type: 'llm_chunk',
+      run_id: ctx.runId,
+      node_id: nodeId,
+      content,
+    });
+    return content;
+  }
+
+  const reader = result.stream.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let fullContent = '';
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      // 按行解析 SSE
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || ''; // 最后一行可能不完整，留到下次
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (!trimmed.startsWith('data:')) continue;
+        const dataStr = trimmed.slice(5).trim();
+        if (!dataStr || dataStr === '[DONE]') continue;
+
+        try {
+          const data = JSON.parse(dataStr);
+          const delta = data?.choices?.[0]?.delta?.content;
+          if (delta && typeof delta === 'string') {
+            fullContent += delta;
+            emitWorkflowEvent({
+              type: 'llm_chunk',
+              run_id: ctx.runId,
+              node_id: nodeId,
+              content: delta,
+            });
+          }
+        } catch {
+          // 忽略解析失败的行
+        }
+      }
+    }
+    return fullContent;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function executeLlmNode(
   ctx: ExecContext,
   node: GraphNode,
@@ -501,14 +605,10 @@ async function executeLlmNode(
       model = modelAlias;
     }
 
-    const result = await chatCompletion(model, [
+    const content = await streamLlmCall(ctx, node.id, model, [
       { role: 'user', content: renderedPrompt },
     ], { temperature, max_tokens: 1024 });
 
-    if (!result.success || !result.data) {
-      throw new Error(result.error?.message || 'LLM 调用失败');
-    }
-    const content = result.data.content || '';
     return { output: { output: content } };
   });
 
@@ -930,13 +1030,79 @@ async function executeLlmNodeInLoop(
     let model = 'deepseek-chat';
     if (modelAlias && modelAlias !== 'default-model') model = modelAlias;
 
-    const result = await chatCompletion(model, [
-      { role: 'user', content: renderedPrompt },
-    ], { temperature, max_tokens: 1024 });
+    // 流式调用 LLM，逐 token 发射事件
+    const result = await chatCompletionStream(model, [{ role: 'user', content: renderedPrompt }] as never, { temperature, max_tokens: 1024 } as never);
+    let fullContent = '';
+    let finishReason = '';
+    let promptTokens = 0, completionTokens = 0, totalTokens = 0;
 
-    if (!result.success || !result.data) throw new Error(result.error?.message || 'LLM 调用失败');
-    const content = result.data.content || '';
-    return { output: { output: content } };
+    if (!result.success || !result.stream) {
+      // 流式失败回退到非流式
+      const fallback = await chatCompletion(model, [{ role: 'user', content: renderedPrompt }] as never, { temperature, max_tokens: 1024 } as never);
+      if (!fallback.success || !fallback.data) {
+        throw new Error(fallback.error?.message || 'LLM 调用失败');
+      }
+      fullContent = fallback.data.content || '';
+      emitWorkflowEvent({
+        type: 'llm_chunk',
+        run_id: ctx.runId,
+        node_id: node.id,
+        iteration: iteration,
+        content: fullContent,
+      });
+    } else {
+      const reader = result.stream.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || !trimmed.startsWith('data:')) continue;
+            const dataStr = trimmed.slice(5).trim();
+            if (!dataStr || dataStr === '[DONE]') continue;
+            try {
+              const data = JSON.parse(dataStr);
+              const delta = data?.choices?.[0]?.delta?.content;
+              if (delta && typeof delta === 'string') {
+                fullContent += delta;
+                emitWorkflowEvent({
+                  type: 'llm_chunk',
+                  run_id: ctx.runId,
+                  node_id: node.id,
+                  iteration: iteration,
+                  content: delta,
+                });
+              }
+              if (data?.usage) {
+                promptTokens = data.usage.prompt_tokens ?? 0;
+                completionTokens = data.usage.completion_tokens ?? 0;
+                totalTokens = data.usage.total_tokens ?? 0;
+              }
+              if (data?.choices?.[0]?.finish_reason) {
+                finishReason = data.choices[0].finish_reason;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+
+    return {
+      output: { output: fullContent },
+      output_content: fullContent,
+      finish_reason: finishReason,
+      usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens, total_tokens: totalTokens },
+    };
   }, iteration);
 
   if (r.status === 'failed') {
@@ -1036,6 +1202,79 @@ async function executeConditionNodeInLoop(
 
 // ========== 主执行函数（指针式推进） ==========
 
+export interface StartRunResult {
+  runId: string;
+  status: 'running' | 'failed';
+  errorMessage?: string;
+  startedAt: Date;
+}
+
+/**
+ * 启动工作流（异步模式）：
+ * - 先做图校验和初始化
+ * - 创建 running 状态的 run 记录
+ * - 后台异步执行（通过事件总线推送进度）
+ * - 立即返回 runId
+ */
+export async function startWorkflowRun(
+  workflowId: string,
+  graph: GraphData,
+  triggerInput: Record<string, unknown> = {},
+): Promise<StartRunResult> {
+  await ensureSchema();
+  const runId = genId('run');
+  const startedAt = new Date();
+
+  // 初始校验
+  const errors = validateGraph(graph);
+  if (errors.length > 0) {
+    const finishedAt = new Date();
+    const errorMessage = errors.join('；');
+    await queryDb(
+      `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, error_message, started_at, finished_at, duration_ms)
+       VALUES ($1, $2, 'failed', $3::jsonb, $4, $5, $6, $7)`,
+      [runId, workflowId, JSON.stringify(triggerInput), errorMessage, startedAt, finishedAt, 0],
+    );
+    emitWorkflowEvent({
+      type: 'run_failed',
+      run_id: runId,
+      workflow_id: workflowId,
+      status: 'failed',
+      error_message: errorMessage,
+      duration_ms: 0,
+    });
+    return { runId, status: 'failed', errorMessage, startedAt };
+  }
+
+  // 插入运行记录（running）
+  await queryDb(
+    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at)
+     VALUES ($1, $2, 'running', $3::jsonb, $4)`,
+    [runId, workflowId, JSON.stringify(triggerInput), startedAt],
+  );
+
+  // 发射 run_started 事件
+  emitWorkflowEvent({
+    type: 'run_started',
+    run_id: runId,
+    workflow_id: workflowId,
+    trigger_input: triggerInput,
+  });
+
+  // 后台异步执行（fire-and-forget）
+  setImmediate(() => {
+    executeWorkflowMain(runId, workflowId, graph, triggerInput, startedAt).catch((err) => {
+      console.error('[workflow engine] background execute error:', err);
+    });
+  });
+
+  return { runId, status: 'running', startedAt };
+}
+
+/**
+ * 同步执行工作流（等待完成后返回完整结果）
+ * 兼容旧调用方式，内部通过 executeWorkflowMain 执行
+ */
 export async function executeWorkflow(
   workflowId: string,
   graph: GraphData,
@@ -1055,6 +1294,14 @@ export async function executeWorkflow(
        VALUES ($1, $2, 'failed', $3::jsonb, $4, $5, $6, $7)`,
       [runId, workflowId, JSON.stringify(triggerInput), errorMessage, startedAt, finishedAt, 0],
     );
+    emitWorkflowEvent({
+      type: 'run_failed',
+      run_id: runId,
+      workflow_id: workflowId,
+      status: 'failed',
+      error_message: errorMessage,
+      duration_ms: 0,
+    });
     return {
       runId,
       status: 'failed',
@@ -1074,6 +1321,24 @@ export async function executeWorkflow(
     [runId, workflowId, JSON.stringify(triggerInput), startedAt],
   );
 
+  emitWorkflowEvent({
+    type: 'run_started',
+    run_id: runId,
+    workflow_id: workflowId,
+    trigger_input: triggerInput,
+  });
+
+  return executeWorkflowMain(runId, workflowId, graph, triggerInput, startedAt);
+}
+
+// 真正的主执行逻辑（供 startWorkflowRun 和 executeWorkflow 共用）
+async function executeWorkflowMain(
+  runId: string,
+  workflowId: string,
+  graph: GraphData,
+  triggerInput: Record<string, unknown>,
+  startedAt: Date,
+): Promise<RunResult> {
   const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
   const ctx: ExecContext = {
     graph,
@@ -1192,6 +1457,25 @@ async function finishWorkflow(ctx: ExecContext, startedAt: Date): Promise<RunRes
       ctx.runId,
     ],
   );
+
+  // 发射终态事件
+  if (runStatus === 'success') {
+    emitWorkflowEvent({
+      type: 'run_completed',
+      run_id: ctx.runId,
+      status: 'success',
+      final_output: finalOutput,
+      duration_ms: durationMs,
+    });
+  } else {
+    emitWorkflowEvent({
+      type: 'run_failed',
+      run_id: ctx.runId,
+      status: 'failed',
+      error_message: errorMessage || '执行失败',
+      duration_ms: durationMs,
+    });
+  }
 
   return {
     runId: ctx.runId,

@@ -1,0 +1,42 @@
+Phase 2「执行可视化」：让 Workflow 运行时实时呈现节点执行过程与 LLM 流式输出。当前 POST /workflows/{id}/run 是同步阻塞执行、全部跑完才一次性返回结果，用户在长链路/分支/循环时看不到中间过程。请改造为"异步执行 + SSE 实时事件 + 画布节点高亮 + LLM 流式"，同时不破坏已有的最终结果落库与历史/详情能力。
+
+【为什么用 SSE 而不是 WebSocket】这是服务端到浏览器的单向推送，SSE 更适合：Next.js Route Handler 天然支持流式响应、常驻 Node 进程稳定、浏览器用原生 EventSource 即可、自动重连。请用 SSE 实现，不要为此引入额外 ws 服务/依赖。
+
+一、执行改异步
+1. POST /api/v1/workflows/{id}/run：创建 workflow_runs（status=running）后，立即返回 { run_id, status:'running' }，不再阻塞等待执行完成。真正的引擎执行在同一 Node 进程后台异步进行（当前是常驻预览/部署进程，可用；不要依赖 serverless 冻结环境）。
+2. 后台执行期间，通过一个按 run_id 分组的进程内事件总线（Node EventEmitter 即可）发射事件；执行结束照常把 run/node runs 持久化到 workflow_runs / workflow_node_runs（含循环 iteration），与现在一致。
+3. 健壮性：同一 run 重复 POST 仍按现有规则处理；后台执行的异常必须被捕获并把 run 置为 failed、发射失败事件，绝不能让进程崩溃或 run 永远 running。
+
+二、SSE 事件接口
+GET /api/v1/runs/{runId}/events：返回 Content-Type: text/event-stream，按时间序推送：
+- run_started：{ run_id, workflow_id, trigger_input }
+- node_started：{ run_id, node_id, node_type, iteration? }
+- node_completed：{ run_id, node_id, node_type, iteration?, output, duration_ms }
+- node_failed：{ run_id, node_id, node_type, iteration?, error }
+- llm_chunk：{ run_id, node_id, delta }（仅 LLM 节点流式 token）
+- run_completed：{ run_id, status:'success', final_output, duration_ms }
+- run_failed：{ run_id, status:'failed', error_message, duration_ms }
+要求：
+- 客户端连上时，若该 run 已结束，立即补发一次终态（run_completed/run_failed）后关闭；若 run 正在执行，先可补发其已发生的节点状态，再续推后续事件，保证刷新/晚进入也能看到正确状态。
+- 每条 SSE 消息用标准 data: <json>\n\n；可加注释行心跳（如每 20s 一个 ": ping"）防代理超时。
+- 路由请显式 export const runtime='nodejs'，并确保不被静态缓存。
+
+三、LLM 流式
+- LLM 节点执行时对 LiteLLM 使用 stream（OpenAI 兼容 stream=true），边收到 token 边发 llm_chunk，同时累积全文，最终以完整文本作为该节点 output 落库（保持现有 output 结构 { output: 全文 }）。
+- 网关地址仍按现有机制（app_settings 优先、env 兜底）读取；非流式网关/异常时自动回退为一次性返回，不能因此报错。
+
+四、前端（workflow 画布）
+1. 点"执行"：POST /run 拿到 run_id 后，用 EventSource 订阅 /api/v1/runs/{runId}/events；底部面板切换为实时视图。
+2. 节点高亮：node_started → 该节点运行中（脉冲/蓝色描边）；node_completed → 绿色；node_failed → 红色+错误图标；循环体节点按 iteration 正常展示。分支未被选中时保持中性样式，被走中的分支可高亮。
+3. LLM 流式：对应节点卡片/结果面板实时追加 llm_chunk 文本。
+4. 终态：收到 run_completed/run_failed 后关闭 EventSource，展示最终输出与总耗时、逐节点 input/output（沿用现有"执行结果"区）。
+5. 兜底：若 EventSource 不可用/中断重连失败，退化为按 run_id 轮询 run 详情（GET /runs/{runId}，该接口保留并能返回完整 node_runs/final_output），保证结果一定能看到——避免回到之前"空等/undefined"的问题。run_id 读取继续兼容 run.run_id ?? run.id。
+
+五、硬性验收（next build 通过；请真实建临时工作流验证后删除）
+1. 一个含 4+ 节点（start→llm→llm→end）的工作流：运行时通过 SSE 能看到节点依次 node_started/node_completed，画布节点按顺序 脉冲→绿，最终 final 正确、runs 表与 node_runs 表落库与改造前一致。
+2. LLM 节点：能收到多条 llm_chunk 并在界面逐步显示，最终聚合文本与一次性结果一致；历史/详情接口 output 完整。
+3. 分支工作流：只高亮被选中的分支与节点，未选分支保持中性。
+4. 异常链路（可把网关地址临时改错）：节点 node_failed、run_failed 正常推送，run 置 failed 不卡死。
+5. 晚进入/刷新：run 已结束后再订阅 events，仍能收到终态；run 详情接口可独立给出完整结果。
+6. 现有线性、if_else/switch、loop 三种模式的最终执行结果不回归。
+完成后汇报：新增/修改文件、事件协议、每条验收实际结果、以及如何在界面观察到实时高亮与流式。

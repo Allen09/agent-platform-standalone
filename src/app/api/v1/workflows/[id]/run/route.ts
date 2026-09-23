@@ -1,9 +1,9 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
-import { executeWorkflow, type GraphData } from '../../engine';
+import { startWorkflowRun, type GraphData } from '../../engine';
 
 export const runtime = 'nodejs';
 
-// POST /api/v1/workflows/:id/run - 执行工作流
+// POST /api/v1/workflows/:id/run - 触发工作流执行（异步，立即返回 running）
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -26,30 +26,19 @@ export async function POST(
       return apiError('工作流为空，无法执行', 1, 400);
     }
 
-    const result = await executeWorkflow(id, graph, triggerInput);
+    // 异步启动：立即返回 run_id 和 running 状态
+    // 执行过程通过事件总线推送，前端可通过 SSE 订阅 /runs/{runId}/events
+    const result = await startWorkflowRun(id, graph, triggerInput);
 
     return apiSuccess(
       {
         run_id: result.runId,
         status: result.status,
         trigger_input: triggerInput,
-        final_output: result.finalOutput,
-        error_message: result.errorMessage,
         started_at: result.startedAt.toISOString(),
-        finished_at: result.finishedAt.toISOString(),
-        duration_ms: result.durationMs,
-        node_runs: result.nodeResults.map((n: { nodeId: string; nodeType: string; status: string; input?: unknown; output?: unknown; error?: string; durationMs?: number; iteration?: number }) => ({
-          node_id: n.nodeId,
-          node_type: n.nodeType,
-          status: n.status,
-          input: n.input,
-          output: n.output,
-          error: n.error,
-          duration_ms: n.durationMs,
-          iteration: n.iteration,
-        })),
+        error_message: result.status === 'failed' ? result.errorMessage : undefined,
       },
-      result.status === 'success' ? '执行成功' : '执行失败',
+      result.status === 'running' ? '已开始执行' : '执行失败',
     );
   } catch (err) {
     console.error('[workflows/:id/run POST] error:', err);
