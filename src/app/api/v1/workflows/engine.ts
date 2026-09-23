@@ -1760,15 +1760,31 @@ export async function resumeFromHuman(
   const stateJson = ckptRows[0].state_json;
 
   // 6. 构造 human 节点 output
-  const humanOutput: Record<string, unknown> = {
-    decision,
-    comment: comment || '',
-    approved_by: 'system', // 简化，实际应该从用户上下文取
-    modifications,
-  };
+  let humanOutput: Record<string, unknown>;
+  if (decision === 'rejected' && onReject === 'fallback_value') {
+    // 拒绝 + fallback_value：用配置的 fallback 值作为节点输出
+    const fb = humanNode.data.fallback_value;
+    humanOutput = {
+      decision,
+      comment: comment || '',
+      approved_by: 'system',
+      modifications: {},
+      // 直接暴露 fallback_value 作为输出，方便后继引用
+      fallback_value: fb ?? null,
+      value: fb ?? null,
+    };
+  } else {
+    humanOutput = {
+      decision,
+      comment: comment || '',
+      approved_by: 'system', // 简化，实际应该从用户上下文取
+      modifications,
+    };
+  }
 
   // 7. 更新 node_run（从 waiting_human 变 success 或 failed）
   const finishedAt = new Date();
+  // abort 才标记 failed，continue 和 fallback_value 都标记 success（节点本身算执行完）
   const nodeStatus = decision === 'rejected' && onReject === 'abort' ? 'failed' : 'success';
   const humanError = decision === 'rejected' && onReject === 'abort' ? '人工拒绝' : null;
   try {

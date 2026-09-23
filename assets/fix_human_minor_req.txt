@@ -1,0 +1,21 @@
+人工审批核心能力我已独立真实回归通过（挂起 waiting_human、批准并修改 amount=888 后 LLM 用新值、越权变量拒绝、拒绝→failed 人工拒绝、重复 approve 幂等、检查点写入）。但有两处需要收尾修复：
+
+【Bug 1：run 处于 waiting_human 期间订阅 SSE，不回放 human_waiting 事件】
+- 实测：run=waiting_human（waiting_node_id=human_1）时，GET /api/v1/workflows/runs/{runId}/events 连接能正常保持（挂起等待后续事件），但连接建立后不推送任何事件，也不回放 human_waiting；只在审批后续动作时才有事件。
+- 对已经结束的 run，回放是正常的（能补发 run_completed）。问题只出在"正在等待人工"这一状态。
+- 修复：客户端在 run 为 waiting_human 时订阅 events，必须立即回放/推送一次当前的 human_waiting 事件（含 node_id、approval_prompt(已变量替换)、approval_mode、modify_schema、当前关键变量 current_variables），然后保持连接等待审批后续事件（human_resolved / node_* / run_completed 等）。确保审批后这些续推事件也正常。
+
+【对齐 2：on_reject 取值前后端不一致】
+- 后端我原约定 on_reject='abort'|'continue'；但前端 config-panel 给的是 'abort'|'skip'|'fallback_value'。
+- 请统一并保证"面板里每个选项后端都真正生效"。建议最终契约（如与现有实现冲突，以后端真实生效为准并同步前端）：
+  - 'abort'：拒绝即 run=failed（已验证正常）。
+  - 'continue'：拒绝后跳过该 human 节点、继续执行后继节点。
+  - 'fallback_value'：拒绝后使用 data.fallback_value（请在面板补该字段）作为 human 节点输出，再继续。
+  请把前端选项值改成与后端一致（不要前端发 'skip' 后端却只认 'continue'），并对 continue / fallback_value 各真实验证一次。
+
+【验收（真实跑临时工作流后删除，next build 通过）】
+1. waiting_human 订阅 SSE：立即收到 human_waiting（prompt 变量已替换、schema 正确），批准后继续收到后续事件直到 run_completed。
+2. on_reject='continue'：拒绝后 run 不失败，后继节点正常执行，run=success。
+3. on_reject='fallback_value' + data.fallback_value='默认值'：拒绝后 human 输出为该默认值、后继可读，run=success。
+4. 已验证通过的批准/修改/越权/幂等/检查点、以及线性/条件/循环/SSE 可视化能力不回归。
+完成后汇报每条实际结果与最终 on_reject 契约。

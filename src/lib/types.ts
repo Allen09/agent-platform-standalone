@@ -247,7 +247,8 @@ export interface NodeData {
   approval_prompt?: string; // 审批提示语，支持变量模板
   approval_mode?: 'approve_reject' | 'approve_modify'; // 审批模式
   modify_schema?: string[]; // 允许修改的变量列表（approve_modify 模式）
-  on_reject?: 'abort' | 'skip' | 'fallback_value'; // 拒绝后的处理策略
+  on_reject?: 'abort' | 'continue' | 'fallback_value'; // 拒绝后的处理策略
+  fallback_value?: string; // on_reject=fallback_value 时的默认输出
   timeout_seconds?: number; // 超时时间（秒）
   timeout_action?: 'approve' | 'reject' | 'abort'; // 超时动作
 

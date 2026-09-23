@@ -4,6 +4,7 @@ import {
   isRunFinished,
 } from '../../../workflow-events';
 import type { WorkflowRunEvent } from '../../../workflow-events';
+import { queryDb } from '@/lib/db';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,8 +17,16 @@ export async function GET(
   const { runId } = await params;
 
   // 先看 run 是否已结束（通过历史事件判断）
-  const history = getRunEventHistory(runId);
+  let history = getRunEventHistory(runId);
   const alreadyFinished = isRunFinished(runId);
+
+  // 如果历史为空且 run 未结束，从 DB 恢复 waiting_human 状态（进程重启/HMR 后内存丢失）
+  if (history.length === 0 && !alreadyFinished) {
+    const synthetic = await buildSyntheticHistory(runId);
+    if (synthetic.length > 0) {
+      history = synthetic;
+    }
+  }
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
@@ -97,4 +106,98 @@ export async function GET(
       'X-Accel-Buffering': 'no',
     },
   });
+}
+
+/**
+ * 从 DB 合成历史事件（进程重启导致内存事件丢失时的兜底）
+ * 当前仅合成 waiting_human 场景：按顺序回放所有已完成节点 + human_waiting 事件
+ */
+async function buildSyntheticHistory(runId: string): Promise<WorkflowRunEvent[]> {
+  try {
+    const runRes = await queryDb('SELECT * FROM workflow_runs WHERE id = $1', [runId]);
+    if (runRes.rows.length === 0) return [];
+    const run = (runRes.rows as Record<string, unknown>[])[0];
+    if (run.status !== 'waiting_human') return [];
+
+    const nodesRes = await queryDb(
+      `SELECT * FROM workflow_node_runs WHERE run_id = $1 ORDER BY started_at ASC`,
+      [runId],
+    );
+    const nodeRuns = nodesRes.rows as Record<string, unknown>[];
+    const events: WorkflowRunEvent[] = [];
+
+    // 合成 run_started
+    events.push({
+      type: 'run_started',
+      run_id: runId,
+      timestamp: run.started_at ? new Date(run.started_at as string).getTime() : Date.now(),
+    });
+
+    // 合成每个已完成节点的 node_started + node_completed
+    for (const nr of nodeRuns) {
+      if (nr.status === 'success') {
+        events.push({
+          type: 'node_started',
+          run_id: runId,
+          node_id: nr.node_id as string,
+          node_type: nr.node_type as string,
+          iteration: nr.iteration ?? undefined,
+          timestamp: nr.started_at ? new Date(nr.started_at as string).getTime() : Date.now(),
+        });
+        events.push({
+          type: 'node_completed',
+          run_id: runId,
+          node_id: nr.node_id as string,
+          node_type: nr.node_type as string,
+          output: nr.output,
+          duration_ms: nr.duration_ms as number | undefined,
+          iteration: nr.iteration ?? undefined,
+          timestamp: nr.finished_at ? new Date(nr.finished_at as string).getTime() : Date.now(),
+        });
+      } else if (nr.status === 'waiting_human') {
+        // 当前挂起的 human 节点
+        events.push({
+          type: 'node_started',
+          run_id: runId,
+          node_id: nr.node_id as string,
+          node_type: 'human',
+          timestamp: nr.started_at ? new Date(nr.started_at as string).getTime() : Date.now(),
+        });
+        const input = (nr.input || {}) as Record<string, unknown>;
+        // 从最新检查点提取当前变量（顶层非 . 非对象的键视为变量）
+        let currentVariables: Record<string, unknown> = {};
+        const ckptRes = await queryDb(
+          `SELECT state_json FROM workflow_checkpoints WHERE run_id = $1 AND node_id = $2 LIMIT 1`,
+          [runId, nr.node_id],
+        );
+        if (ckptRes.rows.length > 0) {
+          const state = (ckptRes.rows as Record<string, unknown>[])[0].state_json as Record<string, unknown> | undefined;
+          if (state) {
+            for (const [k, v] of Object.entries(state)) {
+              if (!k.includes('.') && typeof v !== 'object' && v !== null) {
+                currentVariables[k] = v;
+              }
+            }
+          }
+        }
+        events.push({
+          type: 'human_waiting',
+          run_id: runId,
+          node_id: nr.node_id as string,
+          node_type: 'human',
+          approval_prompt: (input.approval_prompt as string) || '请审批',
+          approval_mode: (input.approval_mode as string) || 'approve_reject',
+          modify_schema: (input.modify_schema as string[]) || [],
+          on_reject: (input.on_reject as string) || 'abort',
+          current_variables: currentVariables,
+          timestamp: Date.now(),
+        });
+      }
+    }
+
+    return events;
+  } catch (err) {
+    console.error('[buildSyntheticHistory] error:', err);
+    return [];
+  }
 }

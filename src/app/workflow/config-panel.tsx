@@ -556,7 +556,7 @@ export function ConfigPanel() {
                   <Label className="text-xs font-medium text-slate-300">拒绝时处理</Label>
                   <Select
                     value={(data.on_reject as string) || 'abort'}
-                    onValueChange={(v: 'abort' | 'skip' | 'fallback_value') =>
+                    onValueChange={(v: 'abort' | 'continue' | 'fallback_value') =>
                       updateNodeData(node.id, { on_reject: v })
                     }
                   >
@@ -565,11 +565,26 @@ export function ConfigPanel() {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="abort">终止工作流</SelectItem>
-                      <SelectItem value="skip">跳过继续执行</SelectItem>
+                      <SelectItem value="continue">跳过继续执行</SelectItem>
                       <SelectItem value="fallback_value">使用默认输出</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
+
+                {data.on_reject === 'fallback_value' && (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">默认输出值</Label>
+                    <Input
+                      value={data.fallback_value || ''}
+                      onChange={(e) => updateNodeData(node.id, { fallback_value: e.target.value })}
+                      placeholder="拒绝时作为 human 节点的输出值"
+                      className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5"
+                    />
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      后继节点可通过 {'{{node_id.value}}'} 引用此值
+                    </p>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>

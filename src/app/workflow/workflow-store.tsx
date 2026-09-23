@@ -336,6 +336,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         typeData.approval_mode = 'approve_reject';
         typeData.modify_schema = [];
         typeData.on_reject = 'abort';
+        typeData.fallback_value = '';
         typeData.timeout_seconds = 3600;
         typeData.timeout_action = 'reject';
         break;
