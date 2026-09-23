@@ -1,6 +1,8 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { executeWorkflow, type GraphData } from '../../engine';
 
+export const runtime = 'nodejs';
+
 // POST /api/v1/workflows/:id/run - 执行工作流
 export async function POST(
   request: Request,

@@ -1,6 +1,8 @@
 import { queryDb, apiError, apiSuccess } from '@/lib/db';
 import { chatCompletion } from '@/lib/litellm';
 
+export const runtime = 'nodejs';
+
 // POST /api/v1/models/:id/test - 测试连接（通过 LiteLLM 网关）
 export async function POST(
   _request: Request,

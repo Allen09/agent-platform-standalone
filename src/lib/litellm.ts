@@ -102,6 +102,43 @@ function normalizeError(status: number, body: any): GatewayError {
 }
 
 /**
+ * 获取当前网关配置（仅返回非敏感信息，用于调试）
+ */
+export function getGatewayConfig(): { baseUrlHost: string; baseUrlSet: boolean; masterKeySet: boolean; baseUrlLen: number } {
+  const baseUrl = getBaseUrl();
+  let host = "";
+  try {
+    host = new URL(baseUrl).hostname;
+  } catch {
+    host = baseUrl ? "(parse error)" : "(not set)";
+  }
+  return {
+    baseUrlHost: host,
+    baseUrlSet: !!baseUrl,
+    baseUrlLen: baseUrl.length,
+    masterKeySet: !!getMasterKey(),
+  };
+}
+
+/**
+ * 校验响应是否为 JSON，否则返回明确错误（防止网关地址失效时返回 cpolar HTML 导致 JSON parse 报错）
+ */
+function checkJsonResponse(res: Response, baseUrl: string): GatewayError | null {
+  if (res.ok) return null;
+  const contentType = res.headers.get("content-type") || "";
+  if (!contentType.includes("application/json") && !contentType.includes("json")) {
+    let host = baseUrl;
+    try { host = new URL(baseUrl).hostname; } catch { /* ignore */ }
+    return {
+      code: res.status,
+      message: `网关地址返回了非 JSON（可能地址失效或隧道未启动）：${host} HTTP ${res.status}`,
+      type: "network",
+    };
+  }
+  return null;
+}
+
+/**
  * 健康检查
  */
 export async function healthCheck(): Promise<{ ok: boolean; message: string }> {
@@ -161,6 +198,10 @@ export async function listGatewayModels(): Promise<{
     });
     clearTimeout(timer);
 
+    const nonJsonErr = checkJsonResponse(res, baseUrl);
+    if (nonJsonErr) {
+      return { success: false, error: nonJsonErr };
+    }
     const data = await res.json();
     if (!res.ok) {
       return { success: false, error: normalizeError(res.status, data) };
@@ -235,6 +276,10 @@ export async function chatCompletion(
     clearTimeout(timer);
 
     const latency_ms = Date.now() - startTime;
+    const nonJsonErr = checkJsonResponse(res, baseUrl);
+    if (nonJsonErr) {
+      return { success: false, error: nonJsonErr };
+    }
     const data = await res.json();
 
     if (!res.ok) {

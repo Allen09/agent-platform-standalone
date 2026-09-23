@@ -1,6 +1,8 @@
 import { queryDb } from '@/lib/db';
 import { chatCompletionStream, type ChatMessage as GatewayChatMessage } from '@/lib/litellm';
 
+export const runtime = 'nodejs';
+
 interface GatewayMessage {
   role: string;
   content: string;
