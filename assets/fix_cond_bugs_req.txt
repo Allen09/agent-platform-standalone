@@ -1,0 +1,20 @@
+Phase 2 条件/循环功能我已独立真实回归：if_else（5→小、20→大）、loop（count=3、condition 正常退出、condition 恒真撞 max_iterations=3 失败）都通过。但 Condition 存在两个真实 bug，请修复，不要动已经正常的 Loop。
+
+【Bug 1：if_else 表达式不支持 {{变量}} 模板，与前端/约定不一致】
+- 我在 data.condition_expression 写 "x > 10"（裸变量名）可以正常求值；
+- 但按需求与前端习惯写 "{{x}} > 10" 时报错：「无法识别的字符: {（位置 0）」。
+- 原因：condition_expression 没有先做变量模板替换（renderTemplate），就直接交给安全表达式解析器 safe-expr。
+- 修复：求值前先对 condition_expression 做变量替换，把 {{x}} / {{query}} / {{node.field}} 替换成实际值；替换后若值是字符串字面量请正确加引号再交给解析器，保证 {{llm_1.output}} == '北京'、{{x}} > 10 这类写法都能工作。请同时兼容裸变量名写法（即 "x > 10" 仍可用）。
+- loop_condition 请一并支持 {{...}} 模板（当前用裸 loop.iteration 可用）。
+
+【Bug 2：switch 命中真实 case 时缺少 taken_branch，导致后继 End 不执行】
+- 实测 switch 命中真实 case 时，节点 output 是 {switch_key, switch_value, matched_value}，**没有 taken_branch 字段**；引擎随后无法按 edge.sourceHandle 找到后继节点，工作流在该 condition 节点直接终止，最终 final_output 变成 switch 节点自己的对象（例如期望命中后走到 End 输出"北方"，实际没走到任何 End）。
+- 只有走 default 分支时 output 里有 {matched_case:'default', taken_branch:'default'}，default 后继 End 能正常执行。
+- 修复：switch 命中某个 case 时，output 必须包含 taken_branch，且其值严格等于该 case 对应的输出 handle 标识（即前端连边用的 edge.sourceHandle，也就是该 case 的 label）；同时保留 matched_value / matched_case 等信息。确保命中后能正确路由到对应 sourceHandle 连出的 End（或任意后继节点）。
+
+【验收（必须真实跑通，可建临时工作流后删除）】
+1. if_else：condition_expression 分别用 "{{x}} > 10" 和 "x > 10" 两种写法，x=5/20 都要得到 小/大。
+2. 字符串比较：condition_expression = "{{llm_1.output}} == '北京'" 能正确判断（网关若暂不可用，可用 code 节点产出字符串变量来测）。
+3. switch：cases=[{value:'北京',label:'bj'},{value:'上海',label:'sh'}]，三个 case handle 各连一个输出不同文本的 End；输入北京/上海/广州时，最终输出分别是各 End 的文本，default 也正常；命中 case 的节点 output 中 taken_branch 分别为 'bj'/'sh'。
+4. 现有 Loop 三种模式与线性链路不回归。next build 通过。
+完成后汇报每条实际结果。

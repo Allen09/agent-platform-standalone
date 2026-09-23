@@ -296,7 +296,7 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
                 key={sc.id}
                 type="source"
                 position={Position.Right}
-                id={sc.id}
+                id={sc.label || sc.id}
                 className="!w-3 !h-3 !bg-cyan-600 !border-2 !border-cyan-400 hover:!bg-cyan-500 transition-colors"
                 style={{ top: `${topPercent}%` }}
               />

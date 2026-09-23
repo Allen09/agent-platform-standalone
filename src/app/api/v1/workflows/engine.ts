@@ -100,6 +100,40 @@ function genId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// 对条件表达式做模板变量预处理：
+// 1. 把 {{var.path}} 替换成对应值
+// 2. 字符串值自动加单引号（转义内部单引号）
+// 3. 数字/布尔值直接字面量
+// 4. 纯裸变量名（如 "x"）也做一次变量解析尝试（兼容老写法）
+function prepConditionExpr(expr: string, context: Record<string, unknown>): string {
+  if (!expr) return '';
+  // 替换所有 {{path}} 占位符
+  let result = expr.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, path: string) => {
+    const val = resolveVarPath(path, context);
+    return literalize(val);
+  });
+  // 如果表达式里没有 {{ }} 但整体看起来像裸变量（只有字母数字点，无运算符），
+  // 也尝试作为布尔变量取值（兼容老写法）
+  if (result === expr && /^[\w.]+$/.test(result.trim())) {
+    const val = resolveVarPath(result.trim(), context);
+    if (typeof val === 'boolean') return val ? 'true' : 'false';
+    if (typeof val === 'number') return String(val);
+    if (typeof val === 'string') return `'${val.replace(/'/g, "\\'")}'`;
+  }
+  return result;
+}
+
+function literalize(val: unknown): string {
+  if (val === null || val === undefined) return 'null';
+  if (typeof val === 'number') return String(val);
+  if (typeof val === 'boolean') return val ? 'true' : 'false';
+  if (typeof val === 'string') {
+    return `'${val.replace(/'/g, "\\'")}'`;
+  }
+  // 对象/数组转 JSON（复杂类型可能用不到，兜底）
+  return `'${JSON.stringify(val).replace(/'/g, "\\'")}'`;
+}
+
 // 从模板表达式（如 "start.input"）求值为原始值
 function resolveVarPath(path: string, context: Record<string, unknown>): unknown {
   const parts = path.trim().split('.').filter(Boolean);
@@ -597,7 +631,8 @@ async function executeConditionNode(
   const r = await runAndRecord(ctx, node, nodeInput, async () => {
     if (condType === 'if_else') {
       const expr = node.data.condition_expression || '';
-      const result = safeEvalBoolean(expr, ctx.context);
+      const prepped = prepConditionExpr(expr, ctx.context);
+      const result = safeEvalBoolean(prepped, ctx.context);
       const takenBranch = result ? 'true' : 'false';
       return {
         output: {
@@ -614,10 +649,11 @@ async function executeConditionNode(
       const keyValue = resolveVarPath(switchKey, ctx.context);
       let takenBranch = 'default';
       let matchedValue: string | undefined;
-      for (const c of cases as Array<{ id: string; value: string }>) {
+      for (const c of cases as Array<{ id: string; value: string; label?: string }>) {
         // case.value 是字符串字面量，比较时尝试按字符串相等
         if (String(keyValue) === String(c.value)) {
-          takenBranch = c.id;
+          // taken_branch 优先用 label（与前端 handle sourceHandle 对齐），fallback 到 id
+          takenBranch = c.label || c.id;
           matchedValue = c.value;
           break;
         }
@@ -731,7 +767,8 @@ async function executeLoopNode(
     } else {
       // condition：先判断条件（当前 loop.iteration 已设置为 i 值）
       try {
-        return safeEvalBoolean(loopCondition, ctx.context);
+        const prepped = prepConditionExpr(loopCondition, ctx.context);
+        return safeEvalBoolean(prepped, ctx.context);
       } catch {
         return false;
       }
@@ -972,7 +1009,8 @@ async function executeConditionNodeInLoop(
   const r = await runAndRecord(ctx, node, nodeInput, async () => {
     if (condType === 'if_else') {
       const expr = node.data.condition_expression || '';
-      const result = safeEvalBoolean(expr, ctx.context);
+      const prepped = prepConditionExpr(expr, ctx.context);
+      const result = safeEvalBoolean(prepped, ctx.context);
       const takenBranch = result ? 'true' : 'false';
       return { output: { result, taken_branch: takenBranch, expression: expr } };
     } else {
@@ -980,9 +1018,9 @@ async function executeConditionNodeInLoop(
       const cases = node.data.cases || node.data.switch_cases || [];
       const keyValue = resolveVarPath(switchKey, ctx.context);
       let takenBranch = 'default';
-      for (const c of cases as Array<{ id: string; value: string }>) {
+      for (const c of cases as Array<{ id: string; value: string; label?: string }>) {
         if (String(keyValue) === String(c.value)) {
-          takenBranch = c.id;
+          takenBranch = c.label || c.id;
           break;
         }
       }
