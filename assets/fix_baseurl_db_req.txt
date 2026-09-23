@@ -1,0 +1,20 @@
+【背景】代码已确认每次实时读 process.env.LITELLM_BASE_URL，且我用 coze code env 把 dev 的 LITELLM_BASE_URL 更新成了 http://87ff6ad.r22.cpolar.top（env list 确认）。但预览沙箱容器是在旧值下创建的、env 是容器启动时的快照，CLI 的 preview 只复用同一容器做 HMR、不会重建容器，导致运行时 process.env.LITELLM_BASE_URL 一直是旧地址 http://1188806e.r22.cpolar.top（已失效）。平台没有销毁/重建沙箱的命令。
+
+【目标】让网关 base URL 不再依赖容器 env 快照，改为运行时从业务库读取，从而改地址立即生效、无需重建容器。
+
+【请实现】
+1. 在业务库（现有 PostgreSQL）新建表 app_settings：
+   CREATE TABLE IF NOT EXISTS app_settings (
+     key text PRIMARY KEY,
+     value text NOT NULL,
+     updated_at timestamptz NOT NULL DEFAULT now()
+   );
+   并 upsert 一行：key='litellm_base_url'，value='http://87ff6ad.r22.cpolar.top'。
+2. 修改 src/lib/litellm.ts 的 getBaseUrl()：优先从 app_settings 表读取 key='litellm_base_url' 的值；查不到或为空时，再回退 process.env.LITELLM_BASE_URL。读取请加一个很短的内存缓存（例如 10 秒 TTL），避免每次请求都查库；提供可在测试/需要时跳过缓存的方式即可。master key 维持现状继续读 process.env.LITELLM_MASTER_KEY（当前是正确的）。
+3. 数据库连接复用项目现有的 PG 连接方式（DATABASE_URL），不要新引入其它存储。
+4. 保留你上一轮加好的"网关地址返回非 JSON"明确报错和 gateway config/debug 能力；debug/config 接口里请同时返回 base_url 的来源（db 还是 env）和主机名（仍不要泄露 master key）。
+5. next build 必须通过。
+
+【验收】无需重建容器，部署/HMR 生效后：
+- POST /api/v1/gateway/chat（model=deepseek-chat，messages 让它只回"在的"）必须真实返回模型文本，且不再出现 1188806e；
+- debug/config 显示主机名为 87ff6ad，来源为 db。

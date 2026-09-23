@@ -6,7 +6,7 @@ export const runtime = 'nodejs';
 // GET /api/v1/gateway/health - 网关健康检查
 export async function GET() {
   try {
-    const config = getGatewayConfig();
+    const config = await getGatewayConfig();
     const health = await healthCheck();
     const modelsResult = await listGatewayModels();
 
@@ -18,6 +18,7 @@ export async function GET() {
       error: modelsResult.error?.message || null,
       config: {
         base_url_host: config.baseUrlHost,
+        base_url_source: config.baseUrlSource,
         base_url_set: config.baseUrlSet,
         master_key_set: config.masterKeySet,
       },

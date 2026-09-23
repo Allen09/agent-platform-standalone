@@ -1,5 +1,6 @@
 // LiteLLM 网关封装
 // 服务端专用，不要在前端组件中直接导入
+import { queryDb } from "./db";
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -30,9 +31,100 @@ export interface GatewayError {
 
 const DEFAULT_CONNECT_TIMEOUT = 10000;
 const DEFAULT_READ_TIMEOUT = 120000;
+const SETTINGS_CACHE_TTL_MS = 10000;
 
-function getBaseUrl(): string {
-  return process.env.LITELLM_BASE_URL || "";
+interface BaseUrlCache {
+  value: string | null;
+  source: "db" | "env" | "none";
+  expireAt: number;
+}
+
+let _baseUrlCache: BaseUrlCache | null = null;
+
+const DEFAULT_LITELLM_BASE_URL = "http://87ff6ad.r22.cpolar.top";
+
+let _settingsTableChecked = false;
+
+async function ensureSettingsTable(): Promise<void> {
+  if (_settingsTableChecked) return;
+  try {
+    await queryDb(
+      `CREATE TABLE IF NOT EXISTS app_settings (
+        key text PRIMARY KEY,
+        value text NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      )`,
+    );
+    // 初始种子值：如果表中没有 litellm_base_url，则写入默认新地址
+    await queryDb(
+      `INSERT INTO app_settings (key, value)
+       VALUES ('litellm_base_url', $1)
+       ON CONFLICT (key) DO NOTHING`,
+      [DEFAULT_LITELLM_BASE_URL],
+    );
+    _settingsTableChecked = true;
+  } catch {
+    // 建表失败也不影响运行，后续会 fallback 到 env
+  }
+}
+
+async function loadBaseUrlFromDb(): Promise<string | null> {
+  try {
+    await ensureSettingsTable();
+    const result = await queryDb<{ value: string }>(
+      "SELECT value FROM app_settings WHERE key = $1 LIMIT 1",
+      ["litellm_base_url"],
+    );
+    if (result.rows.length > 0 && result.rows[0].value && result.rows[0].value.trim().length > 0) {
+      return result.rows[0].value.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getBaseUrl(bypassCache = false): Promise<string> {
+  const now = Date.now();
+  if (!bypassCache && _baseUrlCache && _baseUrlCache.expireAt > now) {
+    return _baseUrlCache.value || "";
+  }
+  const dbValue = await loadBaseUrlFromDb();
+  const envValue = process.env.LITELLM_BASE_URL || "";
+  let value = "";
+  let source: BaseUrlCache["source"] = "none";
+  if (dbValue) {
+    value = dbValue;
+    source = "db";
+  } else if (envValue) {
+    value = envValue;
+    source = "env";
+  }
+  _baseUrlCache = {
+    value,
+    source,
+    expireAt: now + SETTINGS_CACHE_TTL_MS,
+  };
+  return value;
+}
+
+export async function getBaseUrlInfo(bypassCache = false): Promise<{
+  value: string;
+  source: "db" | "env" | "none";
+  host: string;
+}> {
+  const value = await getBaseUrl(bypassCache);
+  let host = "";
+  try {
+    host = value ? new URL(value).hostname : "";
+  } catch {
+    host = "(parse error)";
+  }
+  return {
+    value,
+    source: _baseUrlCache?.source || "none",
+    host,
+  };
 }
 
 function getMasterKey(): string {
@@ -104,18 +196,19 @@ function normalizeError(status: number, body: any): GatewayError {
 /**
  * 获取当前网关配置（仅返回非敏感信息，用于调试）
  */
-export function getGatewayConfig(): { baseUrlHost: string; baseUrlSet: boolean; masterKeySet: boolean; baseUrlLen: number } {
-  const baseUrl = getBaseUrl();
-  let host = "";
-  try {
-    host = new URL(baseUrl).hostname;
-  } catch {
-    host = baseUrl ? "(parse error)" : "(not set)";
-  }
+export async function getGatewayConfig(bypassCache = false): Promise<{
+  baseUrlHost: string;
+  baseUrlSource: "db" | "env" | "none";
+  baseUrlSet: boolean;
+  masterKeySet: boolean;
+  baseUrlLen: number;
+}> {
+  const info = await getBaseUrlInfo(bypassCache);
   return {
-    baseUrlHost: host,
-    baseUrlSet: !!baseUrl,
-    baseUrlLen: baseUrl.length,
+    baseUrlHost: info.host,
+    baseUrlSource: info.source,
+    baseUrlSet: !!info.value,
+    baseUrlLen: info.value.length,
     masterKeySet: !!getMasterKey(),
   };
 }
@@ -142,7 +235,7 @@ function checkJsonResponse(res: Response, baseUrl: string): GatewayError | null 
  * 健康检查
  */
 export async function healthCheck(): Promise<{ ok: boolean; message: string }> {
-  const baseUrl = getBaseUrl();
+  const baseUrl = await getBaseUrl();
   if (!baseUrl) {
     return { ok: false, message: "网关地址未配置（LITELLM_BASE_URL）" };
   }
@@ -177,7 +270,7 @@ export async function listGatewayModels(): Promise<{
   models?: Array<{ id: string; object: string; owned_by?: string }>;
   error?: GatewayError;
 }> {
-  const baseUrl = getBaseUrl();
+  const baseUrl = await getBaseUrl();
   const masterKey = getMasterKey();
 
   if (!baseUrl) {
@@ -241,7 +334,7 @@ export async function chatCompletion(
   };
   error?: GatewayError;
 }> {
-  const baseUrl = getBaseUrl();
+  const baseUrl = await getBaseUrl();
   const masterKey = getMasterKey();
 
   if (!baseUrl) {
@@ -324,7 +417,7 @@ export async function chatCompletionStream(
   stream?: ReadableStream<Uint8Array>;
   error?: GatewayError;
 }> {
-  const baseUrl = getBaseUrl();
+  const baseUrl = await getBaseUrl();
   const masterKey = getMasterKey();
 
   if (!baseUrl) {
