@@ -38,7 +38,7 @@ export async function POST(
         started_at: result.startedAt.toISOString(),
         finished_at: result.finishedAt.toISOString(),
         duration_ms: result.durationMs,
-        node_runs: result.nodeResults.map((n: { nodeId: string; nodeType: string; status: string; input?: unknown; output?: unknown; error?: string; durationMs?: number }) => ({
+        node_runs: result.nodeResults.map((n: { nodeId: string; nodeType: string; status: string; input?: unknown; output?: unknown; error?: string; durationMs?: number; iteration?: number }) => ({
           node_id: n.nodeId,
           node_type: n.nodeType,
           status: n.status,
@@ -46,6 +46,7 @@ export async function POST(
           output: n.output,
           error: n.error,
           duration_ms: n.durationMs,
+          iteration: n.iteration,
         })),
       },
       result.status === 'success' ? '执行成功' : '执行失败',

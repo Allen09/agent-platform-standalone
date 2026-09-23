@@ -64,7 +64,7 @@ import { Collapsible, CollapsibleTrigger, CollapsibleContent } from '@/component
 
 // 单个节点执行结果（可展开）
 function NodeRunItem({ nr }: {
-  nr: { node_id: string; node_type: string; status: string; duration_ms?: number; output?: unknown; input?: unknown; error?: string };
+  nr: { node_id: string; node_type: string; status: string; duration_ms?: number; output?: unknown; input?: unknown; error?: string; iteration?: number };
 }) {
   const statusIcon = nr.status === 'success' ? (
     <CheckCircle2 className="h-3 w-3 text-emerald-400" />
@@ -79,12 +79,36 @@ function NodeRunItem({ nr }: {
     return JSON.stringify(v, null, 2);
   };
 
+  // 提取 Condition/Loop 的摘要信息
+  const outObj = nr.output && typeof nr.output === 'object' ? (nr.output as Record<string, unknown>) : null;
+  const takenBranch = outObj?.taken_branch as string | undefined;
+  const iterations = outObj?.iterations as number | undefined;
+  const exitedBy = outObj?.exited_by as string | undefined;
+
   return (
     <Collapsible className="border border-slate-700 rounded-md bg-slate-800/40">
       <CollapsibleTrigger className="w-full flex items-center gap-2 px-2 py-1.5 text-left hover:bg-slate-700/40 transition-colors">
         {statusIcon}
         <span className="text-[11px] font-medium text-slate-200">{nr.node_id}</span>
         <Badge variant="outline" className="text-[9px] h-4 font-mono text-slate-400 border-slate-600">{nr.node_type}</Badge>
+        {typeof nr.iteration === 'number' && nr.iteration > 0 && (
+          <Badge variant="outline" className="text-[9px] h-4 font-mono text-amber-400 border-amber-600/50">#{nr.iteration}</Badge>
+        )}
+        {takenBranch && (
+          <Badge variant="outline" className="text-[9px] h-4 font-mono text-cyan-400 border-cyan-600/50">
+            → {takenBranch}
+          </Badge>
+        )}
+        {typeof iterations === 'number' && (
+          <Badge variant="outline" className="text-[9px] h-4 font-mono text-lime-400 border-lime-600/50">
+            {iterations} 次
+          </Badge>
+        )}
+        {exitedBy && (
+          <Badge variant="outline" className="text-[9px] h-4 font-mono text-slate-300 border-slate-600">
+            {exitedBy}
+          </Badge>
+        )}
         <span className="ml-auto text-[10px] text-slate-500 font-mono">
           {nr.duration_ms !== undefined ? `${nr.duration_ms}ms` : '-'}
         </span>

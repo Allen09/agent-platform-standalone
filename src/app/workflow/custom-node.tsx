@@ -230,7 +230,7 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
       )}
 
       {/* 输入连接点 - 左侧 */}
-      {type !== 'start' && (
+      {type !== 'start' && !isLoop && (
         <Handle
           type="target"
           position={Position.Left}
@@ -238,8 +238,27 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
         />
       )}
 
+      {/* Loop 节点：主输入 + loop_back 输入 */}
+      {isLoop && (
+        <>
+          <Handle
+            type="target"
+            position={Position.Left}
+            className="!w-3 !h-3 !bg-slate-700 !border-2 !border-slate-500 hover:!bg-blue-500 hover:!border-blue-400 transition-colors"
+            style={{ top: '30%' }}
+          />
+          <Handle
+            type="target"
+            position={Position.Left}
+            id="loop_back"
+            className="!w-3 !h-3 !bg-amber-600 !border-2 !border-amber-400 hover:!bg-amber-500 transition-colors"
+            style={{ top: '70%' }}
+          />
+        </>
+      )}
+
       {/* 输出连接点 - 右侧（单输出） */}
-      {!isCondition && type !== 'end' && (
+      {!isCondition && !isLoop && type !== 'end' && (
         <Handle
           type="source"
           position={Position.Right}
@@ -270,8 +289,8 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
       {isCondition && data.condition_type === 'switch' && data.switch_cases && (
         <>
           {data.switch_cases.map((sc, idx) => {
-            const total = data.switch_cases!.length;
-            const topPercent = 20 + (idx / Math.max(total - 1, 1)) * 60;
+            const total = data.switch_cases!.length + 1; // +1 for default
+            const topPercent = 15 + (idx / Math.max(total - 1, 1)) * 70;
             return (
               <Handle
                 key={sc.id}
@@ -283,6 +302,41 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
               />
             );
           })}
+          {/* default 输出 handle */}
+          <Handle
+            type="source"
+            position={Position.Right}
+            id="default"
+            className="!w-3 !h-3 !bg-slate-500 !border-2 !border-slate-300 hover:!bg-slate-400 transition-colors"
+            style={{ top: '85%' }}
+          />
+        </>
+      )}
+
+      {/* Loop 节点：body/exit 输出 + loop_back 输入 */}
+      {isLoop && (
+        <>
+          <Handle
+            type="source"
+            position={Position.Right}
+            id="body"
+            className="!w-3 !h-3 !bg-lime-600 !border-2 !border-lime-400 hover:!bg-lime-500 transition-colors"
+            style={{ top: '30%' }}
+          />
+          <Handle
+            type="source"
+            position={Position.Right}
+            id="exit"
+            className="!w-3 !h-3 !bg-slate-500 !border-2 !border-slate-300 hover:!bg-slate-400 transition-colors"
+            style={{ top: '70%' }}
+          />
+          <Handle
+            type="target"
+            position={Position.Left}
+            id="loop_back"
+            className="!w-3 !h-3 !bg-amber-600 !border-2 !border-amber-400 hover:!bg-amber-500 transition-colors"
+            style={{ top: '50%' }}
+          />
         </>
       )}
     </div>

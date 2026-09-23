@@ -31,6 +31,7 @@ export async function GET(
       started_at: n.started_at ? new Date(n.started_at as string).toISOString() : '',
       finished_at: n.finished_at ? new Date(n.finished_at as string).toISOString() : '',
       duration_ms: n.duration_ms,
+      iteration: n.iteration,
     }));
 
     return apiSuccess({

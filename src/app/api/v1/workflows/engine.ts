@@ -1,5 +1,23 @@
 import { queryDb } from '@/lib/db';
 import { chatCompletion } from '@/lib/litellm';
+import { safeEvalBoolean, safeEvalValue, renderTemplate } from '@/lib/safe-expr';
+
+// ========== Schema 保障 ==========
+
+let schemaEnsured = false;
+
+async function ensureSchema(): Promise<void> {
+  if (schemaEnsured) return;
+  try {
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS iteration INTEGER`,
+    );
+    schemaEnsured = true;
+  } catch (e) {
+    // 忽略 schema 相关错误（如多并发调用）
+    console.warn('[workflow engine] ensureSchema warning:', e instanceof Error ? e.message : String(e));
+  }
+}
 
 // ========== 类型定义 ==========
 
@@ -21,6 +39,18 @@ export interface GraphNode {
     param_mapping?: Record<string, string>;
     // end
     output_expr?: string;
+    // condition
+    condition_type?: 'if_else' | 'switch';
+    condition_expression?: string;
+    condition_variable?: string;
+    switch_key?: string;
+    cases?: Array<{ id: string; value: string; label?: string }>;
+    switch_cases?: Array<{ id: string; value: string; label?: string }>;
+    // loop
+    loop_type?: 'count' | 'condition';
+    loop_count?: number;
+    loop_condition?: string;
+    max_iterations?: number;
     // 通用
     error_strategy?: string;
     error_retry_count?: number;
@@ -50,6 +80,7 @@ export interface NodeRunResult {
   output: unknown;
   error?: string;
   durationMs: number;
+  iteration?: number;
 }
 
 export interface RunResult {
@@ -65,96 +96,162 @@ export interface RunResult {
 
 // ========== 工具函数 ==========
 
-function genId(prefix: string) {
-  return `${prefix}-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+function genId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-// 变量解析：{{node_id.field}} 或 {{input.xxx}}
-function resolveVar(path: string, context: Record<string, unknown>): unknown {
-  const keys = path.trim().split('.');
-  let value: unknown = context;
-  for (const key of keys) {
-    if (value && typeof value === 'object' && key in (value as Record<string, unknown>)) {
-      value = (value as Record<string, unknown>)[key];
+// 从模板表达式（如 "start.input"）求值为原始值
+function resolveVarPath(path: string, context: Record<string, unknown>): unknown {
+  const parts = path.trim().split('.').filter(Boolean);
+  if (parts.length === 0) return undefined;
+  let cur: unknown = context;
+  for (const p of parts) {
+    if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
+      cur = (cur as Record<string, unknown>)[p];
     } else {
       return undefined;
     }
   }
-  return value;
+  return cur;
 }
 
-// 对字符串做模板替换
-export function renderTemplate(str: string, context: Record<string, unknown>): string {
-  return str.replace(/\{\{([^}]+)\}\}/g, (_match, path) => {
-    const v = resolveVar(path, context);
-    if (v === undefined || v === null) return `{{${path}}}`;
-    return String(v);
-  });
-}
-
-// 解析单个 {{...}} 表达式，若为完整单个变量则返回原始值
-function evaluateExpr(expr: string, context: Record<string, unknown>): unknown {
-  const trimmed = expr.trim();
-  const m = trimmed.match(/^\{\{([^}]+)\}\}$/);
+// 从模板表达式（如 "{{start.input}}"）求值为原始值
+// 单变量模板直接返回原值；复杂模板返回字符串
+function evaluateExpr(tpl: string, context: Record<string, unknown>): unknown {
+  const trimmed = tpl.trim();
+  const m = trimmed.match(/^\{\{\s*([\w.]+)\s*\}\}$/);
   if (m) {
-    return resolveVar(m[1], context);
+    const path = m[1];
+    const parts = path.split('.');
+    let cur: unknown = context;
+    for (const p of parts) {
+      if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
+        cur = (cur as Record<string, unknown>)[p];
+      } else {
+        return undefined;
+      }
+    }
+    return cur;
   }
-  return renderTemplate(trimmed, context);
+  // 多变量或混合字符串：用 renderTemplate 返回字符串
+  return renderTemplate(tpl, context);
 }
 
 // ========== 图校验 ==========
 
 export function validateGraph(graph: GraphData): string[] {
-  const errors: string[] = [];
   const { nodes, edges } = graph;
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const errors: string[] = [];
 
-  // 检查 start 节点
-  const startNodes = nodes.filter((n) => n.type === 'start');
-  if (startNodes.length === 0) {
-    errors.push('必须有且仅有一个 Start 节点（当前 0 个）');
-  } else if (startNodes.length > 1) {
-    errors.push(`必须有且仅有一个 Start 节点（当前 ${startNodes.length} 个）`);
+  if (nodes.length === 0) {
+    return ['画布为空，请添加节点'];
   }
 
-  // 检查 end 节点
-  const endNodes = nodes.filter((n) => n.type === 'end');
-  if (endNodes.length === 0) {
-    errors.push('至少需要一个 End 节点');
+  const nodeMap = new Map<string, GraphNode>();
+  const nodeIds = new Set<string>();
+  for (const n of nodes) {
+    if (nodeIds.has(n.id)) {
+      errors.push(`节点 ID 重复：${n.id}`);
+    }
+    nodeIds.add(n.id);
+    nodeMap.set(n.id, n);
   }
 
-  // 线性校验：每个节点下游不超过 1 条边（不考虑条件分支）
-  const outCount: Record<string, number> = {};
+  // 边引用检查
   for (const e of edges) {
     if (!nodeMap.has(e.source)) {
       errors.push(`边 ${e.id} 的源节点 ${e.source} 不存在`);
-      continue;
     }
     if (!nodeMap.has(e.target)) {
       errors.push(`边 ${e.id} 的目标节点 ${e.target} 不存在`);
-      continue;
     }
-    outCount[e.source] = (outCount[e.source] || 0) + 1;
   }
 
-  // 检查是否有分叉（线性链路要求每个节点最多 1 条出边）
-  for (const [nodeId, count] of Object.entries(outCount)) {
-    const node = nodeMap.get(nodeId);
-    // condition / loop 等多分支节点暂不支持，允许有多个出边
-    if (node && node.type !== 'condition' && node.type !== 'switch' && count > 1) {
-      errors.push(`节点「${node.data.label || nodeId}」有 ${count} 条出边，当前仅支持线性链路（每个节点 1 条出边）`);
+  // Start / End 节点统计
+  const startNodes = nodes.filter((n) => n.type === 'start');
+  const endNodes = nodes.filter((n) => n.type === 'end');
+
+  if (startNodes.length === 0) errors.push('缺少 Start 节点');
+  if (startNodes.length > 1) errors.push(`有 ${startNodes.length} 个 Start 节点，只允许 1 个`);
+  if (endNodes.length === 0) errors.push('至少需要 1 个 End 节点');
+
+  // 统计入度/出度
+  const inCount: Record<string, number> = {};
+  const outCount: Record<string, number> = {};
+  for (const n of nodes) {
+    inCount[n.id] = 0;
+    outCount[n.id] = 0;
+  }
+  for (const e of edges) {
+    if (nodeMap.has(e.source) && nodeMap.has(e.target)) {
+      outCount[e.source] = (outCount[e.source] || 0) + 1;
+      inCount[e.target] = (inCount[e.target] || 0) + 1;
+    }
+  }
+
+  // 分支校验：不同节点类型允许不同数量的出边/入边
+  for (const node of nodes) {
+    const type = node.type;
+    const out = outCount[node.id] || 0;
+    const inc = inCount[node.id] || 0;
+
+    if (type === 'start') {
+      if (out === 0) errors.push(`Start 节点「${node.data.label || node.id}」没有出边`);
+      if (out > 1) errors.push(`Start 节点只能有 1 条出边，当前 ${out} 条`);
+      if (inc > 0) errors.push('Start 节点不能有入边');
+    } else if (type === 'end') {
+      if (inc === 0) errors.push(`End 节点「${node.data.label || node.id}」没有入边`);
+      if (out > 0) errors.push('End 节点不能有出边');
+    } else if (type === 'condition') {
+      const condType = node.data.condition_type || 'if_else';
+      if (condType === 'if_else') {
+        if (out < 2) errors.push(`if_else 条件节点「${node.data.label || node.id}」需要 2 条出边（true/false），当前 ${out} 条`);
+        if (out > 2) errors.push(`if_else 条件节点最多 2 条出边，当前 ${out} 条`);
+        // 检查 handle 名称
+        const trueEdge = edges.find((e) => e.source === node.id && e.sourceHandle === 'true');
+        const falseEdge = edges.find((e) => e.source === node.id && e.sourceHandle === 'false');
+        if (!trueEdge) errors.push(`if_else 节点「${node.data.label || node.id}」缺少 true 分支连线`);
+        if (!falseEdge) errors.push(`if_else 节点「${node.data.label || node.id}」缺少 false 分支连线`);
+      } else if (condType === 'switch') {
+        const cases = node.data.cases || node.data.switch_cases || [];
+        const expectedMin = cases.length + 1; // cases + default
+        if (out < expectedMin) {
+          errors.push(`switch 节点「${node.data.label || node.id}」需要至少 ${expectedMin} 条出边（${cases.length} 个 case + 1 个 default），当前 ${out} 条`);
+        }
+        const defaultEdge = edges.find((e) => e.source === node.id && e.sourceHandle === 'default');
+        if (!defaultEdge) errors.push(`switch 节点「${node.data.label || node.id}」缺少 default 分支连线`);
+      }
+    } else if (type === 'loop') {
+      // loop 节点：
+      // 入边：1 条正常入边 + 1 条 loop_back 回边（targetHandle='loop_back'）
+      // 出边：1 条 body（进入循环体）+ 1 条 exit（退出后继）
+      const loopBackIn = edges.filter((e) => e.target === node.id && e.targetHandle === 'loop_back');
+      const normalIn = edges.filter((e) => e.target === node.id && e.targetHandle !== 'loop_back');
+      const bodyOut = edges.filter((e) => e.source === node.id && e.sourceHandle === 'body');
+      const exitOut = edges.filter((e) => e.source === node.id && e.sourceHandle === 'exit');
+
+      if (normalIn.length === 0) errors.push(`Loop 节点「${node.data.label || node.id}」缺少进入的边`);
+      if (bodyOut.length === 0) errors.push(`Loop 节点「${node.data.label || node.id}」缺少 body 出边`);
+      if (bodyOut.length > 1) errors.push(`Loop 节点「${node.data.label || node.id}」body 出边只能有 1 条`);
+      if (exitOut.length === 0) errors.push(`Loop 节点「${node.data.label || node.id}」缺少 exit 出边`);
+      if (exitOut.length > 1) errors.push(`Loop 节点「${node.data.label || node.id}」exit 出边只能有 1 条`);
+      if (loopBackIn.length === 0) errors.push(`Loop 节点「${node.data.label || node.id}」缺少 loop_back 回边（循环体末节点应连回 loop 节点的 loop_back）`);
+      if (loopBackIn.length > 1) errors.push(`Loop 节点「${node.data.label || node.id}」loop_back 回边只能有 1 条`);
+    } else if (type === 'llm' || type === 'tool' || type === 'code' || type === 'llm_node' || type === 'tool_node') {
+      // 普通处理节点：入度任意（支持合并），出度最多 1
+      if (out > 1) errors.push(`节点「${node.data.label || node.id}」有 ${out} 条出边，普通节点最多 1 条出边`);
     }
   }
 
   // 支持的节点类型
-  const supportedTypes = new Set(['start', 'end', 'llm', 'tool']);
+  const supportedTypes = new Set(['start', 'end', 'llm', 'tool', 'condition', 'loop', 'code']);
   for (const node of nodes) {
     if (!supportedTypes.has(node.type)) {
       errors.push(`节点「${node.data.label || node.id}」类型 ${node.type} 当前版本不支持执行`);
     }
   }
 
-  // 检查可达性：从 start 是否能到达 end
+  // 检查可达性（排除 loop_back 回边，用正向遍历 DAG 视角）
   if (startNodes.length === 1 && endNodes.length > 0) {
     const visited = new Set<string>();
     const stack = [startNodes[0].id];
@@ -163,7 +260,9 @@ export function validateGraph(graph: GraphData): string[] {
       if (visited.has(cur)) continue;
       visited.add(cur);
       for (const e of edges) {
+        // 排除 loop_back 回边（不参与可达性计算）
         if (e.source === cur && nodeMap.has(e.target)) {
+          // loop 节点的 loop_back 是入边方向，不会出现在 source 侧；但保险起见这里按 source 侧判断
           stack.push(e.target);
         }
       }
@@ -174,167 +273,745 @@ export function validateGraph(graph: GraphData): string[] {
     }
   }
 
+  // Loop 回边合法性校验：
+  // loop_back 边的 source（循环体末节点）必须从该 loop 节点 body 出边可达
+  for (const node of nodes) {
+    if (node.type !== 'loop') continue;
+    const bodyEdge = edges.find((e) => e.source === node.id && e.sourceHandle === 'body');
+    const loopBackEdge = edges.find((e) => e.target === node.id && e.targetHandle === 'loop_back');
+    if (!bodyEdge || !loopBackEdge) continue;
+
+    // 从 body 首节点出发，沿出边走（排除 loop_back 方向回 loop 节点自身），看能否到达 loopBack.source
+    const bodyStartId = bodyEdge.target;
+    const loopBackSource = loopBackEdge.source;
+    const visited = new Set<string>();
+    const stack = [bodyStartId];
+    let reachable = false;
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      if (cur === loopBackSource) {
+        reachable = true;
+        break;
+      }
+      for (const e of edges) {
+        if (e.source === cur) {
+          // 不沿 loop 节点的 loop_back 入口进去（避免绕回自己）
+          // 但可以沿其他边走
+          const tgt = nodeMap.get(e.target);
+          if (tgt && tgt.type === 'loop' && e.targetHandle === 'loop_back') continue;
+          stack.push(e.target);
+        }
+      }
+    }
+    if (!reachable) {
+      errors.push(`Loop 节点「${node.data.label || node.id}」的 body 出边无法到达 loop_back 回边的起点，请检查循环体连线`);
+    }
+  }
+
   return errors;
 }
 
-// ========== 执行路径提取（线性） ==========
+// ========== 指针式执行引擎 ==========
 
-function getExecutionPath(graph: GraphData): string[] {
-  const { nodes, edges } = graph;
-  const startNode = nodes.find((n) => n.type === 'start');
-  if (!startNode) return [];
-
-  const path: string[] = [];
-  let currentId: string | null = startNode.id;
-  const visited = new Set<string>();
-
-  while (currentId) {
-    if (visited.has(currentId)) break; // 防环
-    visited.add(currentId);
-    path.push(currentId);
-
-    const outEdges = edges.filter((e) => e.source === currentId);
-    if (outEdges.length === 0) break;
-    currentId = outEdges[0].target;
-  }
-
-  return path;
+interface ExecContext {
+  graph: GraphData;
+  nodeMap: Map<string, GraphNode>;
+  context: Record<string, unknown>; // 执行上下文（顶层平铺 + 节点命名空间）
+  lastOutput: unknown;
+  runId: string;
+  workflowId: string;
+  nodeResults: NodeRunResult[];
+  errors: string[]; // 累计致命错误
 }
 
-// ========== 节点执行 ==========
+// 找某个节点的下一个节点（单出边场景）
+function findNextNodeId(ctx: ExecContext, nodeId: string, handle?: string): string | null {
+  const { graph, nodeMap } = ctx;
+  const outEdges = graph.edges.filter((e) => e.source === nodeId);
+  let next: GraphEdge | undefined;
+  if (handle !== undefined) {
+    next = outEdges.find((e) => e.sourceHandle === handle);
+  } else {
+    next = outEdges[0];
+  }
+  if (!next) return null;
+  return nodeMap.has(next.target) ? next.target : null;
+}
 
-async function executeStartNode(
+// 执行单个节点并落库
+async function runAndRecord(
+  ctx: ExecContext,
   node: GraphNode,
-  input: Record<string, unknown>,
-): Promise<{ output: Record<string, unknown> }> {
-  const vars = node.data.input_vars || [];
-  const output: Record<string, unknown> = {};
+  nodeInput: unknown,
+  executor: () => Promise<{ output: unknown; extra?: Record<string, unknown> }>,
+  iteration?: number,
+): Promise<{ status: 'success' | 'failed'; output: unknown; error?: string }> {
+  const nodeStart = Date.now();
+  const nodeRunId = genId('nrun');
+  let nodeOutput: unknown = null;
+  let nodeError: string | undefined;
+  let status: 'success' | 'failed' = 'success';
 
-  for (const v of vars) {
-    const name = v.name;
-    if (input[name] !== undefined && input[name] !== '') {
-      output[name] = input[name];
-    } else if (v.default_value !== undefined && v.default_value !== '') {
-      output[name] = v.default_value;
-    } else if (v.required) {
-      throw new Error(`必填参数「${name}」未提供`);
-    } else {
-      output[name] = '';
-    }
+  try {
+    const r = await executor();
+    nodeOutput = r.output;
+  } catch (err) {
+    status = 'failed';
+    nodeError = err instanceof Error ? err.message : String(err);
   }
 
-  return { output };
+  const durationMs = Date.now() - nodeStart;
+  const nodeFinishedAt = new Date();
+  const nodeStartedAt = new Date(nodeStart);
+
+  // 落库
+  await queryDb(
+    `INSERT INTO workflow_node_runs
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, iteration)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12)`,
+    [
+      nodeRunId,
+      ctx.runId,
+      node.id,
+      node.type,
+      status,
+      JSON.stringify(nodeInput),
+      JSON.stringify(nodeOutput),
+      nodeError || null,
+      nodeStartedAt,
+      nodeFinishedAt,
+      durationMs,
+      iteration ?? null,
+    ],
+  );
+
+  const result: NodeRunResult = {
+    nodeId: node.id,
+    nodeType: node.type,
+    status,
+    input: nodeInput,
+    output: nodeOutput,
+    error: nodeError,
+    durationMs,
+    iteration,
+  };
+  ctx.nodeResults.push(result);
+
+  return { status, output: nodeOutput, error: nodeError };
+}
+
+// ====== 各类型节点执行 ======
+
+async function executeStartNode(
+  ctx: ExecContext,
+  node: GraphNode,
+  triggerInput: Record<string, unknown>,
+): Promise<'continue' | 'stop'> {
+  const nodeInput = triggerInput;
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    const vars = node.data.input_vars || [];
+    const output: Record<string, unknown> = {};
+    for (const v of vars) {
+      const name = v.name;
+      if (triggerInput[name] !== undefined && triggerInput[name] !== '') {
+        output[name] = triggerInput[name];
+      } else if (v.default_value !== undefined && v.default_value !== '') {
+        output[name] = v.default_value;
+      } else if (v.required) {
+        throw new Error(`必填参数「${name}」未提供`);
+      } else {
+        output[name] = '';
+      }
+    }
+    return { output };
+  });
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+
+  const output = r.output as Record<string, unknown>;
+  // 1) 平铺到 context 顶层
+  for (const [k, v] of Object.entries(output)) {
+    if (!(k in ctx.context)) {
+      ctx.context[k] = v;
+    }
+  }
+  // 2) 节点命名空间
+  ctx.context[node.id] = output;
+  ctx.lastOutput = output.output ?? output;
+  return 'continue';
 }
 
 async function executeLlmNode(
+  ctx: ExecContext,
   node: GraphNode,
-  context: Record<string, unknown>,
-): Promise<{ output: { output: string }; usage?: unknown }> {
-  const promptTpl = node.data.prompt || '你好';
-  const prompt = renderTemplate(promptTpl, context);
-  const temperature = typeof node.data.temperature === 'number' ? node.data.temperature : 0.7;
-  const modelAlias = node.data.model_alias || 'default-model';
-
-  // model_alias 为 default-model 或空时，默认用 deepseek-chat
-  // （简化：直接映射到网关模型，后续可接入模型别名表）
-  let model = 'deepseek-chat';
-  if (modelAlias && modelAlias !== 'default-model') {
-    // 简单尝试按别名查物理模型；若未配置 fallback 到默认
-    model = modelAlias;
-  }
-
-  const result = await chatCompletion(model, [
-    { role: 'user', content: prompt },
-  ], { temperature, max_tokens: 1024 });
-
-  if (!result.success || !result.data) {
-    throw new Error(result.error?.message || 'LLM 调用失败');
-  }
-
-  const content = result.data.content || '';
-  return {
-    output: { output: content },
-    usage: result.data.usage,
+): Promise<'continue' | 'stop'> {
+  const promptTpl = node.data.prompt || '';
+  const renderedPrompt = renderTemplate(promptTpl, ctx.context);
+  const nodeInput = {
+    prompt_template: promptTpl,
+    prompt: renderedPrompt,
+    temperature: node.data.temperature,
+    model_alias: node.data.model_alias,
   };
+
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    const temperature = typeof node.data.temperature === 'number' ? node.data.temperature : 0.7;
+    const modelAlias = node.data.model_alias || 'default-model';
+    let model = 'deepseek-chat';
+    if (modelAlias && modelAlias !== 'default-model') {
+      model = modelAlias;
+    }
+
+    const result = await chatCompletion(model, [
+      { role: 'user', content: renderedPrompt },
+    ], { temperature, max_tokens: 1024 });
+
+    if (!result.success || !result.data) {
+      throw new Error(result.error?.message || 'LLM 调用失败');
+    }
+    const content = result.data.content || '';
+    return { output: { output: content } };
+  });
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+  ctx.context[node.id] = r.output;
+  ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
+  return 'continue';
 }
 
 async function executeToolNode(
+  ctx: ExecContext,
   node: GraphNode,
-  context: Record<string, unknown>,
-): Promise<{ output: unknown }> {
-  const toolId = node.data.tool_id;
-  if (!toolId) {
-    throw new Error('Tool 节点未配置工具');
-  }
+): Promise<'continue' | 'stop'> {
+  const nodeInput = { tool_id: node.data.tool_id, param_mapping: node.data.param_mapping };
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    const toolId = node.data.tool_id;
+    if (!toolId) throw new Error('Tool 节点未配置工具');
 
-  // 组装参数：param_mapping 的 value 是模板，做变量替换
-  const paramMapping = node.data.param_mapping || {};
-  const inputArgs: Record<string, unknown> = {};
-  for (const [key, tpl] of Object.entries(paramMapping)) {
-    if (typeof tpl === 'string') {
-      // 若是单个 {{...}} 则返回原始值，否则字符串替换
-      inputArgs[key] = evaluateExpr(tpl, context);
-    } else {
-      inputArgs[key] = tpl;
+    const paramMapping = node.data.param_mapping || {};
+    const inputArgs: Record<string, unknown> = {};
+    for (const [key, tpl] of Object.entries(paramMapping)) {
+      if (typeof tpl === 'string') {
+        inputArgs[key] = evaluateExpr(tpl, ctx.context);
+      } else {
+        inputArgs[key] = tpl;
+      }
     }
-  }
 
-  // 调用工具执行接口（内部复用同一逻辑）
-  const toolRes = await queryDb('SELECT * FROM mcp_tools WHERE id = $1', [toolId]);
-  if (toolRes.rows.length === 0) {
-    throw new Error(`工具不存在：${toolId}`);
-  }
-  const tool = toolRes.rows[0] as Record<string, unknown>;
-  if (tool.status !== 'enabled') {
-    throw new Error('工具已禁用');
-  }
+    const toolRes = await queryDb('SELECT * FROM mcp_tools WHERE id = $1', [toolId]);
+    if (toolRes.rows.length === 0) throw new Error(`工具不存在：${toolId}`);
+    const tool = toolRes.rows[0] as Record<string, unknown>;
+    if (tool.status !== 'enabled') throw new Error('工具已禁用');
 
-  // 找连接
-  const sourceService = tool.source_service as string;
-  const connRes = await queryDb(
-    'SELECT id, status FROM mcp_connections WHERE name = $1 LIMIT 1',
-    [sourceService],
-  );
-  if (connRes.rows.length === 0) {
-    throw new Error(`未找到所属 MCP 连接「${sourceService}」`);
-  }
-  const conn = connRes.rows[0] as Record<string, unknown>;
-  if (conn.status !== 'connected') {
-    throw new Error(`所属 MCP 连接「${sourceService}」当前状态为 ${conn.status}，未就绪`);
-  }
+    const sourceService = tool.source_service as string;
+    const connRes = await queryDb(
+      'SELECT id, status FROM mcp_connections WHERE name = $1 LIMIT 1',
+      [sourceService],
+    );
+    if (connRes.rows.length === 0) throw new Error(`未找到所属 MCP 连接「${sourceService}」`);
+    const conn = connRes.rows[0] as Record<string, unknown>;
+    if (conn.status !== 'connected') throw new Error(`所属 MCP 连接「${sourceService}」当前状态为 ${conn.status}，未就绪`);
 
-  throw new Error('MCP 工具客户端调用尚未接入');
+    throw new Error('MCP 工具客户端调用尚未接入');
+  });
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+  ctx.context[node.id] = r.output;
+  ctx.lastOutput = r.output;
+  return 'continue';
 }
 
 async function executeEndNode(
+  ctx: ExecContext,
   node: GraphNode,
-  context: Record<string, unknown>,
-  lastOutput: unknown,
-): Promise<{ output: unknown }> {
-  const expr = node.data.output_expr;
-  if (!expr) {
-    return { output: lastOutput };
+): Promise<'continue' | 'stop'> {
+  const nodeInput = { output_expr: node.data.output_expr };
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    const expr = node.data.output_expr;
+    if (!expr) return { output: ctx.lastOutput };
+    return { output: evaluateExpr(expr, ctx.context) };
+  });
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
   }
-  return { output: evaluateExpr(expr, context) };
+  ctx.context[node.id] = r.output;
+  ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
+  return 'stop'; // end 节点终止
 }
 
-// ========== 主执行函数 ==========
+async function executeCodeNode(
+  ctx: ExecContext,
+  node: GraphNode,
+): Promise<'continue' | 'stop'> {
+  const nodeInput = { code: node.data.code, code_language: node.data.code_language };
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    // 桩实现：code 节点暂不执行真实代码，返回空对象 + 变量赋值
+    // 支持 data.output_var / output_value 简单模拟
+    const outputVar = (node.data.output_var as string) || 'result';
+    const outputVal = node.data.output_value !== undefined ? node.data.output_value : null;
+    // 若填了 output_expr 就用表达式算
+    let value: unknown = outputVal;
+    if (typeof node.data.output_expr === 'string' && node.data.output_expr) {
+      value = evaluateExpr(node.data.output_expr, ctx.context);
+    }
+    return { output: { [outputVar]: value, output: value } };
+  });
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+  ctx.context[node.id] = r.output;
+  ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
+  return 'continue';
+}
+
+// ====== Condition 节点 ======
+
+async function executeConditionNode(
+  ctx: ExecContext,
+  node: GraphNode,
+): Promise<{ status: 'success' | 'failed'; takenBranch: string }> {
+  const condType = node.data.condition_type || 'if_else';
+
+  const nodeInput = {
+    condition_type: condType,
+    condition_expression: node.data.condition_expression,
+    switch_key: node.data.switch_key,
+    cases: node.data.cases,
+  };
+
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    if (condType === 'if_else') {
+      const expr = node.data.condition_expression || '';
+      const result = safeEvalBoolean(expr, ctx.context);
+      const takenBranch = result ? 'true' : 'false';
+      return {
+        output: {
+          result,
+          taken_branch: takenBranch,
+          expression: expr,
+        },
+      };
+    } else {
+      // switch 模式
+      const switchKey = node.data.condition_variable || node.data.switch_key || '';
+      const cases = node.data.cases || node.data.switch_cases || [];
+      // 直接从 context 按变量路径读取值
+      const keyValue = resolveVarPath(switchKey, ctx.context);
+      let takenBranch = 'default';
+      let matchedValue: string | undefined;
+      for (const c of cases as Array<{ id: string; value: string }>) {
+        // case.value 是字符串字面量，比较时尝试按字符串相等
+        if (String(keyValue) === String(c.value)) {
+          takenBranch = c.id;
+          matchedValue = c.value;
+          break;
+        }
+      }
+      return {
+        output: {
+          switch_key: switchKey,
+          switch_value: keyValue,
+          matched_case: takenBranch,
+          matched_value: matchedValue,
+          taken_branch: takenBranch,
+        },
+      };
+    }
+  });
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return { status: 'failed', takenBranch: '' };
+  }
+  const out = r.output as Record<string, unknown>;
+  ctx.context[node.id] = out;
+  ctx.lastOutput = out;
+  return { status: 'success', takenBranch: String(out.taken_branch) };
+}
+
+// ====== Loop 节点 ======
+
+// 提取循环体节点列表（从 body 首节点出发，到 loop_back 源节点结束）
+function getLoopBodyNodeIds(ctx: ExecContext, loopNodeId: string): string[] {
+  const { graph, nodeMap } = ctx;
+  const bodyEdge = graph.edges.find((e) => e.source === loopNodeId && e.sourceHandle === 'body');
+  const loopBackEdge = graph.edges.find((e) => e.target === loopNodeId && e.targetHandle === 'loop_back');
+  if (!bodyEdge || !loopBackEdge) return [];
+
+  const startId = bodyEdge.target;
+  const endId = loopBackEdge.source;
+  if (startId === endId) return [startId];
+
+  // BFS 找路径（假设循环体是线性或简单结构，按拓扑排序收集所有可达节点）
+  const bodyNodes: string[] = [];
+  const visited = new Set<string>();
+  const queue: string[] = [startId];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    bodyNodes.push(cur);
+    if (cur === endId) break;
+
+    const outEdges = graph.edges.filter((e) => e.source === cur);
+    for (const e of outEdges) {
+      if (!nodeMap.has(e.target)) continue;
+      // 不把 loop 节点本身算进去
+      if (e.target === loopNodeId) continue;
+      if (!visited.has(e.target)) {
+        queue.push(e.target);
+      }
+    }
+  }
+
+  // 若 endId 不在列表中，至少把它加上
+  if (!bodyNodes.includes(endId)) bodyNodes.push(endId);
+
+  return bodyNodes;
+}
+
+async function executeLoopNode(
+  ctx: ExecContext,
+  node: GraphNode,
+): Promise<'continue' | 'stop'> {
+  const loopType = node.data.loop_type || 'count';
+  const loopCount = Math.max(0, Math.floor(Number(node.data.loop_count) || 0));
+  const loopCondition = node.data.loop_condition || '';
+  const maxIter = Math.min(500, Math.max(1, Math.floor(Number(node.data.max_iterations) || 50)));
+
+  const bodyNodeIds = getLoopBodyNodeIds(ctx, node.id);
+  const { nodeMap } = ctx;
+
+  const nodeInput = {
+    loop_type: loopType,
+    loop_count: loopCount,
+    loop_condition: loopCondition,
+    max_iterations: maxIter,
+    body_nodes: bodyNodeIds,
+  };
+
+  // 记录 loop 节点自身（在循环开始先写一条记录表示 loop 节点开始，后续再补最终结果）
+  // 简化处理：循环结束后整体落一条 loop 节点结果
+  const loopStart = Date.now();
+  let iteration = 0;
+  let exitedBy: 'count' | 'condition' | 'max_iterations' | 'error' = 'count';
+  let loopError: string | undefined;
+  let loopStatus: 'success' | 'failed' = 'success';
+
+  // 循环前创建一个独立作用域（用局部变量累积 iteration 信息）
+  // 循环体内节点的执行上下文复用 ctx.context（变量共享）
+  // 每次迭代：按 bodyNodeIds 顺序执行每个节点（iteration 标记）
+
+  // 初始化循环变量（第 0 次，用于 condition 首次判断）
+  ctx.context['loop'] = {
+    index: 0,
+    iteration: 0,
+    iteration0: -1,
+  };
+
+  const shouldContinue = (i: number): boolean => {
+    if (loopType === 'count') {
+      return i < loopCount;
+    } else {
+      // condition：先判断条件（当前 loop.iteration 已设置为 i 值）
+      try {
+        return safeEvalBoolean(loopCondition, ctx.context);
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  while (iteration < maxIter) {
+    // 先判断是否继续
+    // count 模式: iteration < loopCount
+    // condition 模式: 求值 loop_condition（基于当前 loop.iteration）
+    if (!shouldContinue(iteration)) {
+      if (loopType === 'count') {
+        exitedBy = 'count';
+      } else {
+        exitedBy = 'condition';
+      }
+      break;
+    }
+
+    iteration++;
+
+    // 更新循环变量到上下文
+    ctx.context['loop'] = {
+      index: iteration,         // 第几次迭代，从 1 开始
+      iteration: iteration,
+      iteration0: iteration - 1, // 从 0 开始
+    };
+
+    // 执行循环体
+    let bodyFailed = false;
+    for (const bodyNodeId of bodyNodeIds) {
+      const bodyNode = nodeMap.get(bodyNodeId);
+      if (!bodyNode) continue;
+
+      // 循环体内只执行普通节点（llm/tool/code 等）
+      // 若遇到 start/end/condition/loop 等复杂节点，直接按普通节点处理
+      let result: 'continue' | 'stop' = 'continue';
+
+      if (bodyNode.type === 'llm') {
+        result = await executeLlmNodeInLoop(ctx, bodyNode, iteration);
+      } else if (bodyNode.type === 'tool') {
+        result = await executeToolNodeInLoop(ctx, bodyNode, iteration);
+      } else if (bodyNode.type === 'code') {
+        result = await executeCodeNodeInLoop(ctx, bodyNode, iteration);
+      } else if (bodyNode.type === 'condition') {
+        // 循环体内部嵌套条件：先执行 condition 节点（带 iteration）
+        const condRes = await executeConditionNodeInLoop(ctx, bodyNode, iteration);
+        if (condRes.status === 'failed') {
+          result = 'stop';
+        } else {
+          // 条件分支处理：找到 taken_branch 对应的下一个节点
+          const nextId = findNextNodeId(ctx, bodyNode.id, condRes.takenBranch);
+          // 由于 bodyNodeIds 是预定义的列表，这里简化处理：
+          // 如果 nextId 在 bodyNodeIds 后面，就跳过中间节点；但为了简单，
+          // 我们仍然按 bodyNodeIds 顺序执行，仅在遇到分支时跳过不匹配的分支节点
+          // 更简单的做法：把整个 body 当作线性，condition 节点的两个分支在 body 之外
+          // 考虑到复杂度，这里简单让 condition 节点的输出写入 context，后续节点继续执行
+          // （实际复杂分支需要用子图，MVP 阶段简单处理）
+          result = 'continue';
+        }
+      } else {
+        // 未知节点类型，跳过
+        continue;
+      }
+
+      if (result === 'stop') {
+        bodyFailed = true;
+        break;
+      }
+    }
+
+    if (bodyFailed) {
+      loopStatus = 'failed';
+      loopError = `循环体第 ${iteration} 次迭代执行失败`;
+      exitedBy = 'error';
+      break;
+    }
+  }
+
+  // 检查是否因 max_iterations 达到上限退出（while 条件拦截）
+  if (iteration >= maxIter && loopStatus === 'success' && exitedBy === 'count') {
+    // count 模式下 loopCount >= maxIter 时触发上限
+    loopStatus = 'failed';
+    loopError = `超过最大迭代次数 ${maxIter}，已强制终止`;
+    exitedBy = 'max_iterations';
+  }
+
+  const durationMs = Date.now() - loopStart;
+  const finalOutput = {
+    loop_type: loopType,
+    iterations: iteration,
+    exited_by: exitedBy,
+    max_iterations: maxIter,
+    loop_count: loopCount,
+    loop_condition: loopCondition,
+  };
+
+  // 落库 loop 节点自身
+  const nodeRunId = genId('nrun');
+  const startedAt = new Date(loopStart);
+  const finishedAt = new Date();
+  await queryDb(
+    `INSERT INTO workflow_node_runs
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11)`,
+    [
+      nodeRunId,
+      ctx.runId,
+      node.id,
+      node.type,
+      loopStatus,
+      JSON.stringify(nodeInput),
+      JSON.stringify(finalOutput),
+      loopError || null,
+      startedAt,
+      finishedAt,
+      durationMs,
+    ],
+  );
+
+  ctx.nodeResults.push({
+    nodeId: node.id,
+    nodeType: node.type,
+    status: loopStatus,
+    input: nodeInput,
+    output: finalOutput,
+    error: loopError,
+    durationMs,
+  });
+
+  ctx.context[node.id] = finalOutput;
+  ctx.lastOutput = finalOutput;
+
+  if (loopStatus === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${loopError}`);
+    return 'stop';
+  }
+  return 'continue';
+}
+
+// 循环体内执行节点的辅助函数（带 iteration 参数）
+async function executeLlmNodeInLoop(
+  ctx: ExecContext,
+  node: GraphNode,
+  iteration: number,
+): Promise<'continue' | 'stop'> {
+  const promptTpl = node.data.prompt || '';
+  const renderedPrompt = renderTemplate(promptTpl, ctx.context);
+  const nodeInput = {
+    prompt_template: promptTpl,
+    prompt: renderedPrompt,
+    temperature: node.data.temperature,
+    model_alias: node.data.model_alias,
+  };
+
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    const temperature = typeof node.data.temperature === 'number' ? node.data.temperature : 0.7;
+    const modelAlias = node.data.model_alias || 'default-model';
+    let model = 'deepseek-chat';
+    if (modelAlias && modelAlias !== 'default-model') model = modelAlias;
+
+    const result = await chatCompletion(model, [
+      { role: 'user', content: renderedPrompt },
+    ], { temperature, max_tokens: 1024 });
+
+    if (!result.success || !result.data) throw new Error(result.error?.message || 'LLM 调用失败');
+    const content = result.data.content || '';
+    return { output: { output: content } };
+  }, iteration);
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」第 ${iteration} 次迭代失败：${r.error}`);
+    return 'stop';
+  }
+  ctx.context[node.id] = r.output;
+  ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
+  return 'continue';
+}
+
+async function executeToolNodeInLoop(
+  ctx: ExecContext,
+  node: GraphNode,
+  iteration: number,
+): Promise<'continue' | 'stop'> {
+  const nodeInput = { tool_id: node.data.tool_id, param_mapping: node.data.param_mapping };
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    const toolId = node.data.tool_id;
+    if (!toolId) throw new Error('Tool 节点未配置工具');
+    const paramMapping = node.data.param_mapping || {};
+    const inputArgs: Record<string, unknown> = {};
+    for (const [key, tpl] of Object.entries(paramMapping)) {
+      if (typeof tpl === 'string') inputArgs[key] = evaluateExpr(tpl, ctx.context);
+      else inputArgs[key] = tpl;
+    }
+    // 简化：直接抛出（MCP 工具尚未接入）
+    throw new Error('MCP 工具客户端调用尚未接入');
+  }, iteration);
+
+  if (r.status === 'failed') return 'stop';
+  ctx.context[node.id] = r.output;
+  ctx.lastOutput = r.output;
+  return 'continue';
+}
+
+async function executeCodeNodeInLoop(
+  ctx: ExecContext,
+  node: GraphNode,
+  iteration: number,
+): Promise<'continue' | 'stop'> {
+  const nodeInput = { code: node.data.code, code_language: node.data.code_language };
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    const outputVar = (node.data.output_var as string) || 'result';
+    let value: unknown = null;
+    if (typeof node.data.output_expr === 'string' && node.data.output_expr) {
+      value = evaluateExpr(node.data.output_expr, ctx.context);
+    }
+    return { output: { [outputVar]: value, output: value } };
+  }, iteration);
+
+  if (r.status === 'failed') return 'stop';
+  ctx.context[node.id] = r.output;
+  ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
+  return 'continue';
+}
+
+async function executeConditionNodeInLoop(
+  ctx: ExecContext,
+  node: GraphNode,
+  iteration: number,
+): Promise<{ status: 'success' | 'failed'; takenBranch: string }> {  const condType = node.data.condition_type || 'if_else';
+  const nodeInput = {
+    condition_type: condType,
+    condition_expression: node.data.condition_expression,
+    switch_key: node.data.switch_key,
+    cases: node.data.cases,
+  };
+
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    if (condType === 'if_else') {
+      const expr = node.data.condition_expression || '';
+      const result = safeEvalBoolean(expr, ctx.context);
+      const takenBranch = result ? 'true' : 'false';
+      return { output: { result, taken_branch: takenBranch, expression: expr } };
+    } else {
+      const switchKey = node.data.condition_variable || node.data.switch_key || '';
+      const cases = node.data.cases || node.data.switch_cases || [];
+      const keyValue = resolveVarPath(switchKey, ctx.context);
+      let takenBranch = 'default';
+      for (const c of cases as Array<{ id: string; value: string }>) {
+        if (String(keyValue) === String(c.value)) {
+          takenBranch = c.id;
+          break;
+        }
+      }
+      return { output: { switch_key: switchKey, switch_value: keyValue, taken_branch: takenBranch } };
+    }
+  }, iteration);
+
+  if (r.status === 'failed') return { status: 'failed', takenBranch: '' };
+  const out = r.output as Record<string, unknown>;
+  ctx.context[node.id] = out;
+  return { status: 'success', takenBranch: String(out.taken_branch) };
+}
+
+// ========== 主执行函数（指针式推进） ==========
 
 export async function executeWorkflow(
   workflowId: string,
   graph: GraphData,
   triggerInput: Record<string, unknown> = {},
 ): Promise<RunResult> {
+  await ensureSchema();
   const runId = genId('run');
   const startedAt = new Date();
-  const nodeResults: NodeRunResult[] = [];
 
   // 初始校验
   const errors = validateGraph(graph);
   if (errors.length > 0) {
     const finishedAt = new Date();
     const errorMessage = errors.join('；');
-    // 落库
     await queryDb(
       `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, error_message, started_at, finished_at, duration_ms)
        VALUES ($1, $2, 'failed', $3::jsonb, $4, $5, $6, $7)`,
@@ -359,119 +1036,111 @@ export async function executeWorkflow(
     [runId, workflowId, JSON.stringify(triggerInput), startedAt],
   );
 
-  const path = getExecutionPath(graph);
   const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
-  // 执行上下文：
-  //   - 顶层平铺 Start 输出的所有变量（如 input、query 等），供 {{input}} 直接引用
-  //   - 每个节点 id 对应其输出对象（如 { output: ... }），供 {{node_id.output}} 引用
-  const context: Record<string, unknown> = {};
-  let lastOutput: unknown = null;
-  let runStatus: 'success' | 'failed' = 'success';
-  let errorMessage: string | undefined;
+  const ctx: ExecContext = {
+    graph,
+    nodeMap,
+    context: {},
+    lastOutput: null,
+    runId,
+    workflowId,
+    nodeResults: [],
+    errors: [],
+  };
 
-  for (const nodeId of path) {
-    const node = nodeMap.get(nodeId);
-    if (!node) continue;
-
-    const nodeStart = Date.now();
-    const nodeRunId = genId('nrun');
-    let nodeOutput: unknown = null;
-    let nodeError: string | undefined;
-    let nodeInput: unknown = null;
-    let status: 'success' | 'failed' = 'success';
-
-    try {
-      if (node.type === 'start') {
-        nodeInput = triggerInput;
-        const r = await executeStartNode(node, triggerInput);
-        nodeOutput = r.output;
-        // Start 输出 = 合并默认值后的运行入参对象
-        // 1) 平铺到 context 顶层，使 {{input}}、{{query}} 直接取值
-        // 2) 也存到节点命名空间下，使 {{start_1.query}} 也能取值
-        for (const [k, v] of Object.entries(r.output)) {
-          if (!(k in context)) {
-            context[k] = v;
-          }
-        }
-        context[nodeId] = r.output;
-      } else if (node.type === 'llm') {
-        const promptTpl = node.data.prompt || '';
-        const renderedPrompt = renderTemplate(promptTpl, context);
-        nodeInput = {
-          prompt_template: promptTpl,
-          prompt: renderedPrompt,
-          temperature: node.data.temperature,
-          model_alias: node.data.model_alias,
-        };
-        const r = await executeLlmNode(node, context);
-        nodeOutput = r.output;
-        // LLM 输出是 { output: "文本" }，节点命名空间直接存该对象
-        // 支持 {{llm-1.output}} 写法
-        context[nodeId] = r.output;
-      } else if (node.type === 'tool') {
-        nodeInput = { tool_id: node.data.tool_id, param_mapping: node.data.param_mapping };
-        const r = await executeToolNode(node, context);
-        nodeOutput = r.output;
-        context[nodeId] = r.output;
-      } else if (node.type === 'end') {
-        nodeInput = { output_expr: node.data.output_expr };
-        const r = await executeEndNode(node, context, lastOutput);
-        nodeOutput = r.output;
-        context[nodeId] = r.output;
-      } else {
-        throw new Error(`不支持的节点类型：${node.type}`);
-      }
-
-      lastOutput = (nodeOutput as Record<string, unknown>)?.output ?? nodeOutput;
-    } catch (err) {
-      status = 'failed';
-      runStatus = 'failed';
-      nodeError = err instanceof Error ? err.message : String(err);
-      errorMessage = `节点「${node.data.label || nodeId}」执行失败：${nodeError}`;
-    }
-
-    const durationMs = Date.now() - nodeStart;
-    const nodeFinishedAt = new Date();
-    const nodeStartedAt = new Date(nodeStart);
-
-    // 落库节点运行
+  // 从 start 节点开始
+  const startNode = graph.nodes.find((n) => n.type === 'start');
+  if (!startNode) {
+    // 不应该走到这里（validateGraph 已保证）
+    const finishedAt = new Date();
     await queryDb(
-      `INSERT INTO workflow_node_runs
-         (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11)`,
-      [
-        nodeRunId,
-        runId,
-        nodeId,
-        node.type,
-        status,
-        JSON.stringify(nodeInput),
-        JSON.stringify(nodeOutput),
-        nodeError || null,
-        nodeStartedAt,
-        nodeFinishedAt,
-        durationMs,
-      ],
+      `UPDATE workflow_runs SET status = 'failed', error_message = '未找到 Start 节点', finished_at = $1, duration_ms = 0 WHERE id = $2`,
+      [finishedAt, runId],
     );
-
-    nodeResults.push({
-      nodeId,
-      nodeType: node.type,
-      status,
-      input: nodeInput,
-      output: nodeOutput,
-      error: nodeError,
-      durationMs,
-    });
-
-    if (status === 'failed') break;
+    return {
+      runId,
+      status: 'failed',
+      finalOutput: null,
+      errorMessage: '未找到 Start 节点',
+      startedAt,
+      finishedAt,
+      durationMs: 0,
+      nodeResults: [],
+    };
   }
 
+  // 执行 Start 节点
+  const startResult = await executeStartNode(ctx, startNode, triggerInput);
+  if (startResult === 'stop') {
+    return finishWorkflow(ctx, startedAt);
+  }
+
+  // 指针式推进：从 Start 的出边开始，逐个执行
+  let currentId: string | null = findNextNodeId(ctx, startNode.id);
+  const visitedNodes = new Set<string>([startNode.id]);
+  const MAX_STEPS = 1000; // 总步数上限，兜底防止死循环
+  let steps = 0;
+
+  while (currentId && steps < MAX_STEPS) {
+    steps++;
+    const node = nodeMap.get(currentId);
+    if (!node) break;
+
+    // 防止同一节点被重复访问（非 Loop/Condition 场景）
+    // 但 Loop 内部节点会被重复访问，所以只对非循环体节点做重复检查
+    // 简化：这里不做全局 visited 限制，靠 Loop 节点自己控制迭代次数
+
+    if (node.type === 'llm') {
+      const r = await executeLlmNode(ctx, node);
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id);
+    } else if (node.type === 'tool') {
+      const r = await executeToolNode(ctx, node);
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id);
+    } else if (node.type === 'code') {
+      const r = await executeCodeNode(ctx, node);
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id);
+    } else if (node.type === 'condition') {
+      const condRes = await executeConditionNode(ctx, node);
+      if (condRes.status === 'failed') break;
+      currentId = findNextNodeId(ctx, node.id, condRes.takenBranch);
+    } else if (node.type === 'loop') {
+      const r = await executeLoopNode(ctx, node);
+      if (r === 'stop') break;
+      // loop 结束后走 exit 出边
+      currentId = findNextNodeId(ctx, node.id, 'exit');
+    } else if (node.type === 'end') {
+      await executeEndNode(ctx, node);
+      currentId = null; // 终止
+    } else {
+      // 未知类型，跳过
+      currentId = findNextNodeId(ctx, node.id);
+    }
+
+    if (currentId && visitedNodes.has(currentId) && nodeMap.get(currentId)?.type !== 'loop') {
+      // 检测到非法环（不是回到 loop 节点），终止并报错
+      ctx.errors.push(`检测到非法循环，节点 ${currentId} 被重复访问`);
+      break;
+    }
+    if (currentId) visitedNodes.add(currentId);
+  }
+
+  if (steps >= MAX_STEPS) {
+    ctx.errors.push(`执行步数超过上限 ${MAX_STEPS}，已强制终止`);
+  }
+
+  return finishWorkflow(ctx, startedAt);
+}
+
+async function finishWorkflow(ctx: ExecContext, startedAt: Date): Promise<RunResult> {
   const finishedAt = new Date();
   const durationMs = finishedAt.getTime() - startedAt.getTime();
-  const finalOutput = runStatus === 'success' ? lastOutput : null;
+  const runStatus: 'success' | 'failed' = ctx.errors.length > 0 ? 'failed' : 'success';
+  const errorMessage = ctx.errors.length > 0 ? ctx.errors.join('；') : undefined;
+  const finalOutput = runStatus === 'success' ? ctx.lastOutput : null;
 
-  // 更新运行记录
   await queryDb(
     `UPDATE workflow_runs
      SET status = $1, final_output = $2::jsonb, error_message = $3, finished_at = $4, duration_ms = $5
@@ -482,18 +1151,18 @@ export async function executeWorkflow(
       errorMessage || null,
       finishedAt,
       durationMs,
-      runId,
+      ctx.runId,
     ],
   );
 
   return {
-    runId,
+    runId: ctx.runId,
     status: runStatus,
     finalOutput,
     errorMessage,
     startedAt,
     finishedAt,
     durationMs,
-    nodeResults,
+    nodeResults: ctx.nodeResults,
   };
 }

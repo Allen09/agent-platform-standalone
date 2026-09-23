@@ -1,0 +1,41 @@
+进入 Phase 2「编排增强」第一批：让 Workflow 引擎真正支持【条件分支 Condition】和【循环 Loop】。目前前端节点/面板已存在这两类，但后端引擎只支持 start/llm/tool/end 的线性执行，遇到 condition/loop 无法路由。请同时对齐前后端数据契约，不要改坏现有线性链路。
+
+一、Condition 条件节点（节点 type='condition'，字段在 data 顶层）
+现有前端字段：data.condition_type（'if_else' | 'switch'，默认 if_else）、data.condition_variable、data.condition_expression。
+请实现并统一为以下契约（前端面板同步调整，保持已填字段不丢失）：
+1) if_else 模式：
+   - data.condition_variable：参与判断的变量引用，如 {{query}} 或 {{llm_1.output}}。
+   - data.condition_expression：完整布尔表达式，如 {{query}} > 10 或 {{llm_1.output}} == '北京'。需要先做变量替换再安全求值。
+   - 节点有两个输出 handle：true / false。引擎按表达式真假选择路由。
+2) switch 模式：
+   - data.cases：数组，每项 { value: 任意字面量(数字/字符串), label: string }；节点为每个 case 生成一个同名输出 handle，另加一个 default handle。
+   - data.condition_variable 被替换后的值依次与各 case.value 做 == 比较，命中则走该 case 分支，都不命中走 default。
+   - 前端需提供 cases 的增删改 UI（参考之前 input_vars 的写法：直接基于节点 data 不可变更新，不要用未初始化的本地 state）。
+3) 表达式求值：只做变量替换 + 安全的比较/逻辑运算（>、>=、<、<=、==、!=、&&、||、!、括号、字符串/数字字面量），禁止 eval 任意代码；建议用极简表达式解析或白名单方式实现。类型尽量按字面量自动转换。
+4) 连线：React Flow 边通过 sourceHandle 标识分支（'true'/'false' 或 case.label/'default'），请在前端 Condition 节点上正确渲染这些多输出 Handle，并在连线上显示分支标签；引擎按 edge.sourceHandle 选择后继。
+
+二、Loop 循环节点（type='loop'，字段在 data 顶层）
+现有前端字段：data.loop_type（'count'|'condition'，默认 count）、data.loop_count（默认3）、data.loop_condition。
+请实现：
+1) count：按 data.loop_count 次重复执行循环体。
+2) condition：data.loop_condition 为布尔表达式（同 Condition 的安全求值规则），每次循环开始前判断，为真才继续。
+3) 必须有强制最大迭代次数（取 data.max_iterations，默认 50，上限 500），超过即失败并报错，杜绝死循环。
+4) 循环体界定：Loop 节点与循环体之间用进入/回连两条边表示——从 loop 节点 sourceHandle='body' 连到循环体首节点，循环体末节点连回 loop 节点 sourceHandle='loop_back'（targetHandle='loop_back'）；循环结束后从 loop 节点 sourceHandle='exit' 连到后继。请前端在 Loop 节点渲染 body/exit 两个输出 handle 和一个 loop_back 输入 handle，并在边/面板说明。引擎据此在循环体末节点回到 Loop 重新判断，满足退出条件时走 exit。
+5) 循环体内的变量更新要能被下一轮读到（例如循环体里 LLM/工具写回的变量）；每轮节点执行都要落 workflow_node_runs，可用 iteration 字段区分第几轮（请给 workflow_node_runs 增加可空列 iteration integer，并在节点详情/结果区展示）。
+
+三、图校验（在现有校验基础上增强）
+- Condition：if_else 的 true/false 两个分支、switch 的每个 case 及 default，未连接时给出明确警告/错误（至少在执行时报清楚哪个分支未接）。
+- Loop：必须有 body 进入边与 loop_back 回环边、exit 出口；非法环（不属于任何 Loop 的回边）仍判为非法。
+- 保持：唯一 Start、至少一个 End、节点 ID 唯一、边引用有效。
+
+四、执行可视化（最小必要，不强制 WebSocket）
+- 同步执行响应里 node_runs 正确反映分支选择：Condition 节点 output 记录 { result, taken_branch }；Loop 节点 output 记录 { iterations, exited_by }。
+- 前端"执行结果"区逐节点展示这些字段，循环体节点按 iteration 标注；被选中执行的分支可在画布/日志体现（节点状态高亮沿用现有机制即可）。
+
+五、硬性验收（next build 必须通过；以下必须真实跑通，可自行建临时工作流验证后删除）
+1) if_else：输入数字，>10 走 true 分支让 LLM 回"大"，否则回"小"。分别用 5 和 20 验证两次，最终输出分别为"小""大"。
+2) switch：让节点对 '北京'/'上海'/'其它' 三分支路由，分别验证命中与 default。
+3) loop count：对某个变量做 count=3 的循环，最终 iteration 计数为 3，循环体确实执行 3 次（node_runs 中可见 3 轮）。
+4) loop condition + 强制上限：条件循环能在不满足时正常退出；构造恒真条件时在 max_iterations 处失败而不是无限执行。
+5) 现有线性链路（start→llm→end）回归不受影响。
+完成后请汇报：新增/修改了哪些文件、验收每条的实际结果、最终工作流与节点 run 的关键输出。
