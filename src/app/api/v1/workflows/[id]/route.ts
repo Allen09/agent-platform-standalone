@@ -17,6 +17,7 @@ export async function GET(
       name: wf.name,
       description: wf.description || '',
       graph_json: wf.graph_json,
+      current_version: wf.current_version ? Number(wf.current_version) : 0,
       created_at: wf.created_at ? new Date(wf.created_at as string).toISOString() : '',
       updated_at: wf.updated_at ? new Date(wf.updated_at as string).toISOString() : '',
     });

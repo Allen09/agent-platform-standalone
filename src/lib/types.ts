@@ -352,24 +352,29 @@ export interface Checkpoint {
 
 // --- Phase 2: 版本管理 ---
 export interface WorkflowVersion {
-  version_id: string;
-  version: string;
+  id: string;
   workflow_id: string;
-  name: string;
+  version: number; // 整数版本号，草稿为 0
+  label: string; // v1 / v2 / draft
   change_summary: string;
-  author: string;
-  nodes: WorkflowNode[];
-  edges: WorkflowEdge[];
+  graph_json: {
+    nodes: WorkflowNode[];
+    edges: WorkflowEdge[];
+  };
+  is_draft: boolean;
+  created_by: string | null;
   created_at: string;
 }
 
 export interface VersionDiff {
-  added_nodes: string[];
-  removed_nodes: string[];
-  modified_nodes: { node_id: string; fields: string[] }[];
-  added_edges: string[];
-  removed_edges: string[];
-  modified_edges: { edge_id: string; fields: string[] }[];
+  from: string;
+  to: string;
+  workflow_id: string;
+  nodes_added: Array<{ id: string; type: string; label?: string }>;
+  nodes_removed: Array<{ id: string; type: string; label?: string }>;
+  nodes_modified: Array<{ id: string; type: string; label?: string; changed_fields: string[] }>;
+  edges_added: Array<{ id: string; source: string; target: string }>;
+  edges_removed: Array<{ id: string; source: string; target: string }>;
 }
 
 // --- Phase 2: 执行历史 ---

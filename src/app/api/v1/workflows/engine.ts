@@ -7,7 +7,7 @@ import { emitWorkflowEvent } from './workflow-events';
 
 let schemaEnsured = false;
 
-async function ensureSchema(): Promise<void> {
+export async function ensureSchema(): Promise<void> {
   if (schemaEnsured) return;
   try {
     await queryDb(
@@ -28,6 +28,35 @@ async function ensureSchema(): Promise<void> {
     );
     await queryDb(
       `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS waiting_node_id TEXT`,
+    );
+    // === Phase 2: 版本管理 ===
+    await queryDb(
+      `ALTER TABLE workflows ADD COLUMN IF NOT EXISTS current_version INTEGER`,
+    );
+    await queryDb(`
+      CREATE TABLE IF NOT EXISTS workflow_versions (
+        id TEXT PRIMARY KEY,
+        workflow_id TEXT NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+        version INTEGER NOT NULL,
+        label TEXT,
+        change_summary TEXT,
+        graph_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        is_draft BOOLEAN NOT NULL DEFAULT false,
+        created_by TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await queryDb(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_versions_wf_ver
+       ON workflow_versions(workflow_id, version) WHERE NOT is_draft`,
+    );
+    await queryDb(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_versions_wf_draft
+       ON workflow_versions(workflow_id) WHERE is_draft = true`,
+    );
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_workflow_versions_wf_created
+       ON workflow_versions(workflow_id, created_at DESC)`,
     );
     schemaEnsured = true;
   } catch (e) {

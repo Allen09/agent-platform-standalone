@@ -1,0 +1,49 @@
+Phase 2 最后一项「Workflow 版本管理」：为工作流提供手动存版本、自动保存草稿、版本历史、查看/对比/回滚能力。当前 workflows 表只有 current_version 字段、graph_json 是当前图，没有版本历史。请在现有架构实现，不破坏 CRUD、执行引擎、SSE、检查点/审批能力。
+
+一、表设计
+1. 新建表 workflow_versions：
+   id text PK,
+   workflow_id text NOT NULL REFERENCES workflows(id) ON DELETE CASCADE,
+   version integer NOT NULL,
+   label text,                 -- 语义化版本或系统名，如 v3
+   change_summary text,        -- 变更摘要
+   graph_json jsonb NOT NULL,
+   is_draft boolean NOT NULL DEFAULT false,
+   created_by text,
+   created_at timestamptz NOT NULL DEFAULT now();
+   唯一约束 (workflow_id, version)；索引 (workflow_id, created_at)。
+2. workflows.current_version 记录最近一次"已发布/正式保存"的版本号整数（无则为 0/null）。
+
+二、版本能力
+1. 手动保存版本：POST /api/v1/workflows/{id}/versions，body { change_summary?, label? }。
+   - 把当前 graph_json 固化为一个新版本，version 自动 = 当前正式最大版本 + 1（草稿不计入正式序号）；更新 workflows.current_version 与 updated_at。
+   - 返回新版本信息。同一图短时间重复保存也应生成新版本（以操作为准）。
+2. 自动保存草稿：前端编辑画布时防抖（建议 2 秒无改动）自动 PATCH/保存草稿。请用单独机制：
+   - 保留一个 is_draft=true 的"当前草稿"版本（每个 workflow 至多一条草稿，反复更新覆盖而不是每次新增），graph_json 为最新编辑态；草稿可在手动正式保存后标记/清理。
+   - 草稿不占用正式 version 序号（可用 version=0 或单独可空），不污染版本历史主列表。
+3. 版本历史：GET /api/v1/workflows/{id}/versions，按版本倒序返回（默认不含草稿，可加 include_draft=true）。
+4. 版本详情：GET /api/v1/workflows/{id}/versions/{versionId}，返回该版本完整 graph_json 与元信息。
+5. 回滚：POST /api/v1/workflows/{id}/versions/{versionId}/rollback，body { change_summary? }。
+   - 不直接覆盖历史，而是把该版本 graph_json 作为当前图，并据此再创建一个新的正式版本（change_summary 自动注明"回滚自 vN：<原摘要>"），保证回滚本身可追溯。返回新版本。
+6. 版本对比：GET /api/v1/workflows/{id}/diff?from=<versionId>&to=<versionId>。
+   - 返回两版本 graph_json 的结构化差异：新增/删除/修改的节点（节点 id、改动字段概要）、新增/删除的边。服务端算出差异结果（不要只把两个 JSON 丢给前端），供前端并排高亮。
+
+三、前端（workflow 页面）
+1. 工具栏：增加"保存版本"按钮（弹窗填变更摘要）、"版本历史"入口；展示当前 current_version（如 v3）。
+2. 编辑画布时防抖自动存草稿，界面给出"草稿已保存/已保存 vN"轻提示（不要打断操作）。
+3. 版本历史面板：列表显示版本号、摘要、作者、时间；可点击查看该版本只读画布/JSON；提供"回滚到此版本"（需二次确认，说明会生成新版本）。
+4. 版本对比：任选两个版本并排/差异视图，新增节点绿色、删除红色、修改黄色并标注改动字段。
+5. 正在编辑未保存的内容不要被历史查看覆盖；查看历史是只读动作。
+
+四、健壮性
+- 删除 workflow 时其版本级联删除。
+- 所有写操作复用现有 PG 连接与统一响应结构；next build 必须通过。
+
+五、硬性验收（真实操作后清理临时数据）
+1. 新建工作流→编辑→手动保存，得到 v1，current_version=1；再改再保存得 v2，历史按 v2、v1 倒序。
+2. 自动草稿：连续编辑后仅存在一条 is_draft 草稿且为最新内容，不产生多条草稿、不占正式版本号；正式保存后草稿状态正确。
+3. 版本详情能取回对应 graph_json。
+4. 回滚：从 v2 回滚到 v1，当前图变为 v1 内容，同时生成新版本 v3 且摘要注明回滚，历史可追溯。
+5. 对比 v1/v2：准确列出被增删改的节点与边。
+6. 现有画布编辑/保存/执行/SSE/审批能力不回归。
+完成后汇报：新增/修改文件、表与接口、每条验收实际结果、界面如何保存/查看/对比/回滚。

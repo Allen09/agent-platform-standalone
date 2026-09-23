@@ -45,6 +45,8 @@ import {
   Pause,
   Copy,
   Loader2,
+  Eye,
+  GitCompare,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
@@ -179,6 +181,18 @@ function WorkflowCanvasInner() {
     versions,
     currentVersion,
     rollbackToVersion,
+    versionPanelOpen,
+    setVersionPanelOpen,
+    draftStatus,
+    saveDraft,
+    viewVersion,
+    viewingVersionId,
+    diffFromId,
+    diffToId,
+    diffResult,
+    setDiffPair,
+    loadVersions,
+    workflowName,
     executionHistory,
     replayExecution,
     resetNodeStatuses,
@@ -197,7 +211,6 @@ function WorkflowCanvasInner() {
   const [edges, setEdges] = useState<Edge[]>(storeEdges);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [versionSummary, setVersionSummary] = useState('');
-  const [versionPanelOpen, setVersionPanelOpen] = useState(false);
   const [historyPanelOpen, setHistoryPanelOpen] = useState(false);
   const [approvalNote, setApprovalNote] = useState('');
   const [approvalModifications, setApprovalModifications] = useState<Record<string, string>>({});
@@ -220,8 +233,9 @@ function WorkflowCanvasInner() {
       const next = applyNodeChanges(changes, nodes);
       setNodes(next);
       setStoreNodes(next);
+      if (!viewingVersionId) saveDraft(true);
     },
-    [nodes, setStoreNodes]
+    [nodes, setStoreNodes, viewingVersionId, saveDraft]
   );
 
   const onEdgesChange = useCallback(
@@ -229,8 +243,9 @@ function WorkflowCanvasInner() {
       const next = applyEdgeChanges(changes, edges);
       setEdges(next);
       setStoreEdges(next);
+      if (!viewingVersionId) saveDraft(true);
     },
-    [edges, setStoreEdges]
+    [edges, setStoreEdges, viewingVersionId, saveDraft]
   );
 
   const onConnect = useCallback(
@@ -319,12 +334,16 @@ function WorkflowCanvasInner() {
     setSaveDialogOpen(true);
   }, [validateGraph, validationErrors, addLog]);
 
-  const confirmSave = useCallback(() => {
-    saveVersion(versionSummary || '更新工作流');
+  const confirmSave = useCallback(async () => {
+    const ok = await saveVersion(versionSummary || '更新工作流');
     setSaveDialogOpen(false);
     setVersionSummary('');
-    addLog(`版本 ${currentVersion} 已保存`);
-  }, [saveVersion, versionSummary, currentVersion, addLog]);
+    if (ok) {
+      addLog('版本保存成功');
+    } else {
+      addLog('版本保存失败');
+    }
+  }, [saveVersion, versionSummary, addLog]);
 
   // 执行 - 打开输入弹窗
   const handleExecute = useCallback(() => {
@@ -347,6 +366,13 @@ function WorkflowCanvasInner() {
       loadRunsRemote();
     }
   }, [historyPanelOpen, loadRunsRemote]);
+
+  // 版本面板打开时刷新版本列表
+  useEffect(() => {
+    if (versionPanelOpen) {
+      loadVersions();
+    }
+  }, [versionPanelOpen, loadVersions]);
 
   // 保存到服务端
   const handleSaveRemote = useCallback(async () => {
@@ -381,8 +407,18 @@ function WorkflowCanvasInner() {
             <GitBranch className="h-4 w-4 text-white" />
           </div>
           <div>
-            <div className="text-sm font-medium leading-tight">示例工作流</div>
-            <div className="text-[10px] text-slate-500 font-mono">v{currentVersion}</div>
+            <div className="text-sm font-medium leading-tight flex items-center gap-2">
+              {workflowName || '未命名工作流'}
+              {viewingVersionId && (
+                <Badge variant="outline" className="text-[9px] font-mono text-amber-400 border-amber-500/50 h-4 px-1">只读</Badge>
+              )}
+            </div>
+            <div className="text-[10px] text-slate-500 font-mono flex items-center gap-1.5">
+              {currentVersion > 0 ? `v${currentVersion}` : '未保存版本'}
+              {draftStatus === 'saving' && <span className="text-blue-400">保存中...</span>}
+              {draftStatus === 'saved' && <span className="text-emerald-400">草稿已保存</span>}
+              {draftStatus === 'unsaved' && <span className="text-amber-400">未保存</span>}
+            </div>
           </div>
         </div>
 
@@ -494,30 +530,134 @@ function WorkflowCanvasInner() {
 
             {/* 版本面板浮层 */}
             {versionPanelOpen && (
-              <div className="absolute top-2 right-2 w-72 max-h-80 bg-slate-900/95 border border-slate-700 rounded-lg shadow-xl backdrop-blur-sm z-10 overflow-hidden flex flex-col">
+              <div className="absolute top-2 right-2 w-80 max-h-[70vh] bg-slate-900/95 border border-slate-700 rounded-lg shadow-xl backdrop-blur-sm z-10 overflow-hidden flex flex-col">
                 <div className="flex items-center justify-between px-3 py-2 border-b border-slate-800">
                   <span className="text-sm font-medium">版本历史</span>
-                  <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => setVersionPanelOpen(false)}>
-                    <X className="h-3.5 w-3.5" />
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 text-[10px]"
+                      onClick={() => {
+                        setDiffPair(null, null);
+                        setSaveDialogOpen(true);
+                      }}
+                    >
+                      <Save className="h-3 w-3 mr-1" />保存
+                    </Button>
+                    <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => setVersionPanelOpen(false)}>
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
                 </div>
+                {diffFromId && diffToId && (
+                  <div className="px-3 py-2 border-b border-slate-800 bg-slate-800/50 text-xs">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-slate-400">对比 v{versions.find(v=>v.id===diffFromId)?.version || '-'} → v{versions.find(v=>v.id===diffToId)?.version || '-'}</span>
+                      <Button variant="ghost" size="sm" className="h-5 text-[10px]" onClick={() => setDiffPair(null, null)}>关闭</Button>
+                    </div>
+                    {diffResult && (
+                      <div className="space-y-1 font-mono text-[10px]">
+                        {diffResult.nodes_added.length > 0 && (
+                          <div className="text-emerald-400">+ 新增节点 {diffResult.nodes_added.length} 个 ({diffResult.nodes_added.map(n => n.id).join(', ')})</div>
+                        )}
+                        {diffResult.nodes_removed.length > 0 && (
+                          <div className="text-red-400">- 删除节点 {diffResult.nodes_removed.length} 个 ({diffResult.nodes_removed.map(n => n.id).join(', ')})</div>
+                        )}
+                        {diffResult.nodes_modified.length > 0 && (
+                          <div className="text-amber-400">~ 修改节点 {diffResult.nodes_modified.length} 个 ({diffResult.nodes_modified.map(n => n.id).join(', ')})</div>
+                        )}
+                        {diffResult.edges_added.length > 0 && (
+                          <div className="text-emerald-400">+ 新增连线 {diffResult.edges_added.length} 条</div>
+                        )}
+                        {diffResult.edges_removed.length > 0 && (
+                          <div className="text-red-400">- 删除连线 {diffResult.edges_removed.length} 条</div>
+                        )}
+                      </div>
+                    )}
+                    {!diffResult && (
+                      <div className="text-slate-500 text-[10px]">对比中...</div>
+                    )}
+                  </div>
+                )}
+                {viewingVersionId && (
+                  <div className="px-3 py-2 border-b border-slate-800 bg-amber-950/30 text-xs flex items-center justify-between">
+                    <span className="text-amber-300">正在查看历史版本（只读）</span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-6 text-[10px] border-amber-500/40 text-amber-300"
+                      onClick={() => viewVersion(null)}
+                    >
+                      返回编辑
+                    </Button>
+                  </div>
+                )}
                 <div className="flex-1 overflow-y-auto">
                   {versions.length === 0 ? (
-                    <div className="p-4 text-center text-xs text-slate-500">暂无版本记录</div>
+                    <div className="p-4 text-center text-xs text-slate-500">暂无版本记录，点击"保存"创建第一个版本</div>
                   ) : (
                     <div className="divide-y divide-slate-800">
-                      {versions.map((v) => (
-                        <div key={v.version_id} className="p-3 hover:bg-slate-800/50">
-                          <div className="flex items-center justify-between">
-                            <Badge variant="outline" className="text-[10px] font-mono">v{v.version}</Badge>
-                            <Button variant="ghost" size="sm" className="h-6 text-[10px]" onClick={() => { rollbackToVersion(v.version_id); setVersionPanelOpen(false); }}>
-                              <RotateCcw className="h-3 w-3 mr-1" />回滚
-                            </Button>
+                      {versions.map((v) => {
+                        const isCurrent = v.version === currentVersion;
+                        const isSelected = viewingVersionId === v.id;
+                        const isFrom = diffFromId === v.id;
+                        const isTo = diffToId === v.id;
+                        return (
+                          <div
+                            key={v.id}
+                            className={`p-3 hover:bg-slate-800/50 ${isSelected ? 'bg-blue-900/20' : ''} ${isFrom || isTo ? 'bg-violet-900/20' : ''}`}
+                          >
+                            <div className="flex items-center justify-between">
+                              <div className="flex items-center gap-2">
+                                <Badge variant="outline" className={`text-[10px] font-mono ${isCurrent ? 'border-emerald-500/50 text-emerald-400' : ''}`}>
+                                  v{v.version}
+                                </Badge>
+                                {isCurrent && <span className="text-[9px] text-emerald-400">当前</span>}
+                              </div>
+                              <div className="flex items-center gap-0.5">
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-6 w-6"
+                                  onClick={() => viewVersion(isSelected ? null : v.id)}
+                                  title={isSelected ? '关闭预览' : '查看此版本'}
+                                >
+                                  <Eye className="h-3 w-3" />
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-6 w-6"
+                                  onClick={() => {
+                                    if (!diffFromId) { setDiffPair(v.id, null); return; }
+                                    if (!diffToId && diffFromId !== v.id) { setDiffPair(diffFromId, v.id); return; }
+                                    setDiffPair(v.id, null);
+                                  }}
+                                  title="选择对比"
+                                >
+                                  <GitCompare className="h-3 w-3" />
+                                </Button>
+                                {!isCurrent && (
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="h-6 w-6"
+                                    onClick={() => rollbackToVersion(v.id, '回滚到此版本')}
+                                    title="回滚到此版本"
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                            <p className="text-xs text-slate-300 mt-1.5 line-clamp-2">{v.change_summary}</p>
+                            <p className="text-[10px] text-slate-500 mt-1 font-mono">
+                              {new Date(v.created_at).toLocaleString('zh-CN')}
+                            </p>
                           </div>
-                          <p className="text-xs text-slate-300 mt-1.5 line-clamp-2">{v.change_summary}</p>
-                          <p className="text-[10px] text-slate-500 mt-1 font-mono">{v.created_at}</p>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -846,7 +986,7 @@ function WorkflowCanvasInner() {
             <div>
               <Label className="text-xs">新版本号</Label>
               <div className="mt-1 text-sm font-mono text-slate-300">
-                v{currentVersion} → v{(() => { const p = currentVersion.split('.').map(Number); p[2] = (p[2]||0)+1; return p.join('.'); })()}
+                v{currentVersion || '-'} → v{currentVersion + 1}
               </div>
             </div>
             <div>

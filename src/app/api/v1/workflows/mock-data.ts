@@ -5,42 +5,8 @@ import type {
   ExecutionEvent,
 } from '@/lib/types';
 
-// 版本历史 Mock 数据
-export const mockVersions: WorkflowVersion[] = [
-  {
-    version_id: 'v_003',
-    version: '0.3.0',
-    workflow_id: 'wf-default',
-    name: '条件分支版本',
-    change_summary: '新增条件分支节点和工具调用，完善错误处理策略',
-    author: 'admin',
-    nodes: [],
-    edges: [],
-    created_at: '2024-03-22T10:00:00Z',
-  },
-  {
-    version_id: 'v_002',
-    version: '0.2.0',
-    workflow_id: 'wf-default',
-    name: 'LLM 增强版',
-    change_summary: '添加 LLM 节点，配置模型别名和提示词模板',
-    author: 'admin',
-    nodes: [],
-    edges: [],
-    created_at: '2024-03-20T14:30:00Z',
-  },
-  {
-    version_id: 'v_001',
-    version: '0.1.0',
-    workflow_id: 'wf-default',
-    name: '初始版本',
-    change_summary: '创建基础工作流，包含 Start 和 End 节点',
-    author: 'admin',
-    nodes: [],
-    edges: [],
-    created_at: '2024-03-15T09:00:00Z',
-  },
-];
+// 版本历史 Mock 数据（已迁移至 DB，保留用于类型兼容）
+export const mockVersions: WorkflowVersion[] = [];
 
 // 执行历史 Mock 数据
 export const mockExecutions: ExecutionRecord[] = [

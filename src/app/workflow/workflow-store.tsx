@@ -37,7 +37,14 @@ interface WorkflowState {
 
   // Phase 2: 版本管理
   versions: WorkflowVersion[];
-  currentVersion: string;
+  currentVersion: number; // 当前正式版本号，0 表示未保存过
+  draftVersion: WorkflowVersion | null;
+  viewingVersionId: string | null; // 正在查看的历史版本 id（只读预览）
+  versionPanelOpen: boolean;
+  diffFromId: string | null;
+  diffToId: string | null;
+  diffResult: VersionDiff | null;
+  draftStatus: 'saved' | 'saving' | 'unsaved' | 'idle'; // 草稿状态
 
   // Phase 2: 执行历史
   executionHistory: ExecutionRecord[];
@@ -85,9 +92,14 @@ interface WorkflowState {
   resumeFromCheckpoint: (checkpointId: string, decision?: Record<string, unknown>) => Promise<boolean>;
 
   // 版本管理
-  saveVersion: (summary: string) => void;
-  rollbackToVersion: (versionId: string) => void;
-  compareVersions: (v1: string, v2: string) => VersionDiff;
+  saveVersion: (summary: string) => Promise<boolean>;
+  rollbackToVersion: (versionId: string, summary?: string) => Promise<boolean>;
+  compareVersions: (fromId: string, toId: string) => Promise<VersionDiff | null>;
+  loadVersions: () => Promise<boolean>;
+  viewVersion: (versionId: string | null) => Promise<boolean>; // null=回到可编辑
+  setVersionPanelOpen: (open: boolean) => void;
+  setDiffPair: (fromId: string | null, toId: string | null) => void;
+  saveDraft: (debounced?: boolean) => Promise<void>; // 保存草稿
 
   // 执行历史
   loadExecutionHistory: () => void;
@@ -117,6 +129,8 @@ const generateId = (type: string) => {
   nodeIdCounter++;
   return `${type}_${Date.now().toString(36)}_${nodeIdCounter}`;
 };
+
+let draftDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 const defaultNodes: Node<NodeData>[] = [
   {
@@ -232,7 +246,14 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   isSuspended: false,
   streamingContent: {},
   versions: [],
-  currentVersion: '0.1.0',
+  currentVersion: 0,
+  draftVersion: null,
+  viewingVersionId: null,
+  versionPanelOpen: false,
+  diffFromId: null,
+  diffToId: null,
+  diffResult: null,
+  draftStatus: 'idle',
   executionHistory: [],
   selectedExecutionId: null,
   checkpoints: [],
@@ -875,7 +896,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     const record: ExecutionRecord = {
       execution_id: runId,
       workflow_id: 'default-workflow',
-      workflow_version: get().currentVersion,
+      workflow_version: String(get().currentVersion),
       status: 'success',
       trigger_type: 'manual',
       started_at: new Date(Date.now() - 2000).toISOString(),
@@ -953,106 +974,221 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     return true;
   },
 
-  // ============ 版本管理 ============
+  // ============ 版本管理（远程 API）============
 
-  saveVersion: (summary) => {
-    const { nodes, edges, versions, currentVersion } = get();
-    // 简单递增补丁版本号
-    const parts = currentVersion.split('.').map(Number);
-    parts[2] = (parts[2] || 0) + 1;
-    const newVersion = parts.join('.');
-
-    const version: WorkflowVersion = {
-      version_id: `v_${Date.now()}`,
-      version: newVersion,
-      workflow_id: 'default-workflow',
-      name: `版本 ${newVersion}`,
-      change_summary: summary,
-      author: 'admin',
-      nodes: nodes.map((n) => ({
-        id: n.id,
-        type: n.type as NodeType,
-        position: n.position,
-        data: n.data,
-      })),
-      edges: edges.map((e) => ({
-        id: e.id,
-        source: e.source,
-        target: e.target,
-        sourceHandle: e.sourceHandle ?? undefined,
-        targetHandle: e.targetHandle ?? undefined,
-      })),
-      created_at: new Date().toISOString(),
-    };
-
-    set({
-      versions: [version, ...versions],
-      currentVersion: newVersion,
-    });
+  loadVersions: async () => {
+    const { workflowId } = get();
+    if (!workflowId) return false;
+    try {
+      const res = await fetch(`/api/v1/workflows/${workflowId}/versions?include_draft=true`);
+      const data = await res.json();
+      if (data.code !== 0) return false;
+      const list: WorkflowVersion[] = data.data || [];
+      const draft = list.find((v) => v.is_draft) || null;
+      const official = list.filter((v) => !v.is_draft);
+      const latestVersion = official.length > 0 ? Math.max(...official.map((v) => v.version)) : 0;
+      set({ versions: official, draftVersion: draft, currentVersion: latestVersion });
+      return true;
+    } catch {
+      return false;
+    }
   },
 
-  rollbackToVersion: (versionId) => {
-    const { versions } = get();
-    const v = versions.find((ver) => ver.version_id === versionId);
-    if (!v) return;
-
-    set({
-      nodes: v.nodes.map((n) => ({
-        id: n.id,
-        type: n.type,
-        position: n.position,
-        data: n.data,
-      })),
-      edges: v.edges.map((e) => ({
-        id: e.id,
-        source: e.source,
-        target: e.target,
-        sourceHandle: e.sourceHandle,
-        targetHandle: e.targetHandle,
-        animated: true,
-      })),
-      currentVersion: v.version,
-    });
+  saveVersion: async (summary) => {
+    const { workflowId, nodes, edges } = get();
+    if (!workflowId) return false;
+    try {
+      const graphJson = {
+        nodes: nodes.map((n) => ({ id: n.id, type: n.type, data: n.data, position: n.position })),
+        edges: edges.map((e) => ({ id: e.id, source: e.source, target: e.target, sourceHandle: e.sourceHandle, targetHandle: e.targetHandle })),
+      };
+      // 先存到工作流主表
+      await fetch(`/api/v1/workflows/${workflowId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ graph_json: graphJson }),
+      });
+      // 再存正式版本
+      const res = await fetch(`/api/v1/workflows/${workflowId}/versions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ change_summary: summary, graph_json: graphJson }),
+      });
+      const data = await res.json();
+      if (data.code !== 0) return false;
+      // 刷新版本列表
+      await get().loadVersions();
+      set({ draftStatus: 'saved' });
+      return true;
+    } catch {
+      return false;
+    }
   },
 
-  compareVersions: (v1Id, v2Id) => {
-    const { versions } = get();
-    const v1 = versions.find((v) => v.version_id === v1Id);
-    const v2 = versions.find((v) => v.version_id === v2Id);
-    if (!v1 || !v2) {
-      return { added_nodes: [], removed_nodes: [], modified_nodes: [], added_edges: [], removed_edges: [], modified_edges: [] };
+  rollbackToVersion: async (versionId, summary) => {
+    const { workflowId, nodes, edges } = get();
+    if (!workflowId) return false;
+    try {
+      const graphJson = {
+        nodes: nodes.map((n) => ({ id: n.id, type: n.type, data: n.data, position: n.position })),
+        edges: edges.map((e) => ({ id: e.id, source: e.source, target: e.target, sourceHandle: e.sourceHandle, targetHandle: e.targetHandle })),
+      };
+      // 先保存当前为草稿防止数据丢失
+      await fetch(`/api/v1/workflows/${workflowId}/draft`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ graph_json: graphJson }),
+      });
+      // 执行回滚
+      const res = await fetch(`/api/v1/workflows/${workflowId}/versions/${versionId}/rollback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ change_summary: summary || '回滚到历史版本' }),
+      });
+      const data = await res.json();
+      if (data.code !== 0) return false;
+      const newV: WorkflowVersion = data.data;
+      // 加载回滚后的图到画布
+      if (newV.graph_json) {
+        set({
+          nodes: newV.graph_json.nodes.map((n: { id: string; type: string; data: NodeData; position: { x: number; y: number } }) => ({
+            id: n.id,
+            type: n.type,
+            position: n.position,
+            data: n.data,
+          })),
+          edges: newV.graph_json.edges.map((e: { id: string; source: string; target: string; sourceHandle?: string; targetHandle?: string }) => ({
+            id: e.id,
+            source: e.source,
+            target: e.target,
+            sourceHandle: e.sourceHandle,
+            targetHandle: e.targetHandle,
+            animated: true,
+          })),
+        });
+      }
+      await get().loadVersions();
+      set({ viewingVersionId: null });
+      return true;
+    } catch {
+      return false;
     }
+  },
 
-    const v1NodeIds = new Set(v1.nodes.map((n) => n.id));
-    const v2NodeIds = new Set(v2.nodes.map((n) => n.id));
-    const addedNodes = [...v2NodeIds].filter((id) => !v1NodeIds.has(id));
-    const removedNodes = [...v1NodeIds].filter((id) => !v2NodeIds.has(id));
-    const modifiedNodes: { node_id: string; fields: string[] }[] = [];
-
-    for (const node of v1.nodes) {
-      const v2Node = v2.nodes.find((n) => n.id === node.id);
-      if (!v2Node) continue;
-      const fields: string[] = [];
-      if (node.data.label !== v2Node.data.label) fields.push('label');
-      if (node.type !== v2Node.type) fields.push('type');
-      if (JSON.stringify(node.data) !== JSON.stringify(v2Node.data)) fields.push('data');
-      if (fields.length > 0) modifiedNodes.push({ node_id: node.id, fields });
+  compareVersions: async (fromId, toId) => {
+    const { workflowId } = get();
+    if (!workflowId) return null;
+    try {
+      const res = await fetch(`/api/v1/workflows/${workflowId}/diff?from=${fromId}&to=${toId}`);
+      const data = await res.json();
+      if (data.code !== 0) return null;
+      const result: VersionDiff = data.data;
+      set({ diffResult: result });
+      return result;
+    } catch {
+      return null;
     }
+  },
 
-    const v1EdgeIds = new Set(v1.edges.map((e) => e.id));
-    const v2EdgeIds = new Set(v2.edges.map((e) => e.id));
-    const addedEdges = [...v2EdgeIds].filter((id) => !v1EdgeIds.has(id));
-    const removedEdges = [...v1EdgeIds].filter((id) => !v2EdgeIds.has(id));
-    const modifiedEdges: { edge_id: string; fields: string[] }[] = [];
+  viewVersion: async (versionId) => {
+    const { workflowId } = get();
+    if (!workflowId) return false;
+    if (versionId === null) {
+      // 返回当前可编辑状态：重新加载最新工作流
+      try {
+        const res = await fetch(`/api/v1/workflows/${workflowId}`);
+        const data = await res.json();
+        if (data.code !== 0) return false;
+        const g = data.data.graph_json;
+        set({
+          nodes: g.nodes.map((n: { id: string; type: string; data: NodeData; position: { x: number; y: number } }) => ({
+            id: n.id, type: n.type, position: n.position, data: n.data,
+          })),
+          edges: g.edges.map((e: { id: string; source: string; target: string; sourceHandle?: string; targetHandle?: string }) => ({
+            id: e.id, source: e.source, target: e.target,
+            sourceHandle: e.sourceHandle, targetHandle: e.targetHandle, animated: true,
+          })),
+          viewingVersionId: null,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    // 查看历史版本
+    try {
+      const res = await fetch(`/api/v1/workflows/${workflowId}/versions/${versionId}`);
+      const data = await res.json();
+      if (data.code !== 0) return false;
+      const v: WorkflowVersion = data.data;
+      if (v.graph_json) {
+        set({
+          nodes: v.graph_json.nodes.map((n: { id: string; type: string; data: NodeData; position: { x: number; y: number } }) => ({
+            id: n.id, type: n.type, position: n.position, data: n.data,
+          })),
+          edges: v.graph_json.edges.map((e: { id: string; source: string; target: string; sourceHandle?: string; targetHandle?: string }) => ({
+            id: e.id, source: e.source, target: e.target,
+            sourceHandle: e.sourceHandle, targetHandle: e.targetHandle, animated: true,
+          })),
+          viewingVersionId: versionId,
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  },
 
-    return {
-      added_nodes: addedNodes,
-      removed_nodes: removedNodes,
-      modified_nodes: modifiedNodes,
-      added_edges: addedEdges,
-      removed_edges: removedEdges,
-      modified_edges: modifiedEdges,
+  setVersionPanelOpen: (open) => set({ versionPanelOpen: open }),
+
+  setDiffPair: (fromId, toId) => {
+    set({ diffFromId: fromId, diffToId: toId, diffResult: null });
+    if (fromId && toId) {
+      get().compareVersions(fromId, toId);
+    }
+  },
+
+  saveDraft: async (debounced = true) => {
+    const { workflowId, nodes, edges } = get();
+    if (!workflowId) return;
+
+    set({ draftStatus: 'unsaved' });
+
+    const doSave = async () => {
+      const { nodes: curNodes, edges: curEdges, workflowId: curWfId } = get();
+      if (!curWfId) return;
+      set({ draftStatus: 'saving' });
+      try {
+        const graphJson = {
+          nodes: curNodes.map((n) => ({ id: n.id, type: n.type, data: n.data, position: n.position })),
+          edges: curEdges.map((e) => ({ id: e.id, source: e.source, target: e.target, sourceHandle: e.sourceHandle, targetHandle: e.targetHandle })),
+        };
+        const res = await fetch(`/api/v1/workflows/${curWfId}/draft`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ graph_json: graphJson }),
+        });
+        const data = await res.json();
+        if (data.code === 0) {
+          set({ draftStatus: 'saved', draftVersion: data.data || null });
+          // 3秒后回到 idle 状态（收起"已保存"提示）
+          setTimeout(() => {
+            if (get().draftStatus === 'saved') set({ draftStatus: 'idle' });
+          }, 2000);
+        }
+      } catch {
+        set({ draftStatus: 'idle' });
+      }
     };
+
+    if (draftDebounceTimer) clearTimeout(draftDebounceTimer);
+
+    if (!debounced) {
+      draftDebounceTimer = null;
+      await doSave();
+    } else {
+      draftDebounceTimer = setTimeout(() => { draftDebounceTimer = null; doSave(); }, 1500);
+    }
   },
 
   // ============ 执行历史 ============
