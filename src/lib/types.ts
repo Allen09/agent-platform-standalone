@@ -244,10 +244,12 @@ export interface NodeData {
   loop_body_node_ids?: string[]; // 循环体内的节点（子图形式）
 
   // Human-in-the-loop 人工审批节点
-  approval_message?: string;
-  approval_timeout?: number; // 秒
-  approval_timeout_action?: 'reject' | 'continue' | 'suspend';
-  approval_status?: 'pending' | 'approved' | 'rejected';
+  approval_prompt?: string; // 审批提示语，支持变量模板
+  approval_mode?: 'approve_reject' | 'approve_modify'; // 审批模式
+  modify_schema?: string[]; // 允许修改的变量列表（approve_modify 模式）
+  on_reject?: 'abort' | 'skip' | 'fallback_value'; // 拒绝后的处理策略
+  timeout_seconds?: number; // 超时时间（秒）
+  timeout_action?: 'approve' | 'reject' | 'abort'; // 超时动作
 
   // Code 代码节点
   code_language?: 'python' | 'javascript';
@@ -260,7 +262,7 @@ export interface NodeData {
   subgraph_collapsed?: boolean;
 
   // 运行时状态
-  _status?: 'idle' | 'running' | 'success' | 'error' | 'skipped' | 'pending_human';
+  _status?: 'idle' | 'running' | 'success' | 'error' | 'skipped' | 'pending_human' | 'waiting_human';
   _result?: unknown;
   _error?: string;
   _duration_ms?: number;
@@ -314,6 +316,8 @@ export type ExecutionEventType =
   | 'node_finished'
   | 'node_error'
   | 'node_stream'
+  | 'human_waiting'
+  | 'human_resolved'
   | 'human_approval_requested';
 
 export interface ExecutionEvent {
@@ -326,6 +330,10 @@ export interface ExecutionEvent {
   duration_ms?: number;
   chunk?: string; // 流式文本片段
   iteration?: number;
+  // Human 审批相关
+  approval_prompt?: string; // 已解析变量的审批提示
+  approval_mode?: 'approve_reject' | 'approve_modify';
+  modify_schema?: string[];
   timestamp: number;
 }
 

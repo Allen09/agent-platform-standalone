@@ -44,6 +44,7 @@ import {
   GripVertical,
   Pause,
   Copy,
+  Loader2,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
@@ -186,6 +187,10 @@ function WorkflowCanvasInner() {
     loadRunsRemote,
     runDetail,
     finalOutput,
+    waitingHumanNodeId,
+    waitingHumanPrompt,
+    waitingHumanMode,
+    waitingHumanModifySchema,
   } = useWorkflowStore();
 
   const [nodes, setNodes] = useState<Node<NodeData>[]>(storeNodes);
@@ -195,6 +200,8 @@ function WorkflowCanvasInner() {
   const [versionPanelOpen, setVersionPanelOpen] = useState(false);
   const [historyPanelOpen, setHistoryPanelOpen] = useState(false);
   const [approvalNote, setApprovalNote] = useState('');
+  const [approvalModifications, setApprovalModifications] = useState<Record<string, string>>({});
+  const [approvalLoading, setApprovalLoading] = useState(false);
   const [runDialogOpen, setRunDialogOpen] = useState(false);
   const [runInput, setRunInput] = useState('');
 
@@ -587,16 +594,20 @@ function WorkflowCanvasInner() {
                           <CheckCircle2 className="h-4 w-4 text-emerald-400" />
                         ) : runDetail.status === 'failed' ? (
                           <XCircle className="h-4 w-4 text-red-400" />
-                        ) : (
+                        ) : runDetail.status === 'waiting_human' ? (
                           <Clock className="h-4 w-4 text-amber-400 animate-pulse" />
+                        ) : (
+                          <Loader2 className="h-4 w-4 text-blue-400 animate-spin" />
                         )}
                         <span className={`text-sm font-medium ${
                           runDetail.status === 'success' ? 'text-emerald-300' :
                           runDetail.status === 'failed' ? 'text-red-300' :
-                          'text-amber-300'
+                          runDetail.status === 'waiting_human' ? 'text-amber-300' :
+                          'text-blue-300'
                         }`}>
                           {runDetail.status === 'success' ? '执行成功' :
                            runDetail.status === 'failed' ? '执行失败' :
+                           runDetail.status === 'waiting_human' ? '等待人工审批' :
                            runDetail.status === 'running' ? '执行中' : runDetail.status}
                         </span>
                         <Badge variant="outline" className="text-[10px] h-4 font-mono ml-auto text-slate-400 border-slate-700">
@@ -610,6 +621,124 @@ function WorkflowCanvasInner() {
                           {runDetail.error_message}
                         </div>
                       )}
+
+                      {/* 人工审批卡 */}
+                      {(runDetail.status === 'waiting_human' || waitingHumanNodeId) && (() => {
+                        const nodeId = waitingHumanNodeId || (runDetail as { waiting_node_id?: string }).waiting_node_id;
+                        const humanNode = (runDetail.node_runs || []).find(
+                          (nr: any) => nr.node_id === nodeId && nr.status === 'waiting_human',
+                        );
+                        const input = (humanNode?.input || {}) as Record<string, unknown>;
+                        const approvalMode = waitingHumanMode || (input.approval_mode as string) || 'approve_reject';
+                        const modifySchema = waitingHumanModifySchema.length > 0
+                          ? waitingHumanModifySchema
+                          : ((input.modify_schema as string[]) || []);
+                        const prompt = waitingHumanPrompt || (input.approval_prompt as string) || '';
+
+                        const handleApprove = async (decision: 'approved' | 'rejected') => {
+                          if (!nodeId) return;
+                          setApprovalLoading(true);
+                          try {
+                            const mods: Record<string, unknown> = {};
+                            if (decision === 'approved' && approvalMode === 'approve_modify') {
+                              for (const [k, v] of Object.entries(approvalModifications)) {
+                                const num = Number(v);
+                                mods[k] = v !== '' && !isNaN(num) ? num : v;
+                              }
+                            }
+                            const res = await fetch(
+                              `/api/v1/workflows/runs/${runDetail.run_id}/approve`,
+                              {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  node_id: nodeId,
+                                  decision,
+                                  comment: approvalNote,
+                                  modifications: decision === 'approved' ? mods : {},
+                                }),
+                              },
+                            );
+                            const data = await res.json();
+                            if (data.code !== 0) {
+                              alert(data.msg || '操作失败');
+                            }
+                            setApprovalNote('');
+                            setApprovalModifications({});
+                          } catch (e) {
+                            alert('网络错误');
+                          } finally {
+                            setApprovalLoading(false);
+                          }
+                        };
+
+                        return (
+                          <div className="border border-amber-700/50 bg-amber-900/10 rounded-lg p-3 space-y-3">
+                            <div className="flex items-center gap-2">
+                              <Clock className="h-4 w-4 text-amber-400" />
+                              <span className="text-sm font-medium text-amber-300">人工审批</span>
+                              <Badge variant="outline" className="text-[10px] h-4 ml-auto text-amber-400 border-amber-700/50 bg-amber-900/20">
+                                {approvalMode === 'approve_modify' ? '可修改' : '批准/拒绝'}
+                              </Badge>
+                            </div>
+                            <div className="bg-slate-950/50 border border-slate-700/50 rounded-md p-3 text-sm text-slate-200 whitespace-pre-wrap">
+                              {prompt || '请审批此操作'}
+                            </div>
+
+                            {approvalMode === 'approve_modify' && modifySchema.length > 0 && (
+                              <div className="space-y-2">
+                                <div className="text-[11px] text-slate-400">可修改变量</div>
+                                {modifySchema.map((key: string) => (
+                                  <div key={key} className="flex items-center gap-2">
+                                    <span className="text-[11px] font-mono text-slate-300 w-24 truncate">{key}</span>
+                                    <Input
+                                      type="text"
+                                      value={approvalModifications[key] ?? ''}
+                                      onChange={(e) =>
+                                        setApprovalModifications((prev) => ({ ...prev, [key]: e.target.value }))
+                                      }
+                                      placeholder="留空则不修改"
+                                      className="h-7 text-xs bg-slate-800 border-slate-700 flex-1"
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            <div>
+                              <div className="text-[11px] text-slate-400 mb-1">备注（可选）</div>
+                              <Textarea
+                                value={approvalNote}
+                                onChange={(e) => setApprovalNote(e.target.value)}
+                                placeholder="填写审批意见..."
+                                className="h-16 text-xs bg-slate-800 border-slate-700 resize-none"
+                              />
+                            </div>
+
+                            <div className="flex gap-2">
+                              <Button
+                                size="sm"
+                                className="flex-1 h-8 text-xs bg-emerald-600 hover:bg-emerald-500"
+                                disabled={approvalLoading}
+                                onClick={() => handleApprove('approved')}
+                              >
+                                <ThumbsUp className="h-3.5 w-3.5 mr-1.5" />
+                                批准
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="destructive"
+                                className="flex-1 h-8 text-xs"
+                                disabled={approvalLoading}
+                                onClick={() => handleApprove('rejected')}
+                              >
+                                <ThumbsDown className="h-3.5 w-3.5 mr-1.5" />
+                                拒绝
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {/* 最终输出 */}
                       <div>

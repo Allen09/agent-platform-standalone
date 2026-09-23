@@ -112,7 +112,8 @@ const statusConfig = {
   success: { icon: CheckCircle2, color: 'text-emerald-400', ring: 'ring-emerald-500/50' },
   error: { icon: XCircle, color: 'text-red-400', ring: 'ring-red-500/50' },
   skipped: { icon: null, color: 'text-slate-500', ring: '' },
-  pending_human: { icon: PauseCircle, color: 'text-amber-400 animate-pulse', ring: 'ring-amber-500/50' },
+  pending_human: { icon: Clock, color: 'text-amber-400 animate-pulse', ring: 'ring-amber-500/50' },
+  waiting_human: { icon: Clock, color: 'text-amber-400 animate-pulse', ring: 'ring-amber-500/50' },
 };
 
 function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
@@ -136,7 +137,7 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
         status === 'running' && 'shadow-blue-500/40 shadow-lg',
         status === 'success' && 'shadow-emerald-500/40 shadow-lg',
         status === 'error' && 'shadow-red-500/40 shadow-lg',
-        status === 'pending_human' && 'shadow-amber-500/40 shadow-lg'
+        (status === 'pending_human' || status === 'waiting_human') && 'shadow-amber-500/40 shadow-lg'
       )}
     >
       {/* 顶部色条 */}
@@ -188,7 +189,7 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
         {type === 'human' && (
           <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground flex items-center gap-1">
             <Clock className="h-3 w-3 inline" />
-            超时 {data.approval_timeout || 3600}s
+            超时 {data.timeout_seconds || 3600}s
           </div>
         )}
         {type === 'code' && (

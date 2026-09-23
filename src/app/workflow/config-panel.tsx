@@ -508,41 +508,100 @@ export function ConfigPanel() {
             {nodeType === 'human' && (
               <div className="space-y-4">
                 <div>
-                  <Label className="text-xs font-medium text-slate-300">审批消息</Label>
+                  <Label className="text-xs font-medium text-slate-300">审批提示</Label>
                   <Textarea
-                    value={data.approval_message || ''}
-                    onChange={(e) => updateNodeData(node.id, { approval_message: e.target.value })}
+                    value={(data.approval_prompt as string) || ''}
+                    onChange={(e) => updateNodeData(node.id, { approval_prompt: e.target.value })}
                     className="h-20 text-xs bg-slate-800 border-slate-700 mt-1.5 resize-none"
-                    placeholder="请审批此操作..."
+                    placeholder="请确认是否对订单 {{order_id}} 放款"
                   />
+                  <p className="text-[10px] text-slate-500 mt-1">支持变量模板，如 {'{{变量名}}'}</p>
                 </div>
+
                 <div>
-                  <Label className="text-xs font-medium text-slate-300">超时时间（秒）</Label>
-                  <Input
-                    type="number"
-                    value={data.approval_timeout ?? 3600}
-                    onChange={(e) => updateNodeData(node.id, { approval_timeout: Number(e.target.value) })}
-                    className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5"
-                    min={60}
-                  />
-                </div>
-                <div>
-                  <Label className="text-xs font-medium text-slate-300">超时处理</Label>
+                  <Label className="text-xs font-medium text-slate-300">审批模式</Label>
                   <Select
-                    value={data.approval_timeout_action || 'suspend'}
-                    onValueChange={(v: 'reject' | 'continue' | 'suspend') =>
-                      updateNodeData(node.id, { approval_timeout_action: v })
+                    value={(data.approval_mode as string) || 'approve_reject'}
+                    onValueChange={(v: 'approve_reject' | 'approve_modify') =>
+                      updateNodeData(node.id, { approval_mode: v })
                     }
                   >
                     <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="reject">拒绝并终止</SelectItem>
-                      <SelectItem value="continue">自动批准继续</SelectItem>
-                      <SelectItem value="suspend">挂起等待</SelectItem>
+                      <SelectItem value="approve_reject">批准 / 拒绝</SelectItem>
+                      <SelectItem value="approve_modify">批准 / 拒绝 / 修改后批准</SelectItem>
                     </SelectContent>
                   </Select>
+                </div>
+
+                {data.approval_mode === 'approve_modify' && (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">可修改变量</Label>
+                    <p className="text-[10px] text-slate-500 mb-1.5">审批人可修改的变量名，一行一个</p>
+                    <Textarea
+                      value={((data.modify_schema as string[]) || []).join('\n')}
+                      onChange={(e) => {
+                        const vars = e.target.value.split('\n').map((s) => s.trim()).filter(Boolean);
+                        updateNodeData(node.id, { modify_schema: vars });
+                      }}
+                      className="h-20 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                      placeholder="amount&#10;note"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">拒绝时处理</Label>
+                  <Select
+                    value={(data.on_reject as string) || 'abort'}
+                    onValueChange={(v: 'abort' | 'skip' | 'fallback_value') =>
+                      updateNodeData(node.id, { on_reject: v })
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="abort">终止工作流</SelectItem>
+                      <SelectItem value="skip">跳过继续执行</SelectItem>
+                      <SelectItem value="fallback_value">使用默认输出</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">超时（秒）</Label>
+                    <Input
+                      type="number"
+                      value={(data.timeout_seconds as number) ?? 0}
+                      onChange={(e) =>
+                        updateNodeData(node.id, { timeout_seconds: Number(e.target.value) })
+                      }
+                      className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5"
+                      min={0}
+                    />
+                    <p className="text-[10px] text-slate-500 mt-1">0 表示不超时</p>
+                  </div>
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">超时动作</Label>
+                    <Select
+                      value={(data.timeout_action as string) || 'reject'}
+                      onValueChange={(v: 'reject' | 'approve') =>
+                        updateNodeData(node.id, { timeout_action: v })
+                      }
+                    >
+                      <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="reject">自动拒绝</SelectItem>
+                        <SelectItem value="approve">自动通过</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
               </div>
             )}

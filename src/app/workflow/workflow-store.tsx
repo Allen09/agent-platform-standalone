@@ -46,6 +46,12 @@ interface WorkflowState {
   // Phase 2: 检查点
   checkpoints: Checkpoint[];
 
+  // Phase 2: 人工审批
+  waitingHumanNodeId: string | null;
+  waitingHumanPrompt: string;
+  waitingHumanMode: 'approve_reject' | 'approve_modify';
+  waitingHumanModifySchema: string[];
+
   // 基础操作
   setNodes: (nodes: Node<NodeData>[]) => void;
   setEdges: (edges: Edge[]) => void;
@@ -231,6 +237,12 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   selectedExecutionId: null,
   checkpoints: [],
 
+  // Phase 2: 人工审批
+  waitingHumanNodeId: null,
+  waitingHumanPrompt: '',
+  waitingHumanMode: 'approve_reject' as const,
+  waitingHumanModifySchema: [],
+
   // ============ 基础操作 ============
 
   setNodes: (nodes) => set({ nodes }),
@@ -320,9 +332,12 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         typeData.loop_break_condition = '';
         break;
       case 'human':
-        typeData.approval_message = '请确认是否继续执行？';
-        typeData.approval_timeout = 3600;
-        typeData.approval_timeout_action = 'suspend';
+        typeData.approval_prompt = '请确认是否继续执行？';
+        typeData.approval_mode = 'approve_reject';
+        typeData.modify_schema = [];
+        typeData.on_reject = 'abort';
+        typeData.timeout_seconds = 3600;
+        typeData.timeout_action = 'reject';
         break;
       case 'code':
         typeData.code_language = 'javascript';
@@ -454,15 +469,15 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     const { addLog, setNodeStatus, setNodeResult, setNodeError, appendStreamingOutput } = get();
     switch (event.event_type) {
       case 'workflow_started':
-        set({ isRunning: true, currentRunId: event.run_id });
+        set({ isRunning: true, currentRunId: event.run_id, isSuspended: false });
         addLog('工作流开始执行');
         break;
       case 'workflow_finished':
-        set({ isRunning: false });
+        set({ isRunning: false, isSuspended: false, waitingHumanNodeId: null });
         addLog('工作流执行完成');
         break;
       case 'workflow_failed':
-        set({ isRunning: false });
+        set({ isRunning: false, isSuspended: false, waitingHumanNodeId: null });
         addLog(`工作流执行失败: ${event.error}`);
         break;
       case 'workflow_suspended':
@@ -490,6 +505,31 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       case 'node_stream':
         if (event.node_id && event.chunk) {
           appendStreamingOutput(event.node_id, event.chunk);
+        }
+        break;
+      case 'human_waiting':
+        if (event.node_id) {
+          setNodeStatus(event.node_id, 'waiting_human');
+          set({
+            isSuspended: true,
+            isRunning: false,
+            waitingHumanNodeId: event.node_id,
+            waitingHumanPrompt: event.approval_prompt || '请确认是否继续执行？',
+            waitingHumanMode: (event.approval_mode as 'approve_reject' | 'approve_modify') || 'approve_reject',
+            waitingHumanModifySchema: event.modify_schema || [],
+          });
+          addLog(`等待人工审批: ${event.node_id}`);
+        }
+        break;
+      case 'human_resolved':
+        if (event.node_id) {
+          setNodeStatus(event.node_id, 'success');
+          set({
+            isSuspended: false,
+            waitingHumanNodeId: null,
+            isRunning: true,
+          });
+          addLog(`审批完成: ${event.node_id} - ${event.status || 'approved'}`);
         }
         break;
       case 'human_approval_requested':
@@ -1198,6 +1238,36 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
             resolve();
           });
 
+          es.addEventListener('human_waiting', (e: MessageEvent) => {
+            const evt = JSON.parse(e.data);
+            addLog(`⏸ 等待人工审批：${evt.node_label || evt.node_id}`);
+            setNodeStatus(evt.node_id, 'waiting_human');
+            set({
+              isSuspended: true,
+              isRunning: false,
+              waitingHumanNodeId: evt.node_id,
+              waitingHumanPrompt: evt.approval_prompt || '请确认是否继续执行？',
+              waitingHumanMode: evt.approval_mode || 'approve_reject',
+              waitingHumanModifySchema: evt.modify_schema || [],
+              runDetail: {
+                ...get().runDetail,
+                status: 'waiting_human',
+                waiting_node_id: evt.node_id,
+              } as any,
+            });
+          });
+
+          es.addEventListener('human_resolved', (e: MessageEvent) => {
+            const evt = JSON.parse(e.data);
+            addLog(`✅ 审批完成：${evt.node_label || evt.node_id}（${evt.decision || 'approved'}）`);
+            setNodeStatus(evt.node_id, 'success');
+            set({
+              isSuspended: false,
+              waitingHumanNodeId: null,
+              isRunning: true,
+            });
+          });
+
           es.addEventListener('stream_end', () => {
             es.close();
             resolve();
@@ -1233,17 +1303,35 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
                     setNodeResult(nr.node_id, nr.output, nr.duration_ms || 0, nr.iteration);
                   } else if (nr.status === 'failed') {
                     setNodeError(nr.node_id, nr.error || '执行失败', nr.iteration);
+                  } else if (nr.status === 'waiting_human') {
+                    setNodeStatus(nr.node_id, 'waiting_human', nr.iteration);
                   }
                 }
                 if (detail.status === 'success' || detail.status === 'failed') {
                   clearInterval(interval);
-                  set({ isRunning: false, finalOutput: detail.final_output });
+                  set({ isRunning: false, finalOutput: detail.final_output, waitingHumanNodeId: null });
                   if (detail.status === 'success') {
                     addLog(`工作流执行成功，耗时 ${detail.duration_ms || 0}ms`);
                   } else {
                     addLog(`工作流执行失败：${detail.error_message || '未知错误'}`);
                   }
                   resolve();
+                } else if (detail.status === 'waiting_human') {
+                  // 挂起等待人工审批，更新状态但不停止轮询（审批后会继续）
+                  const waitingNode = (detail.node_runs || []).find(
+                    (nr: { status: string }) => nr.status === 'waiting_human'
+                  );
+                  if (waitingNode) {
+                    set({
+                      isSuspended: true,
+                      isRunning: false,
+                      waitingHumanNodeId: waitingNode.node_id,
+                      waitingHumanPrompt:
+                        waitingNode.input?.approval_prompt || '请确认是否继续执行？',
+                      waitingHumanMode: waitingNode.input?.approval_mode || 'approve_reject',
+                      waitingHumanModifySchema: waitingNode.input?.modify_schema || [],
+                    });
+                  }
                 }
               }
             } catch {

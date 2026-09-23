@@ -14,7 +14,9 @@ export interface WorkflowRunEvent {
     | 'node_failed'
     | 'llm_chunk'
     | 'run_completed'
-    | 'run_failed';
+    | 'run_failed'
+    | 'human_waiting'
+    | 'human_resolved';
   run_id: string;
   [key: string]: unknown;
 }

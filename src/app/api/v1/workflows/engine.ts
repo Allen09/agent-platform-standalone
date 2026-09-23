@@ -13,6 +13,22 @@ async function ensureSchema(): Promise<void> {
     await queryDb(
       `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS iteration INTEGER`,
     );
+    await queryDb(`
+      CREATE TABLE IF NOT EXISTS workflow_checkpoints (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+        node_id TEXT NOT NULL,
+        iteration INTEGER,
+        state_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_workflow_checkpoints_run_created ON workflow_checkpoints(run_id, created_at)`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS waiting_node_id TEXT`,
+    );
     schemaEnsured = true;
   } catch (e) {
     // 忽略 schema 相关错误（如多并发调用）
@@ -76,23 +92,24 @@ export interface GraphData {
 export interface NodeRunResult {
   nodeId: string;
   nodeType: string;
-  status: 'success' | 'failed';
+  status: 'success' | 'failed' | 'waiting_human' | 'running';
   input: unknown;
   output: unknown;
-  error?: string;
+  error?: string | null;
   durationMs: number;
   iteration?: number;
 }
 
 export interface RunResult {
   runId: string;
-  status: 'success' | 'failed';
+  status: 'success' | 'failed' | 'waiting_human';
   finalOutput: unknown;
   errorMessage?: string;
   startedAt: Date;
-  finishedAt: Date;
+  finishedAt?: Date;
   durationMs: number;
   nodeResults: NodeRunResult[];
+  waitingNodeId?: string;
 }
 
 // ========== 工具函数 ==========
@@ -279,7 +296,7 @@ export function validateGraph(graph: GraphData): string[] {
   }
 
   // 支持的节点类型
-  const supportedTypes = new Set(['start', 'end', 'llm', 'tool', 'condition', 'loop', 'code']);
+  const supportedTypes = new Set(['start', 'end', 'llm', 'tool', 'condition', 'loop', 'code', 'human']);
   for (const node of nodes) {
     if (!supportedTypes.has(node.type)) {
       errors.push(`节点「${node.data.label || node.id}」类型 ${node.type} 当前版本不支持执行`);
@@ -454,6 +471,8 @@ async function runAndRecord(
       output: nodeOutput,
       duration_ms: durationMs,
     });
+    // 节点成功后写检查点（异步 fire-and-forget，不阻塞主流程）
+    void writeCheckpoint(ctx, node.id, iteration);
   } else {
     emitWorkflowEvent({
       type: 'node_failed',
@@ -467,6 +486,29 @@ async function runAndRecord(
   }
 
   return { status, output: nodeOutput, error: nodeError };
+}
+
+// 写检查点（失败不抛出，只记日志）
+async function writeCheckpoint(
+  ctx: ExecContext,
+  nodeId: string,
+  iteration?: number,
+): Promise<void> {
+  try {
+    const checkpointId = `ckpt_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+    // 深拷贝 context（防止后续修改影响快照）
+    const snapshot = JSON.parse(JSON.stringify(ctx.context));
+    await queryDb(
+      `INSERT INTO workflow_checkpoints (id, run_id, node_id, iteration, state_json)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [checkpointId, ctx.runId, nodeId, iteration ?? null, snapshot],
+    );
+  } catch (e) {
+    console.warn(
+      `[checkpoint] write failed for run=${ctx.runId} node=${nodeId}:`,
+      e instanceof Error ? e.message : String(e),
+    );
+  }
 }
 
 // ====== 各类型节点执行 ======
@@ -619,6 +661,119 @@ async function executeLlmNode(
   ctx.context[node.id] = r.output;
   ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
   return 'continue';
+}
+
+// ====== Human 人工审批节点 ======
+
+async function executeHumanNode(
+  ctx: ExecContext,
+  node: GraphNode,
+): Promise<'wait' | 'stop'> {
+  const approvalPrompt = (node.data.approval_prompt as string) || '请审批';
+  const approvalMode = (node.data.approval_mode as string) || 'approve_reject';
+  const onReject = (node.data.on_reject as string) || 'abort';
+  const modifySchema = (node.data.modify_schema as string[]) || [];
+  const timeoutSeconds = Number(node.data.timeout_seconds) || 0;
+  const timeoutAction = (node.data.timeout_action as string) || 'reject';
+
+  // 变量替换
+  const renderedPrompt = renderTemplate(approvalPrompt, ctx.context);
+
+  // 插入 waiting_human 状态的 node_run 记录
+  const nodeRunId = `nr_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+  const nodeStartedAt = new Date();
+  try {
+    await queryDb(
+      `INSERT INTO workflow_node_runs
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, NULL, NULL)`,
+      [
+        nodeRunId,
+        ctx.runId,
+        node.id,
+        'human',
+        'waiting_human',
+        JSON.stringify({ approval_prompt: renderedPrompt, approval_mode: approvalMode, modify_schema: modifySchema }),
+        null,
+        null,
+        nodeStartedAt,
+      ],
+    );
+  } catch (e) {
+    console.warn('[human] insert node_run failed:', e instanceof Error ? e.message : String(e));
+  }
+
+  // 更新 run 状态为 waiting_human
+  try {
+    await queryDb(
+      `UPDATE workflow_runs SET status = 'waiting_human', waiting_node_id = $2 WHERE id = $1`,
+      [ctx.runId, node.id],
+    );
+  } catch (e) {
+    console.warn('[human] update run status failed:', e instanceof Error ? e.message : String(e));
+  }
+
+  // 当前关键变量（顶层平铺变量）
+  const currentVariables: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(ctx.context)) {
+    if (!k.includes('.') && typeof v !== 'object' && v !== null) {
+      currentVariables[k] = v;
+    }
+  }
+
+  // 写检查点（同步写，确保挂起前持久化）
+  await writeCheckpoint(ctx, node.id);
+
+  // 发射 human_waiting 事件
+  emitWorkflowEvent({
+    type: 'human_waiting',
+    run_id: ctx.runId,
+    node_id: node.id,
+    node_type: 'human',
+    approval_prompt: renderedPrompt,
+    approval_mode: approvalMode,
+    modify_schema: modifySchema,
+    current_variables: currentVariables,
+    on_reject: onReject,
+  });
+
+  // 超时定时器（非阻塞，进程重启后不恢复定时器，但状态保持 waiting_human）
+  if (timeoutSeconds > 0) {
+    const runId = ctx.runId;
+    const nodeData = node.data;
+    setTimeout(() => {
+      autoTimeoutHuman(runId, node.id, timeoutAction, nodeData).catch((e) =>
+        console.warn('[human] timeout error:', e instanceof Error ? e.message : String(e)),
+      );
+    }, timeoutSeconds * 1000);
+  }
+
+  return 'wait';
+}
+
+// 超时自动处理（进程内有效，重启后丢失定时器但状态不丢）
+async function autoTimeoutHuman(
+  runId: string,
+  nodeId: string,
+  timeoutAction: string,
+  nodeData: GraphNode['data'],
+): Promise<void> {
+  const res = await queryDb(
+    `SELECT status FROM workflow_runs WHERE id = $1`,
+    [runId],
+  );
+  const statusRows = res.rows as Array<{ status: string }>;
+  if (statusRows.length === 0 || statusRows[0].status !== 'waiting_human') return;
+
+  // 状态还是 waiting_human，触发超时处理
+  const decision = timeoutAction === 'approve' ? 'approved' : 'rejected';
+  const result = await resumeFromHuman(runId, nodeId, {
+    decision,
+    comment: `超时自动${decision === 'approved' ? '通过' : '拒绝'}`,
+    modifications: {},
+    nodeData,
+  });
+  void result;
 }
 
 async function executeToolNode(
@@ -1417,6 +1572,22 @@ async function executeWorkflowMain(
     } else if (node.type === 'end') {
       await executeEndNode(ctx, node);
       currentId = null; // 终止
+    } else if (node.type === 'human') {
+      const r = await executeHumanNode(ctx, node);
+      if (r === 'wait') {
+        // 挂起，退出主循环，保持 waiting_human 状态
+        return {
+          runId: ctx.runId,
+          status: 'waiting_human',
+          nodeResults: ctx.nodeResults,
+          finalOutput: null,
+          durationMs: Date.now() - startedAt.getTime(),
+          waitingNodeId: node.id,
+          startedAt,
+        };
+      }
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id);
     } else {
       // 未知类型，跳过
       currentId = findNextNodeId(ctx, node.id);
@@ -1487,4 +1658,313 @@ async function finishWorkflow(ctx: ExecContext, startedAt: Date): Promise<RunRes
     durationMs,
     nodeResults: ctx.nodeResults,
   };
+}
+
+// ====== 从 human 节点恢复执行 ======
+
+export interface ResumeHumanParams {
+  decision: 'approved' | 'rejected';
+  comment?: string;
+  modifications?: Record<string, unknown>;
+  nodeData?: GraphNode['data']; // 可选，若有则用它的 on_reject / modify_schema 做校验
+}
+
+export interface ResumeResult {
+  success: boolean;
+  error?: string;
+  runId: string;
+  status?: string;
+}
+
+/**
+ * 从 human 节点的检查点恢复并继续执行
+ * 幂等：如果节点已经被处理（非 waiting_human），直接返回当前状态
+ */
+export async function resumeFromHuman(
+  runId: string,
+  humanNodeId: string,
+  params: ResumeHumanParams,
+): Promise<ResumeResult> {
+  await ensureSchema();
+  const { decision, comment, modifications = {} } = params;
+
+  // 1. 校验 run 存在且状态正确
+  const runRes = await queryDb(
+    `SELECT r.id, r.workflow_id, r.status, r.trigger_input, r.waiting_node_id, r.started_at, w.graph_json
+     FROM workflow_runs r
+     JOIN workflows w ON w.id = r.workflow_id
+     WHERE r.id = $1`,
+    [runId],
+  );
+  const rows = runRes.rows as Array<Record<string, unknown>>;
+  if (rows.length === 0) {
+    return { success: false, error: '运行记录不存在', runId };
+  }
+  const run = rows[0];
+
+  if (run.status !== 'waiting_human') {
+    // 幂等：已处理过，返回当前状态
+    return { success: true, runId, status: run.status as string, error: undefined };
+  }
+  if (run.waiting_node_id !== humanNodeId) {
+    return { success: false, error: '等待节点不匹配', runId };
+  }
+
+  // 2. 幂等检查：human 节点的 node_run 是否已经不是 waiting_human
+  const nodeRunRes = await queryDb(
+    `SELECT status, output FROM workflow_node_runs
+     WHERE run_id = $1 AND node_id = $2
+     ORDER BY started_at DESC LIMIT 1`,
+    [runId, humanNodeId],
+  );
+  const nodeRows = nodeRunRes.rows as Array<Record<string, unknown>>;
+  if (nodeRows.length > 0 && nodeRows[0].status !== 'waiting_human') {
+    return { success: true, runId, status: run.status as string };
+  }
+
+  // 3. 加载 graph
+  const graph = run.graph_json as GraphData;
+  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  const humanNode = nodeMap.get(humanNodeId);
+  if (!humanNode) {
+    return { success: false, error: '节点不存在', runId };
+  }
+
+  const approvalMode = (humanNode.data.approval_mode as string) || 'approve_reject';
+  const modifySchema = (humanNode.data.modify_schema as string[]) || [];
+  const onReject = (humanNode.data.on_reject as string) || 'abort';
+
+  // 4. 校验 modifications 权限
+  const modKeys = Object.keys(modifications);
+  if (modKeys.length > 0) {
+    if (approvalMode !== 'approve_modify') {
+      return { success: false, error: '该审批模式不支持修改变量', runId };
+    }
+    const invalidKeys = modKeys.filter((k) => !modifySchema.includes(k));
+    if (invalidKeys.length > 0) {
+      return { success: false, error: `无权修改变量：${invalidKeys.join(', ')}`, runId };
+    }
+  }
+
+  // 5. 读取最新检查点（human 节点的）
+  const ckptRes = await queryDb(
+    `SELECT state_json FROM workflow_checkpoints
+     WHERE run_id = $1 AND node_id = $2
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [runId, humanNodeId],
+  );
+  const ckptRows = ckptRes.rows as Array<{ state_json: Record<string, unknown> }>;
+  if (ckptRows.length === 0) {
+    return { success: false, error: '检查点不存在，无法恢复', runId };
+  }
+  const stateJson = ckptRows[0].state_json;
+
+  // 6. 构造 human 节点 output
+  const humanOutput: Record<string, unknown> = {
+    decision,
+    comment: comment || '',
+    approved_by: 'system', // 简化，实际应该从用户上下文取
+    modifications,
+  };
+
+  // 7. 更新 node_run（从 waiting_human 变 success 或 failed）
+  const finishedAt = new Date();
+  const nodeStatus = decision === 'rejected' && onReject === 'abort' ? 'failed' : 'success';
+  const humanError = decision === 'rejected' && onReject === 'abort' ? '人工拒绝' : null;
+  try {
+    await queryDb(
+      `UPDATE workflow_node_runs
+       SET status = $3, output = $4::jsonb, error = $5, finished_at = $6,
+           duration_ms = EXTRACT(EPOCH FROM ($6 - started_at)) * 1000
+       WHERE run_id = $1 AND node_id = $2 AND status = 'waiting_human'`,
+      [runId, humanNodeId, nodeStatus, JSON.stringify(humanOutput), humanError, finishedAt],
+    );
+  } catch (e) {
+    console.warn('[resume] update node_run failed:', e instanceof Error ? e.message : String(e));
+  }
+
+  // 8. 发射 human_resolved 事件
+  emitWorkflowEvent({
+    type: 'human_resolved',
+    run_id: runId,
+    node_id: humanNodeId,
+    node_type: 'human',
+    decision,
+    comment: comment || '',
+    modifications,
+  });
+
+  // 9. 处理 rejected + on_reject = abort：直接标记 run 为 failed
+  if (decision === 'rejected' && onReject === 'abort') {
+    try {
+      await queryDb(
+        `UPDATE workflow_runs SET status = 'failed', error_message = $2, finished_at = $3,
+         duration_ms = EXTRACT(EPOCH FROM ($3 - started_at)) * 1000
+         WHERE id = $1`,
+        [runId, '人工拒绝', finishedAt],
+      );
+    } catch (e) {
+      console.warn('[resume] update run failed:', e instanceof Error ? e.message : String(e));
+    }
+    emitWorkflowEvent({
+      type: 'run_failed',
+      run_id: runId,
+      error: '人工拒绝',
+    });
+    return { success: true, runId, status: 'failed' };
+  }
+
+  // 10. 重建 context（从检查点）
+  const context = { ...stateJson } as Record<string, unknown>;
+
+  // 11. 应用 modifications 到 context 顶层
+  for (const [k, v] of Object.entries(modifications)) {
+    context[k] = v;
+  }
+
+  // 12. 把 human 节点的 output 写入 context（命名空间）
+  context[humanNodeId] = humanOutput;
+
+  // 13. 加载历史 nodeResults（用于返回给前端）
+  const historyRuns = await queryDb(
+    `SELECT * FROM workflow_node_runs WHERE run_id = $1 ORDER BY started_at ASC`,
+    [runId],
+  );
+  const historyRows = historyRuns.rows as Array<Record<string, unknown>>;
+  const nodeResults: NodeRunResult[] = historyRows.map((row) => ({
+    nodeId: row.node_id as string,
+    nodeType: row.node_type as string,
+    status: row.status as NodeRunResult['status'],
+    input: (row.input as Record<string, unknown>) ?? {},
+    output: (row.output as Record<string, unknown>) ?? null,
+    error: row.error as string | null | undefined,
+    durationMs: (row.duration_ms as number) ?? 0,
+    iteration: row.iteration as number | undefined,
+  }));
+
+  // 14. 更新 run 状态为 running
+  await queryDb(
+    `UPDATE workflow_runs SET status = 'running', waiting_node_id = NULL WHERE id = $1`,
+    [runId],
+  );
+
+  // 15. 重建 ExecContext，从 human 节点的下一个节点继续执行
+  const startedAt = new Date(run.started_at as string);
+  const ctx: ExecContext = {
+    graph,
+    nodeMap,
+    context,
+    lastOutput: humanOutput,
+    runId,
+    workflowId: run.workflow_id as string,
+    nodeResults,
+    errors: [],
+  };
+
+  // 后台异步继续执行（不阻塞 approve 接口）
+  setImmediate(async () => {
+    try {
+      // 找 human 节点的下一个节点
+      const nextId = findNextNodeId(ctx, humanNodeId);
+      if (!nextId) {
+        // 没有后继，直接结束
+        await finishWorkflow(ctx, startedAt);
+        return;
+      }
+
+      // 从下一个节点开始执行
+      const result = await continueWorkflowFrom(ctx, nextId, startedAt);
+      void result;
+    } catch (err) {
+      console.error('[resume] background continue error:', err);
+      // 标记失败
+      try {
+        await queryDb(
+          `UPDATE workflow_runs SET status = 'failed', error_message = $2, finished_at = NOW(),
+           duration_ms = EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000
+           WHERE id = $1`,
+          [runId, err instanceof Error ? err.message : String(err)],
+        );
+      } catch {
+        // 忽略
+      }
+    }
+  });
+
+  return { success: true, runId, status: 'running' };
+}
+
+/**
+ * 从指定节点继续执行工作流（复用主循环逻辑）
+ */
+async function continueWorkflowFrom(
+  ctx: ExecContext,
+  startNodeId: string,
+  startedAt: Date,
+): Promise<RunResult> {
+  const { graph, nodeMap } = ctx;
+  let currentId: string | null = startNodeId;
+  const visitedNodes = new Set<string>();
+  const MAX_STEPS = 1000;
+  let steps = 0;
+
+  while (currentId && steps < MAX_STEPS) {
+    steps++;
+    const node = nodeMap.get(currentId);
+    if (!node) break;
+
+    if (node.type === 'llm') {
+      const r = await executeLlmNode(ctx, node);
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id);
+    } else if (node.type === 'tool') {
+      const r = await executeToolNode(ctx, node);
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id);
+    } else if (node.type === 'code') {
+      const r = await executeCodeNode(ctx, node);
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id);
+    } else if (node.type === 'condition') {
+      const condRes = await executeConditionNode(ctx, node);
+      if (condRes.status === 'failed') break;
+      currentId = findNextNodeId(ctx, node.id, condRes.takenBranch);
+    } else if (node.type === 'loop') {
+      const r = await executeLoopNode(ctx, node);
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id, 'exit');
+    } else if (node.type === 'end') {
+      await executeEndNode(ctx, node);
+      currentId = null;
+    } else if (node.type === 'human') {
+      const r = await executeHumanNode(ctx, node);
+      if (r === 'wait') {
+        return {
+          runId: ctx.runId,
+          status: 'waiting_human',
+          nodeResults: ctx.nodeResults,
+          finalOutput: null,
+          durationMs: Date.now() - startedAt.getTime(),
+          waitingNodeId: node.id,
+          startedAt,
+        };
+      }
+      if (r === 'stop') break;
+      currentId = findNextNodeId(ctx, node.id);
+    } else {
+      currentId = findNextNodeId(ctx, node.id);
+    }
+
+    if (currentId && visitedNodes.has(currentId) && nodeMap.get(currentId)?.type !== 'loop') {
+      ctx.errors.push(`检测到非法循环，节点 ${currentId} 被重复访问`);
+      break;
+    }
+    if (currentId) visitedNodes.add(currentId);
+  }
+
+  if (steps >= MAX_STEPS) {
+    ctx.errors.push(`执行步数超过上限 ${MAX_STEPS}，已强制终止`);
+  }
+
+  return finishWorkflow(ctx, startedAt);
 }

@@ -38,6 +38,7 @@ export async function GET(
       id: r.id,
       workflow_id: r.workflow_id,
       status: r.status,
+      waiting_node_id: r.waiting_node_id ?? null,
       trigger_input: r.trigger_input,
       final_output: r.final_output,
       error_message: r.error_message,
