@@ -58,6 +58,22 @@ export async function ensureSchema(): Promise<void> {
       `CREATE INDEX IF NOT EXISTS idx_workflow_versions_wf_created
        ON workflow_versions(workflow_id, created_at DESC)`,
     );
+    // === workflow_runs → workflows 外键（级联删除）===
+    await queryDb(`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conname = 'workflow_runs_workflow_id_fkey'
+            AND conrelid = 'workflow_runs'::regclass
+        ) THEN
+          ALTER TABLE workflow_runs
+            ADD CONSTRAINT workflow_runs_workflow_id_fkey
+            FOREIGN KEY (workflow_id)
+            REFERENCES workflows(id) ON DELETE CASCADE;
+        END IF;
+      END $$;
+    `);
     schemaEnsured = true;
   } catch (e) {
     // 忽略 schema 相关错误（如多并发调用）

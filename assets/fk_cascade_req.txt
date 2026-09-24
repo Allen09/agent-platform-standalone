@@ -1,0 +1,22 @@
+请把一条遗漏的外键约束补进项目的数据库初始化/迁移脚本（DDL），保证代码定义与线上库结构一致。
+
+背景：
+- 表 workflow_runs 当前缺少指向 workflows 的外键（此前删工作流不会级联清理运行记录）。
+- 线上业务库已手动加好该约束，效果正常；但项目里的建表/迁移脚本还没有这条定义，重建库时会缺失。
+
+要求：
+1. 在项目中负责建表/迁移的地方（workflow_runs 的 CREATE TABLE，或新增一个幂等迁移），加入：
+   ALTER TABLE workflow_runs
+     ADD CONSTRAINT workflow_runs_workflow_id_fkey
+     FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE;
+2. 必须幂等：重复执行不能报错。优先使用「约束不存在时才添加」的写法（例如 PostgreSQL 的 DO $$ ... IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='workflow_runs_workflow_id_fkey') ... END $$；或与项目现有迁移风格保持一致）。
+3. 不要改动、删除任何现有数据，不要影响 workflow_node_runs / workflow_checkpoints 已有的指向 workflow_runs 的级联外键。
+4. 若项目有统一的迁移清单/初始化入口，确保新脚本会被正常执行到。
+
+验收：
+- 在全新空库上按项目脚本初始化后，能查到该外键，且 confdeltype = 'c'（CASCADE）。
+- 重复执行初始化/迁移不报错（幂等）。
+- 删除一个 workflow 时，其 workflow_runs 以及连带的 workflow_node_runs、workflow_checkpoints 自动级联删除。
+- 默认工作流 wf-default 及其数据不受影响。
+
+完成后请说明：改了哪个/哪些文件、迁移如何保证幂等、在空库上的验证结果。
