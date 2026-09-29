@@ -1,7 +1,8 @@
 'use client';
 
+import { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { usePathname, useRouter } from 'next/navigation';
 import {
   Bot,
   Layers,
@@ -10,6 +11,9 @@ import {
   MessageSquare,
   Settings,
   Sparkles,
+  Users,
+  Building2,
+  LogOut,
 } from 'lucide-react';
 import {
   Sidebar,
@@ -23,8 +27,22 @@ import {
   SidebarGroupLabel,
 } from '@/components/ui/sidebar';
 import { cn } from '@/lib/utils';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip';
 
-const navItems = [
+interface NavItem {
+  label: string;
+  href: string;
+  icon: React.ComponentType<{ className?: string }>;
+  adminOnly?: boolean;
+}
+
+const navItems: Array<{ title: string; items: NavItem[] }> = [
   {
     title: '工作台',
     items: [
@@ -36,20 +54,65 @@ const navItems = [
     ],
   },
   {
+    title: '权限管理',
+    items: [
+      { label: '用户管理', href: '/users', icon: Users, adminOnly: true },
+      { label: '团队管理', href: '/teams', icon: Building2 },
+    ],
+  },
+  {
     title: '系统',
     items: [
-      { label: '系统设置', href: '/settings', icon: Settings },
+      { label: '系统设置', href: '/system', icon: Settings },
     ],
   },
 ];
 
+const ROLE_LABELS: Record<string, string> = {
+  admin: '管理员',
+  member: '成员',
+  viewer: '查看者',
+};
+
 export function AppSidebar() {
   const pathname = usePathname();
+  const router = useRouter();
+  const [user, setUser] = useState<{ email: string; display_name: string; role: string } | null>(null);
+
+  useEffect(() => {
+    fetch('/api/v1/auth/me')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.code === 0) {
+          setUser(data.data);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const isAdmin = user?.role === 'admin';
+  const initials = user?.display_name
+    ? user.display_name.slice(0, 2)
+    : user?.email?.slice(0, 2).toUpperCase() || 'U';
+
+  const handleLogout = async () => {
+    await fetch('/api/v1/auth/logout', { method: 'POST' });
+    router.push('/login');
+    router.refresh();
+  };
+
+  // 过滤 admin-only 菜单项
+  const filteredNav = navItems
+    .map((g) => ({
+      ...g,
+      items: g.items.filter((item) => !item.adminOnly || isAdmin),
+    }))
+    .filter((g) => g.items.length > 0);
 
   return (
     <Sidebar variant="inset" className="border-r">
       <SidebarHeader className="border-b px-4 py-3">
-        <div className="flex items-center gap-2">
+        <Link href="/" className="flex items-center gap-2 no-underline">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-blue-500 to-violet-500 text-white">
             <Layers className="h-5 w-5" />
           </div>
@@ -57,11 +120,11 @@ export function AppSidebar() {
             <span className="text-sm font-semibold">Agent Control</span>
             <span className="text-[10px] text-muted-foreground">归一管理平台</span>
           </div>
-        </div>
+        </Link>
       </SidebarHeader>
 
       <SidebarContent>
-        {navItems.map((group) => (
+        {filteredNav.map((group) => (
           <SidebarGroup key={group.title}>
             <SidebarGroupLabel>{group.title}</SidebarGroupLabel>
             <SidebarMenu>
@@ -92,16 +155,34 @@ export function AppSidebar() {
       </SidebarContent>
 
       <SidebarFooter className="border-t p-3">
-        <div className="flex items-center gap-2 rounded-lg p-2 hover:bg-sidebar-accent transition-colors cursor-pointer">
-          <div className="flex h-8 w-8 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-teal-500 text-xs font-semibold text-white">
-            A
-          </div>
+        <div className="flex items-center gap-2 rounded-lg p-2 hover:bg-sidebar-accent transition-colors">
+          <Avatar className="h-8 w-8 bg-slate-700">
+            <AvatarFallback className="text-xs bg-slate-700 text-slate-200">
+              {initials}
+            </AvatarFallback>
+          </Avatar>
           <div className="flex flex-col flex-1 min-w-0">
-            <span className="text-sm font-medium truncate">管理员</span>
+            <span className="text-sm font-medium truncate">
+              {user?.display_name || '加载中...'}
+            </span>
             <span className="text-xs text-muted-foreground truncate">
-              admin@platform.io
+              {user ? ROLE_LABELS[user.role] || user.role : ''}
             </span>
           </div>
+          <TooltipProvider>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  onClick={handleLogout}
+                  className="p-1.5 rounded-md hover:bg-slate-700 text-slate-400 hover:text-slate-200 transition-colors"
+                  aria-label="退出登录"
+                >
+                  <LogOut className="h-4 w-4" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>退出登录</TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
         </div>
       </SidebarFooter>
     </Sidebar>

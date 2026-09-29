@@ -1,7 +1,8 @@
 'use client';
 
-import { usePathname } from 'next/navigation';
-import { Bell, Search, Menu, HelpCircle } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { usePathname, useRouter } from 'next/navigation';
+import { Bell, Search, Menu, HelpCircle, LogOut, User, Settings, KeyRound } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -10,22 +11,65 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Badge } from '@/components/ui/badge';
+import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 
 const pageTitles: Record<string, string> = {
+  '/': '工作台',
   '/models': '模型管理',
   '/skills': '技能管理',
   '/tools': 'MCP 工具管理',
   '/workflow': 'Workflow 编排',
   '/chat': '对话界面',
+  '/users': '用户管理',
+  '/teams': '团队管理',
   '/system': '系统设置',
+};
+
+const ROLE_LABELS: Record<string, string> = {
+  admin: '管理员',
+  member: '成员',
+  viewer: '查看者',
 };
 
 export function TopBar() {
   const pathname = usePathname();
+  const router = useRouter();
+  const [user, setUser] = useState<{ email: string; display_name: string; role: string } | null>(null);
+
   const currentTitle =
     pageTitles[pathname] ||
     Object.entries(pageTitles).find(([p]) => pathname.startsWith(p))?.[1] ||
     '工作台';
+
+  useEffect(() => {
+    fetch('/api/v1/auth/me')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.code === 0) {
+          setUser(data.data);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleLogout = async () => {
+    await fetch('/api/v1/auth/logout', { method: 'POST' });
+    router.push('/login');
+    router.refresh();
+  };
+
+  const initials = user?.display_name
+    ? user.display_name.slice(0, 2)
+    : user?.email?.slice(0, 2).toUpperCase() || 'U';
 
   return (
     <header className="sticky top-0 z-30 flex h-14 items-center gap-4 border-b bg-background/80 px-4 backdrop-blur-sm">
@@ -70,6 +114,53 @@ export function TopBar() {
             </TooltipTrigger>
             <TooltipContent>通知</TooltipContent>
           </Tooltip>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" className="h-9 px-2 gap-2 hover:bg-slate-800/50">
+                <Avatar className="h-7 w-7 bg-slate-700">
+                  <AvatarFallback className="text-xs bg-slate-700 text-slate-200">
+                    {initials}
+                  </AvatarFallback>
+                </Avatar>
+                <div className="hidden sm:flex flex-col items-start text-left">
+                  <span className="text-sm font-medium text-slate-200 leading-tight">
+                    {user?.display_name || '加载中...'}
+                  </span>
+                  <span className="text-xs text-slate-500 leading-tight">
+                    {user ? ROLE_LABELS[user.role] || user.role : ''}
+                  </span>
+                </div>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              <DropdownMenuLabel>
+                <div className="flex flex-col">
+                  <span className="text-sm font-medium text-slate-100">
+                    {user?.display_name || '用户'}
+                  </span>
+                  <span className="text-xs text-slate-400">{user?.email || ''}</span>
+                </div>
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => router.push('/change-password')}>
+                <KeyRound className="w-4 h-4 mr-2" />
+                修改密码
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => router.push('/system')}>
+                <Settings className="w-4 h-4 mr-2" />
+                系统设置
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onClick={handleLogout}
+                className="text-red-400 focus:text-red-400 focus:bg-red-500/10"
+              >
+                <LogOut className="w-4 h-4 mr-2" />
+                退出登录
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </TooltipProvider>
       </div>
     </header>

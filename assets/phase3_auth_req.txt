@@ -1,0 +1,54 @@
+进入 Phase 3 第1批：用户与权限体系（自托管账号密码认证 + RBAC）。全程 TypeScript/Next.js，统一 PostgreSQL，不引入外部 IdP、Redis。
+
+## 一、数据模型（在 public 现有 users 表基础上幂等扩展）
+现有 users 列：id,email,display_name,status,last_login_at,created_at,updated_at。幂等补列：
+- role text NOT NULL DEFAULT 'viewer'         （取值 admin / member / viewer）
+- password_hash text
+- password_salt text
+- team_id text  （可空，关联 teams.id；teams 已存在）
+- must_change_password boolean NOT NULL DEFAULT false
+- 登录失败可选：failed_count integer DEFAULT 0、locked_until timestamptz（用于简单锁定，建议加）
+所有变更走 ensureSchema() 风格的幂等迁移（IF NOT EXISTS 检查列/约束）。
+
+## 二、认证机制
+1. 密码哈希：Node 内置 crypto.scryptSync + 每用户随机 salt（禁止明文、禁止 MD5/SHA1）。
+2. 登录态：服务端签发 **HttpOnly + Secure(生产) + SameSite=Lax 的 Cookie**，内容为带过期时间的 HMAC 签名 token（用环境变量 AUTH_SECRET，缺失时启动给出明确报错；不要把密钥下发前端）。默认有效期如 7 天，支持登出失效。
+3. 提供服务端可复用的鉴权辅助：读取并校验 cookie → 当前用户；未登录 / 会话过期能被明确识别。
+
+## 三、接口（均为 /api/v1 下，统一 JSON 返回 {code,msg,data}）
+- POST /auth/login   入参 email,password；校验成功写 cookie，返回用户基本信息（不含哈希）；失败返回统一错误（不区分"用户不存在/密码错"以免枚举用户）。连续失败可按 failed_count 临时锁定。
+- POST /auth/logout  清除 cookie。
+- GET  /auth/me      返回当前登录用户与角色、must_change_password。
+- POST /auth/change-password  校验旧密码后更新；成功清除 must_change_password。
+- 用户管理（仅 admin）：GET /users（列表，支持按 role/status/team 筛选）、POST /users（建用户，可设初始密码或随机）、PATCH /users/{id}（改 display_name/role/status/team_id/重置密码）、禁用/启用。
+  - admin 不能禁用/降级自己（保证至少保留一个可用 admin）。
+- 团队管理：GET /teams 列表；POST/PATCH /teams（admin 可写）。
+
+## 四、权限模型 RBAC（在接口层强制）
+- admin：全部资源读写、用户/团队管理、系统设置（app_settings）。
+- member：模型/技能/工作流/Agent 等业务资源可读写、可运行，但不能管理用户/团队/系统设置。
+- viewer：只读 + 可运行已有工作流的基本权限，不能创建/删除/改配置。
+- 做一个统一的 requireAuth / requireRole 封装，保护现有所有 /api/v1 业务接口（models/skills/workflows/mcp/settings 等），未登录返回 401，权限不足返回 403。注意：login/logout/health 类接口必须匿名可访问。
+
+## 五、前端
+1. /login 页面：邮箱+密码登录，登录成功跳回来源页或首页；未登录访问受保护页面统一跳 /login。
+2. 顶部/侧边导航显示当前用户与角色，提供登出入口；must_change_password 时强制进入改密页。
+3. 新增 /users 用户管理页（admin 可见）：列表、新建、编辑角色/状态/团队、重置密码、禁用。
+4. 新增 /teams 团队管理页（admin 可写，其他只读）。
+5. 现有 /models /skills /workflow /chat 等页面按角色控制按钮（viewer 隐藏写操作按钮），并与后端 403 行为一致。
+
+## 六、默认管理员（幂等种子）
+迁移时若不存在 admin 用户，创建：
+- id=u-admin, email=admin@platform.local, display_name=管理员, role=admin, status=active, must_change_password=true
+- 初始密码固定为 Admin@2026（scrypt 加盐存哈希）。首次登录强制改密。
+种子必须幂等，重复迁移不重复创建。
+
+## 硬性验收（请逐项自测并给出结果）
+1. 未带 cookie 访问业务接口 → 401；权限不足 → 403；login/logout/health 匿名可访问。
+2. 用 admin@platform.local / Admin@2026 登录成功，首次被要求改密，改密后用旧密码失败、新密码成功。
+3. 创建 member、viewer 用户各一：viewer 无法新建/修改工作流（前端无入口且后端 403）；member 可操作业务但访问用户管理 403；admin 全部可操作。
+4. admin 不能禁用/降级自己；登出后受保护页面跳 /login。
+5. 密码以 scrypt 哈希+盐存储，库里无明文；cookie 为 HttpOnly。
+6. 迁移幂等：重复执行不报错、admin 不重复创建。
+
+完成后说明：新增/修改的文件清单、表结构变更、cookie 与签名实现方式、以及上面 6 项验收的实测结果。AUTH_SECRET 请告诉我应该设置成什么环境变量名（你自行生成一个值用于 dev，并通过环境变量配置说明给我）。

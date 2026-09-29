@@ -60,6 +60,18 @@ src/
 │   │   ├── chat-main.tsx         # 消息列表+输入区
 │   │   └── chat-store.ts         # 对话状态管理
 │   │
+│   ├── users/                    # === 用户管理模块 (admin) ===
+│   │   └── page.tsx              # 用户列表/新建/编辑/重置密码/禁用
+│   │
+│   ├── teams/                    # === 团队管理模块 ===
+│   │   └── page.tsx              # 团队列表/新建/编辑/删除
+│   │
+│   ├── login/                    # === 登录页 ===
+│   │   └── page.tsx
+│   │
+│   ├── change-password/          # === 修改密码页 ===
+│   │   └── page.tsx
+│   │
 │   ├── system/                   # === 系统设置模块 ===
 │   │   └── page.tsx              # Agent配置/用户管理/系统设置
 │   │
@@ -90,6 +102,8 @@ src/
 │               ├── route.ts      # GET 列表 + POST 新增
 │               └── [id]/reconnect/route.ts # POST 重连
 │
+│   ├── middleware.ts              # 全局中间件（登录态+RBAC+页面重定向）
+│
 ├── components/
 │   ├── layout/                   # 布局组件
 │   │   ├── app-sidebar.tsx       # 左侧主导航栏
@@ -99,6 +113,7 @@ src/
 ├── lib/
 │   ├── types.ts                  # 全局类型定义
 │   ├── api.ts                    # API 客户端封装
+│   ├── auth.ts                   # 鉴权核心（密码哈希/会话Token/Cookie/RBAC）
 │   └── utils.ts                  # 通用工具函数 (cn 等)
 │
 └── hooks/                        # 自定义 Hooks
