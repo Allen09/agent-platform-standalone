@@ -135,3 +135,65 @@ export async function GET(
     return apiError("用户不存在", 404, 404);
   return apiSuccess(result.rows[0]);
 }
+
+// DELETE /api/v1/users/[id]
+export async function DELETE(
+  req: NextRequest,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  await ensureAuthSchema();
+  const currentUser = await getCurrentUser(req);
+  if (!currentUser) return apiError("未登录", 401, 401);
+  const err = requireRole(currentUser, "admin");
+  if (err) return err;
+
+  const { id } = await params;
+
+  // 目标用户存在性
+  const targetResult = await queryDb(
+    "SELECT id, role, status FROM public.users WHERE id = $1",
+    [id]
+  );
+  if (targetResult.rows.length === 0)
+    return apiError("用户不存在", 404, 404);
+  const target = targetResult.rows[0] as Record<string, unknown>;
+
+  // 不能删除自己
+  if (currentUser.id === id) {
+    return apiError("不能删除自己的账户", 400, 400);
+  }
+
+  // 删除管理员时，保证系统至少保留一个活跃 admin
+  if (String(target.role) === "admin") {
+    const adminCountResult = await queryDb(
+      "SELECT COUNT(*)::int AS cnt FROM public.users WHERE role = 'admin' AND status = 'active' AND id != $1",
+      [id]
+    );
+    const cnt = (adminCountResult.rows[0] as { cnt: number })?.cnt || 0;
+    if (cnt < 1) {
+      return apiError("系统至少需要保留一个可用的管理员", 400, 400);
+    }
+  }
+
+  // 处理关联数据（无外键约束，手动解除归属，保留业务记录）
+  // 1. 虚拟密钥：解除归属
+  await queryDb(
+    "UPDATE public.virtual_keys SET user_id = NULL, updated_at = NOW() WHERE user_id = $1",
+    [id]
+  ).catch(() => {});
+  // 2. 会话历史：解除创建人
+  await queryDb(
+    "UPDATE public.chat_sessions SET created_by = NULL WHERE created_by = $1",
+    [id]
+  ).catch(() => {});
+  // 3. 工作流版本：解除创建人
+  await queryDb(
+    "UPDATE public.workflow_versions SET created_by = NULL WHERE created_by = $1",
+    [id]
+  ).catch(() => {});
+
+  // 删除用户
+  await queryDb("DELETE FROM public.users WHERE id = $1", [id]);
+
+  return apiSuccess({ ok: true });
+}

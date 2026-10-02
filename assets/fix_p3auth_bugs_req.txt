@@ -1,0 +1,23 @@
+Phase3 第1批独立验收发现 2 个鉴权相关 bug，请修复。只改这两处，不要动其他已通过的逻辑。
+
+## Bug1：普通用户改自己的密码被误拦（403）
+- 现象：用 member 或 viewer 登录后，POST /api/v1/auth/change-password（带正确 Cookie，body 含 old_password/new_password）返回 {"code":403,"msg":"无权限执行此操作"}，无论旧密码对错都进不去。
+- 期望：change-password 是"任何已登录用户改自己密码"的自助接口，不应要求 admin/高角色。请检查统一鉴权中间件（middleware）对该路径的角色规则，将 /api/v1/auth/change-password 放行给所有已登录用户（仅需登录，不限制角色）；接口内部仍要校验旧密码、旧密码错误返回相应错误。
+- 注意 /api/v1/auth/login、/api/v1/auth/logout 保持匿名可访问；/api/v1/auth/me 为已登录可访问。
+
+## Bug2：删除用户接口缺失（405）
+- 现象：DELETE /api/v1/users/{id} 返回 405 Method Not Allowed，只能 PATCH 改状态禁用，无法真正删除用户。
+- 期望：实现 DELETE /api/v1/users/{id}（仅 admin）：
+  - 真正删除该用户（及其关联数据，或按现有外键策略处理，如 virtual_keys 的 user_id 等需妥善处理，避免外键报错——可置空或级联，请按表实际情况处理）。
+  - admin 不能删除自己（返回 400，与现有"不能禁用自己"一致的保护）。
+  - 保证系统至少保留一个 admin（若删除对象是关键 admin 应拒绝）。
+  - 用户不存在返回明确的 404/业务错误。
+  - 非 admin 调用返回 403。
+
+## 修复后请自测并贴出实测结果
+1. member/viewer 登录后，旧密码错误时 change-password 返回旧密码错误；旧密码正确时改密成功，用新密码可登录、旧密码登录失败。
+2. admin 新建一个临时用户后 DELETE 删除成功，再 GET /users 中已不存在。
+3. admin DELETE 自己 → 400；member/viewer 调 DELETE → 403。
+4. 不影响此前已通过的：未登录401、越权403、登录/登出、admin 自保护、viewer只读、member可写业务。
+
+完成后说明改了哪些文件、中间件路径规则如何调整、删除用户时关联数据如何处理，以及上述自测结果。

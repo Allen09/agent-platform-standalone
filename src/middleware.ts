@@ -15,6 +15,9 @@ const PUBLIC_APIS = [
 const ADMIN_API_PATHS = ["/api/v1/users"];
 const ADMIN_WRITE_API_PATHS = ["/api/v1/teams"];
 
+// ========== 写操作但仅需登录（不限制角色）的自助接口 ==========
+const LOGIN_ONLY_WRITE_PATHS = ["/api/v1/auth/change-password"];
+
 // ========== 写操作方法 ==========
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
@@ -133,6 +136,9 @@ export async function middleware(req: NextRequest) {
     const isAdminWritePath = ADMIN_WRITE_API_PATHS.some(
       (p) => pathname === p || pathname.startsWith(p + "/")
     );
+    const isLoginOnlyWritePath = LOGIN_ONLY_WRITE_PATHS.some(
+      (p) => pathname === p || pathname.startsWith(p + "/")
+    );
     if (isAdminPath && !roleAtLeast(payload!.role, "admin")) {
       return NextResponse.json(
         { code: 403, msg: "无权限执行此操作", data: null },
@@ -145,6 +151,16 @@ export async function middleware(req: NextRequest) {
         { code: 403, msg: "无权限执行此操作", data: null },
         { status: 403 }
       );
+    }
+
+    // 自助写接口（如改密）：仅需登录，不限制角色
+    if (isLoginOnlyWritePath) {
+      const requestHeaders = new Headers(req.headers);
+      requestHeaders.set("x-user-id", payload!.uid);
+      requestHeaders.set("x-user-role", payload!.role);
+      return NextResponse.next({
+        request: { headers: requestHeaders },
+      });
     }
 
     if (!isAdminPath && !isAdminWritePath && WRITE_METHODS.has(method) && !roleAtLeast(payload!.role, "member")) {
