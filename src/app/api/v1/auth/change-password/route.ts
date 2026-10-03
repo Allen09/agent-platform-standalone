@@ -6,6 +6,7 @@ import {
   verifyPassword,
   buildSessionCookie,
 } from "@/lib/auth";
+import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiError } from "@/lib/db";
 
 export async function POST(req: NextRequest) {
@@ -52,6 +53,15 @@ export async function POST(req: NextRequest) {
     String(row.password_salt)
   );
   if (!ok) {
+    await recordAudit({
+      action: AUDIT.AUTH_CHANGE_PASSWORD,
+      actor: { id: user.id, email: user.email, role: user.role },
+      request: req,
+      resourceType: "user",
+      resourceId: user.id,
+      result: "failure",
+      errorMsg: "旧密码错误",
+    });
     return apiError("旧密码错误", 400, 400);
   }
 
@@ -80,5 +90,16 @@ export async function POST(req: NextRequest) {
       must_change_password: false,
     })
   );
+
+  await recordAudit({
+    action: AUDIT.AUTH_CHANGE_PASSWORD,
+    actor: { id: user.id, email: user.email, role: user.role },
+    request: req,
+    resourceType: "user",
+    resourceId: user.id,
+    result: "success",
+    detail: { self_service: true },
+  });
+
   return response;
 }

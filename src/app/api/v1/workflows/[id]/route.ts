@@ -1,4 +1,8 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
+import { AUDIT, recordAudit } from '@/lib/audit';
+
+export const runtime = 'nodejs';
 
 // GET /api/v1/workflows/:id - 获取工作流
 export async function GET(
@@ -77,6 +81,23 @@ export async function PUT(
       );
     }
 
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      const isPublish = body.status === 'published';
+      await recordAudit({
+        action: isPublish ? AUDIT.WORKFLOW_PUBLISH : AUDIT.WORKFLOW_UPDATE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'workflow',
+        resourceId: id,
+        result: 'success',
+        detail: {
+          updated_fields: Object.keys(body),
+          upserted: result.rows.length === 0,
+        },
+      });
+    }
+
     return apiSuccess(null, '保存成功');
   } catch (err) {
     console.error('[workflows/:id PUT] error:', err);
@@ -94,12 +115,25 @@ export async function PATCH(
 
 // DELETE /api/v1/workflows/:id - 删除工作流
 export async function DELETE(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
     const { id } = await params;
     await queryDb('DELETE FROM workflows WHERE id = $1', [id]);
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.WORKFLOW_DELETE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'workflow',
+        resourceId: id,
+        result: 'success',
+      });
+    }
+
     return apiSuccess(null, '删除成功');
   } catch (err) {
     console.error('[workflows/:id DELETE] error:', err);

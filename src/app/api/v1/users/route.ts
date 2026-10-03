@@ -6,6 +6,7 @@ import {
   hashPassword,
   UserRole,
 } from "@/lib/auth";
+import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 
 // GET /api/v1/users
@@ -139,6 +140,24 @@ export async function POST(req: NextRequest) {
      ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $7, $8)`,
     [id, email, display_name, role, hash, salt, team_id, must_change_password]
   );
+
+  await recordAudit({
+    action: AUDIT.USER_CREATE,
+    actor: { id: user.id, email: user.email, role: user.role },
+    request: req,
+    resourceType: "user",
+    resourceId: id,
+    result: "success",
+    detail: {
+      id,
+      email,
+      display_name,
+      role,
+      team_id,
+      must_change_password,
+      generated_password: generatedPassword ? true : false,
+    },
+  });
 
   return apiSuccess({
     id,

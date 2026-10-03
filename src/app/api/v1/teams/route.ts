@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { ensureAuthSchema, getCurrentUser, requireRole } from "@/lib/auth";
+import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 
 // GET /api/v1/teams
@@ -49,6 +50,16 @@ export async function POST(req: NextRequest) {
     "INSERT INTO public.teams (id, name, description) VALUES ($1, $2, $3)",
     [id, name, description]
   );
+
+  await recordAudit({
+    action: AUDIT.TEAM_CREATE,
+    actor: { id: user.id, email: user.email, role: user.role },
+    request: req,
+    resourceType: "team",
+    resourceId: id,
+    result: "success",
+    detail: { id, name, description },
+  });
 
   return apiSuccess({ id, name, description });
 }

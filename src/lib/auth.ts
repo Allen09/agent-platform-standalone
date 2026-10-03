@@ -162,7 +162,7 @@ export function clearResponseCookie(response: NextResponse) {
 }
 
 // ============ 当前用户 ============
-function extractTokenFromRequest(req: NextRequest): string | null {
+function extractTokenFromRequest(req: Request): string | null {
   const cookieHeader = req.headers.get("cookie");
   if (!cookieHeader) return null;
   const match = cookieHeader.match(
@@ -175,7 +175,7 @@ function extractTokenFromRequest(req: NextRequest): string | null {
  * 从 cookie 中读取当前登录用户。未登录返回 null。
  * 同时校验 status=active；非 active 返回 null。
  */
-export async function getCurrentUser(req: NextRequest): Promise<AuthUser | null> {
+export async function getCurrentUser(req: Request): Promise<AuthUser | null> {
   const token = extractTokenFromRequest(req);
   if (!token) return null;
   const payload = verifySessionToken(token);

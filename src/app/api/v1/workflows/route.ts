@@ -1,8 +1,12 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
+import { AUDIT, recordAudit } from '@/lib/audit';
 
 function genId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
 }
+
+export const runtime = 'nodejs';
 
 // GET /api/v1/workflows - 工作流列表
 export async function GET() {
@@ -38,6 +42,20 @@ export async function POST(request: Request) {
     );
     const list = rows as Record<string, unknown>[];
     const r = list[0];
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.WORKFLOW_CREATE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'workflow',
+        resourceId: String(r.id),
+        result: 'success',
+        detail: { name: r.name },
+      });
+    }
+
     return apiSuccess({
       id: r.id,
       name: r.name,

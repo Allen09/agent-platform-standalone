@@ -1,4 +1,6 @@
 import { queryDb, apiError, apiSuccess, fixNumericFields } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
+import { AUDIT, recordAudit } from '@/lib/audit';
 import type { ModelConfig } from '@/lib/types';
 
 function maskKey(key: string): string {
@@ -111,6 +113,20 @@ export async function PUT(
     );
 
     const updated = rowToModel(result.rows[0] as Record<string, unknown>);
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.MODEL_UPDATE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'model',
+        resourceId: id,
+        result: 'success',
+        detail: { updated_fields: Object.keys(body) },
+      });
+    }
+
     return apiSuccess(updated, '更新成功');
   } catch (err) {
     console.error('[models/:id PUT] error:', err);
@@ -120,7 +136,7 @@ export async function PUT(
 
 // DELETE /api/v1/models/:id - 删除模型
 export async function DELETE(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
@@ -129,6 +145,19 @@ export async function DELETE(
     if (result.rows.length === 0) {
       return apiError('模型不存在', 404, 404);
     }
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.MODEL_DELETE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'model',
+        resourceId: id,
+        result: 'success',
+      });
+    }
+
     return apiSuccess(null, '删除成功');
   } catch (err) {
     console.error('[models/:id DELETE] error:', err);

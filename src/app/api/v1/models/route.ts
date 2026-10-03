@@ -1,4 +1,6 @@
 import { queryDb, apiError, paginatedResponse, apiSuccess, fixNumericFields } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
+import { AUDIT, recordAudit } from '@/lib/audit';
 import type { ModelConfig } from '@/lib/types';
 
 function maskKey(key: string): string {
@@ -141,6 +143,25 @@ export async function POST(request: Request) {
     );
 
     const newModel = rowToModel(result.rows[0] as Record<string, unknown>);
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.MODEL_CREATE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'model',
+        resourceId: newId,
+        result: 'success',
+        detail: {
+          name: body.name,
+          provider: body.provider,
+          model_name: body.model_name,
+          enabled: body.enabled ?? true,
+        },
+      });
+    }
+
     return apiSuccess(newModel, '创建成功');
   } catch (err) {
     console.error('[models POST] error:', err);

@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { queryDb, apiError } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
+import { AUDIT, recordAudit } from '@/lib/audit';
 import type { Skill, SkillFile } from '@/lib/types';
 
 function rowToSkill(row: Record<string, unknown>): Skill {
@@ -137,6 +139,20 @@ export async function POST(request: Request) {
     );
 
     const newSkill = rowToSkill(result.rows[0] as Record<string, unknown>);
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.SKILL_CREATE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'skill',
+        resourceId: skillId,
+        result: 'success',
+        detail: { name: body.name, category: body.category || 'general' },
+      });
+    }
+
     return NextResponse.json({ code: 0, msg: '创建成功', data: newSkill });
   } catch (err) {
     console.error('[skills POST] error:', err);

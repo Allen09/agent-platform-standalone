@@ -10,9 +10,12 @@ const PUBLIC_APIS = [
   "/api/v1/gateway/health",
 ];
 
+// 内部审计落库路由（Edge middleware 无法直接写库，通过 rewrite 到该路由完成 403 审计）
+const INTERNAL_AUDIT_PATH = "/api/v1/internal/audit-denied";
+
 // ========== 需要 admin 角色的 API 路径（写操作） ==========
-// users 所有操作 admin-only；teams 写操作 admin-only，读操作登录即可
-const ADMIN_API_PATHS = ["/api/v1/users"];
+// users / audit-logs 所有操作 admin-only；teams 写操作 admin-only，读操作登录即可
+const ADMIN_API_PATHS = ["/api/v1/users", "/api/v1/audit-logs"];
 const ADMIN_WRITE_API_PATHS = ["/api/v1/teams"];
 
 // ========== 写操作但仅需登录（不限制角色）的自助接口 ==========
@@ -93,6 +96,52 @@ function extractToken(req: NextRequest): string | null {
   return match ? match[1] : null;
 }
 
+/**
+ * 把任意字符串编码为纯 ASCII（百分号编码），用于安全地放入 HTTP 请求头。
+ * 内部审计路由用 decodeURIComponent 还原。
+ */
+function asciiEncode(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x20 && code <= 0x7e) {
+      out += ch;
+    } else {
+      out += encodeURIComponent(ch);
+    }
+  }
+  return out;
+}
+
+/**
+ * 返回 403 并同时异步记录审计。
+ *
+ * Edge Runtime 无法使用 node-postgres：这里把请求 rewrite 到内部审计路由，
+ * 由该路由完成落库并返回 403，对调用方完全透明。审计信息通过请求头传递
+ * （值统一做 ASCII 百分号编码，避免非 Latin-1 字符导致 ByteString 异常）。
+ */
+function forbiddenWithAudit(
+  req: NextRequest,
+  payload: SessionPayload,
+  reason: string,
+): NextResponse {
+  const url = req.nextUrl.clone();
+  url.pathname = INTERNAL_AUDIT_PATH;
+  url.search = "";
+
+  const headers = new Headers(req.headers);
+  headers.set("x-audit-actor-id", asciiEncode(payload.uid));
+  headers.set("x-audit-actor-role", asciiEncode(payload.role));
+  headers.set(
+    "x-audit-original-path",
+    asciiEncode(req.nextUrl.pathname + req.nextUrl.search),
+  );
+  headers.set("x-audit-original-method", asciiEncode(req.method));
+  headers.set("x-audit-reason", asciiEncode(reason.slice(0, 500)));
+
+  return NextResponse.rewrite(url, { request: { headers } });
+}
+
 export async function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
   const method = req.method;
@@ -116,6 +165,11 @@ export async function middleware(req: NextRequest) {
 
   // ====== API 路由处理 ======
   if (pathname.startsWith("/api/v1/")) {
+    // 内部审计落库路由直接放行（其内部自行处理，避免递归）
+    if (pathname === INTERNAL_AUDIT_PATH) {
+      return NextResponse.next();
+    }
+
     // 白名单直接放行
     for (const p of PUBLIC_APIS) {
       if (pathname === p || pathname.startsWith(p + "/")) {
@@ -140,16 +194,14 @@ export async function middleware(req: NextRequest) {
       (p) => pathname === p || pathname.startsWith(p + "/")
     );
     if (isAdminPath && !roleAtLeast(payload!.role, "admin")) {
-      return NextResponse.json(
-        { code: 403, msg: "无权限执行此操作", data: null },
-        { status: 403 }
-      );
+      return forbiddenWithAudit(req, payload!, "访问 admin-only 路径: " + pathname);
     }
 
     if (isAdminWritePath && WRITE_METHODS.has(method) && !roleAtLeast(payload!.role, "admin")) {
-      return NextResponse.json(
-        { code: 403, msg: "无权限执行此操作", data: null },
-        { status: 403 }
+      return forbiddenWithAudit(
+        req,
+        payload!,
+        "非 admin 执行受限写操作: " + method + " " + pathname,
       );
     }
 
@@ -164,9 +216,10 @@ export async function middleware(req: NextRequest) {
     }
 
     if (!isAdminPath && !isAdminWritePath && WRITE_METHODS.has(method) && !roleAtLeast(payload!.role, "member")) {
-      return NextResponse.json(
-        { code: 403, msg: "无权限执行此操作", data: null },
-        { status: 403 }
+      return forbiddenWithAudit(
+        req,
+        payload!,
+        "角色不足，执行写操作需要 member 及以上: " + method + " " + pathname,
       );
     }
 

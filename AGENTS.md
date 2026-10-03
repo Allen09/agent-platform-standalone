@@ -66,6 +66,9 @@ src/
 │   ├── teams/                    # === 团队管理模块 ===
 │   │   └── page.tsx              # 团队列表/新建/编辑/删除
 │   │
+│   ├── audit/                    # === 审计日志模块 (admin) ===
+│   │   └── page.tsx              # 审计日志查询/筛选/汇总/CSV导出
+│   │
 │   ├── login/                    # === 登录页 ===
 │   │   └── page.tsx
 │   │
@@ -114,6 +117,7 @@ src/
 │   ├── types.ts                  # 全局类型定义
 │   ├── api.ts                    # API 客户端封装
 │   ├── auth.ts                   # 鉴权核心（密码哈希/会话Token/Cookie/RBAC）
+│   ├── audit.ts                  # 审计核心（audit_logs 表/脱敏/recordAudit 统一写入）
 │   └── utils.ts                  # 通用工具函数 (cn 等)
 │
 └── hooks/                        # 自定义 Hooks

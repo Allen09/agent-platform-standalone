@@ -13,6 +13,7 @@ import {
   Sparkles,
   Users,
   Building2,
+  ScrollText,
   LogOut,
 } from 'lucide-react';
 import {
@@ -58,6 +59,7 @@ const navItems: Array<{ title: string; items: NavItem[] }> = [
     items: [
       { label: '用户管理', href: '/users', icon: Users, adminOnly: true },
       { label: '团队管理', href: '/teams', icon: Building2 },
+      { label: '审计日志', href: '/audit', icon: ScrollText, adminOnly: true },
     ],
   },
   {

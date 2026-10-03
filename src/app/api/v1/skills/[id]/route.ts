@@ -1,5 +1,7 @@
 import { NextResponse } from 'next/server';
 import { queryDb, apiError } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
+import { AUDIT, recordAudit } from '@/lib/audit';
 import type { Skill, SkillFile } from '@/lib/types';
 
 function rowToSkill(row: Record<string, unknown>): Skill {
@@ -104,6 +106,20 @@ export async function PUT(
     );
 
     const updated = rowToSkill(result.rows[0] as Record<string, unknown>);
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.SKILL_UPDATE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'skill',
+        resourceId: id,
+        result: 'success',
+        detail: { updated_fields: Object.keys(body) },
+      });
+    }
+
     return NextResponse.json({ code: 0, msg: '更新成功', data: updated });
   } catch (err) {
     console.error('[skills/:id PUT] error:', err);
@@ -113,7 +129,7 @@ export async function PUT(
 
 // DELETE /api/v1/skills/:id - 删除技能
 export async function DELETE(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
@@ -125,6 +141,19 @@ export async function DELETE(
         { status: 404 },
       );
     }
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.SKILL_DELETE,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'skill',
+        resourceId: id,
+        result: 'success',
+      });
+    }
+
     return NextResponse.json({ code: 0, msg: '删除成功', data: null });
   } catch (err) {
     console.error('[skills/:id DELETE] error:', err);

@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { ensureAuthSchema, getCurrentUser, requireRole } from "@/lib/auth";
+import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 
 // PATCH /api/v1/teams/[id]
@@ -46,6 +47,17 @@ export async function PATCH(
     `UPDATE public.teams SET ${updates.join(", ")} WHERE id = $${idx}`,
     vals
   );
+
+  await recordAudit({
+    action: AUDIT.TEAM_UPDATE,
+    actor: { id: user.id, email: user.email, role: user.role },
+    request: req,
+    resourceType: "team",
+    resourceId: id,
+    result: "success",
+    detail: { updated_fields: Object.keys(body) },
+  });
+
   return apiSuccess({ ok: true });
 }
 
@@ -66,5 +78,15 @@ export async function DELETE(
   }
 
   await queryDb("DELETE FROM public.teams WHERE id = $1", [id]);
+
+  await recordAudit({
+    action: AUDIT.TEAM_DELETE,
+    actor: { id: user.id, email: user.email, role: user.role },
+    request: req,
+    resourceType: "team",
+    resourceId: id,
+    result: "success",
+  });
+
   return apiSuccess({ ok: true });
 }

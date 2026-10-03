@@ -6,6 +6,7 @@ import {
   hashPassword,
   UserRole,
 } from "@/lib/auth";
+import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 
 // PATCH /api/v1/users/[id]
@@ -109,6 +110,38 @@ export async function PATCH(
   const setClause = updates.join(", ");
   await queryDb(`UPDATE public.users SET ${setClause} WHERE id = $${idx}`, vals);
 
+  await recordAudit({
+    action: AUDIT.USER_UPDATE,
+    actor: {
+      id: currentUser.id,
+      email: currentUser.email,
+      role: currentUser.role,
+    },
+    request: req,
+    resourceType: "user",
+    resourceId: id,
+    result: "success",
+    detail: {
+      updated_fields: Array.from(
+        new Set(
+          Object.keys(body).filter(
+            (k) =>
+              ![
+                "new_password",
+                "old_password",
+                "password",
+                "reset_password",
+              ].includes(k),
+          ),
+        ),
+      ),
+      reset_password:
+        body.reset_password === true || !!body.new_password || false,
+      target_role_before: target.role,
+      target_status_before: target.status,
+    },
+  });
+
   return apiSuccess({ ok: true });
 }
 
@@ -194,6 +227,24 @@ export async function DELETE(
 
   // 删除用户
   await queryDb("DELETE FROM public.users WHERE id = $1", [id]);
+
+  await recordAudit({
+    action: AUDIT.USER_DELETE,
+    actor: {
+      id: currentUser.id,
+      email: currentUser.email,
+      role: currentUser.role,
+    },
+    request: req,
+    resourceType: "user",
+    resourceId: id,
+    result: "success",
+    detail: {
+      target_role: target.role,
+      target_status: target.status,
+      disassociated: ["virtual_keys", "chat_sessions", "workflow_versions"],
+    },
+  });
 
   return apiSuccess({ ok: true });
 }

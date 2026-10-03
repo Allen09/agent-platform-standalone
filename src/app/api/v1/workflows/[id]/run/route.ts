@@ -1,4 +1,6 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
+import { getCurrentUser } from '@/lib/auth';
+import { AUDIT, recordAudit } from '@/lib/audit';
 import { startWorkflowRun, type GraphData } from '../../engine';
 
 export const runtime = 'nodejs';
@@ -29,6 +31,23 @@ export async function POST(
     // 异步启动：立即返回 run_id 和 running 状态
     // 执行过程通过事件总线推送，前端可通过 SSE 订阅 /runs/{runId}/events
     const result = await startWorkflowRun(id, graph, triggerInput);
+
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (actor) {
+      await recordAudit({
+        action: AUDIT.WORKFLOW_RUN,
+        actor: { id: actor.id, email: actor.email, role: actor.role },
+        request,
+        resourceType: 'workflow_run',
+        resourceId: result.runId,
+        result: result.status === 'running' ? 'success' : 'failure',
+        detail: {
+          workflow_id: id,
+          trigger_input: triggerInput,
+        },
+        errorMsg: result.status === 'failed' ? result.errorMessage : null,
+      });
+    }
 
     return apiSuccess(
       {
