@@ -69,6 +69,9 @@ src/
 │   ├── audit/                    # === 审计日志模块 (admin) ===
 │   │   └── page.tsx              # 审计日志查询/筛选/汇总/CSV导出
 │   │
+│   ├── monitor/                  # === 成本监控模块 (admin) ===
+│   │   └── page.tsx              # 成本报表仪表盘（recharts）
+│   │
 │   ├── login/                    # === 登录页 ===
 │   │   └── page.tsx
 │   │
@@ -105,6 +108,15 @@ src/
 │               ├── route.ts      # GET 列表 + POST 新增
 │               └── [id]/reconnect/route.ts # POST 重连
 │
+│       └── monitor/              # 成本监控 API (admin-only，需网关在线时消费 LiteLLM 管理 API)
+│           ├── overview/route.ts     # GET 概览（totals/趋势/模型分布/预算）
+│           ├── spend-logs/route.ts   # GET 花费明细（分页+过滤）
+│           ├── keys/route.ts         # GET 虚拟密钥预算/超支
+│           └── models/route.ts       # GET 按模型汇总
+│
+│       └── internal/
+│           └── audit-denied/route.ts # POST middleware 403 审计重写落库
+│
 │   ├── middleware.ts              # 全局中间件（登录态+RBAC+页面重定向）
 │
 ├── components/
@@ -118,6 +130,8 @@ src/
 │   ├── api.ts                    # API 客户端封装
 │   ├── auth.ts                   # 鉴权核心（密码哈希/会话Token/Cookie/RBAC）
 │   ├── audit.ts                  # 审计核心（audit_logs 表/脱敏/recordAudit 统一写入）
+│   ├── litellm.ts                # LiteLLM 网关接入（getBaseUrl 读 app_settings，env 兜底）
+│   ├── litellm-admin.ts          # LiteLLM 管理 API 封装（adminFetch/缓存/离线降级/范围解析）
 │   └── utils.ts                  # 通用工具函数 (cn 等)
 │
 └── hooks/                        # 自定义 Hooks
@@ -169,6 +183,20 @@ src/
 - **用户管理**: RBAC 角色（管理员/编辑者/查看者）
 - **系统状态**: 统计信息、服务状态概览
 
+### 7. 成本监控 / 报表 (Cost Monitor, admin)
+- **数据源**: 消费 LiteLLM 管理 API（/global/spend/report、/spend/logs、/global/spend/keys、/global/spend/models、/health/liveness），`Bearer <LITELLM_MASTER_KEY>`，全部在服务端请求
+- **封装** (`src/lib/litellm-admin.ts`): `adminFetch`（12s 超时、30s 进程级缓存、离线优雅降级为 `{ok,status,reason,json,fromCache}`；master key 与内部栈绝不回传前端）；`parseMonitorRange`（today/7d/30d/this_month + 显式时间窗）；`buildMonitorPayload`
+- **接口**（均 admin-only，member/viewer→403，未登录→401）:
+  | 方法 | 路径 | 说明 |
+  |------|------|------|
+  | GET | `/api/v1/monitor/overview` | 概览（总量/按天趋势/按模型/按团队/按密钥 + 本地预算 + 数据源状态） |
+  | GET | `/api/v1/monitor/spend-logs` | 花费明细（分页 + model/api_key/team 过滤） |
+  | GET | `/api/v1/monitor/keys` | 虚拟密钥预算（合并网关花费，预算占比封顶 100 + 超支标记） |
+  | GET | `/api/v1/monitor/models` | 按模型汇总（花费/请求/token） |
+- **离线降级**: 网关不可达时返回 HTTP 200 + `data_source=offline` + 可读原因 + 本地统计（virtual_keys 预算、workflow_runs、models count），绝不白屏/500
+- **前端** (`/monitor`): recharts 仪表盘（数据源状态徽章、范围选择器、概览卡片、趋势图、模型分布、预算表、明细分页）
+- **缓存策略**: 进程级 30s TTL，避免网关高频轮询
+
 ## API 规范
 
 ### 统一响应格式
@@ -211,6 +239,10 @@ interface PaginatedResponse<T> {
 | GET | `/api/v1/mcp/connections` | MCP 连接列表 |
 | POST | `/api/v1/mcp/connections` | 新增连接 |
 | POST | `/api/v1/mcp/connections/:id/reconnect` | 手动重连 |
+| GET | `/api/v1/monitor/overview` | 成本概览（admin） |
+| GET | `/api/v1/monitor/spend-logs` | 花费明细（admin） |
+| GET | `/api/v1/monitor/keys` | 虚拟密钥预算/超支（admin） |
+| GET | `/api/v1/monitor/models` | 按模型汇总（admin） |
 
 ## 构建与运行
 

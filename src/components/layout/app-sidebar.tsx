@@ -14,6 +14,7 @@ import {
   Users,
   Building2,
   ScrollText,
+  TrendingUp,
   LogOut,
 } from 'lucide-react';
 import {
@@ -60,6 +61,7 @@ const navItems: Array<{ title: string; items: NavItem[] }> = [
       { label: '用户管理', href: '/users', icon: Users, adminOnly: true },
       { label: '团队管理', href: '/teams', icon: Building2 },
       { label: '审计日志', href: '/audit', icon: ScrollText, adminOnly: true },
+      { label: '成本监控', href: '/monitor', icon: TrendingUp, adminOnly: true },
     ],
   },
   {

@@ -1,0 +1,43 @@
+进入 Phase 3 第3批：成本报表与监控。TypeScript/Next.js，统一 PostgreSQL，复用已有鉴权（admin/member/viewer，401/403）与 LiteLLM 接入（src/lib/litellm.ts：getBaseUrl 从 app_settings 读 litellm_base_url、env 兜底；master key 从 env LITELLM_MASTER_KEY 读）。
+
+背景：LiteLLM 是独立跑的 OpenAI 兼容网关，自带管理 API（需用 master key 鉴权，Authorization: Bearer <master_key>），可查全局花费、按键/按团队/按模型花费、调用日志。平台自身 public.virtual_keys 表已带 monthly_budget/used_budget/call_count/team_id/user_id/enabled/expires_at。网关可能临时离线（cpolar 域名变动），所有监控必须优雅降级，不能白屏/500。
+
+## 一、服务端：LiteLLM 管理 API 封装（src/lib/litellm-admin.ts 或并入现有文件）
+1. 用服务端 fetch 调 LiteLLM 管理接口，带 master key，设置合理超时（如 10-15s）。
+2. 至少对接（按 LiteLLM 实际可用端点，请先核对其版本支持情况，做兼容/容错）：
+   - 全局花费与汇总（如 /global/spend/report、/global/spend/keys、/global/spend/models、/global/spend/tags、/global/spend/prompts 等，以实际可用为准）
+   - 花费日志（如 /spend/logs，支持按 api_key/team/user/model/start_time/end_time 过滤分页）
+   - 键信息（如 /key/info、/key/list）、团队信息（如 /team/info、/team/list）
+3. 做短时缓存（如内存 30-60s，沿用项目缓存风格），避免仪表盘频繁打网关。
+4. 网关不可达/返回非 JSON/鉴权失败时：返回明确的"数据源状态"（online/offline + 原因），接口仍 HTTP 200 并带 data_source 状态和空数据，便于前端提示"网关离线，暂无可统计数据"。禁止把 master key 或内部错误细节回传前端。
+
+## 二、后端接口（/api/v1/monitor 或 /api/v1/cost，统一 {code,msg,data}）
+- GET /monitor/overview（admin）：总花费（时间范围内）、调用量、按模型花费占比、按天花费趋势、按团队/按键花费 Top；data_source 在线状态。
+- GET /monitor/spend-logs（admin）：花费明细分页 + 过滤（model/api_key/team/时间范围）。
+- GET /monitor/keys（admin）：聚合每个虚拟密钥/别名的花费与调用量；并与本地 virtual_keys 的预算结合，给出预算使用百分比与是否超支。
+- GET /monitor/models（admin）：按模型汇总花费、请求数、平均/总 token。
+- 时间范围参数统一（如 start_time/end_time 或 range=today/7d/30d/this_month，默认 30d）。
+- 权限：monitor/cost 全部仅 admin（member/viewer→403，未登录401）。
+- 同时提供本地侧统计（不依赖网关也能算的部分）：public.virtual_keys 的 used_budget/monthly_budget/call_count、本地 workflow_runs 数量等，网关离线时这部分仍可展示。
+- 若需要本地落表存每日花费快照（如 cost_daily），可选实现；如实现请幂等建表并说明，用于网关数据不可查时的历史留存。可不做，优先直接取网关。
+
+## 三、前端 /monitor（或 /cost）页面（admin 可见，导航入口仅 admin）
+1. 顶部数据源状态徽标：网关在线/离线；离线时显示降级提示，仍展示本地可用统计。
+2. 时间范围切换（今日/近7天/近30天/本月 + 可选自定义）。
+3. 概览卡片：总花费、总调用量、总 token、活跃密钥数等。
+4. 图表：按天花费趋势（折线/柱）、按模型花费占比（饼图）、按团队/密钥花费 Top（条形/表格）。可用轻量图表方式（与项目现有依赖一致；如需引入图表库请说明）。
+5. 虚拟密钥预算表：每个 key 名称/团队、月度预算、已用、占比进度条、是否超支/已禁用。
+6. 花费明细表格：时间、key/团队、模型、prompt/completion token、花费，可筛选分页。
+7. dark 主题，风格与 /audit /workflow 一致。
+
+## 四、硬性验收（请逐项自测并贴实测结果）
+1. 网关在线时：overview 能返回总花费/趋势/按模型占比；spend-logs、keys、models 各接口数据结构正确、过滤与分页生效、缓存生效。
+2. 网关离线（坏 base url 或超时）时：接口仍 200，data_source=offline 且原因可读，前端显示离线提示并展示本地 virtual_keys/workflow 等本地统计，不白屏不报500。
+3. 密钥预算：构造/读取一个 virtual_key，预算占比与超支标记正确；网关花费能与本地预算结合展示。
+4. 权限：仅 admin 可访问各 monitor 接口与页面；member/viewer 403；未登录401。
+5. master key 不出现在任何返回/前端；所有外部调用在服务端进行。
+6. 迁移（若新建表）幂等；重复执行不报错。
+
+说明：如果当前网关离线导致无法做"在线"验收，请明确区分"已实测"和"因网关离线未测"，不要把未验证项写成通过；我会在网关恢复后补测在线场景。
+
+完成后说明：新增/修改文件、实际对接了哪些 LiteLLM 端点及为何选用、缓存与降级策略、图表实现方式，以及上述验收的实测/未测情况。
