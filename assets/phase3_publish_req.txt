@@ -1,0 +1,69 @@
+进入 Phase 3 第4批：Agent 发布与对外 API（本批收官 Phase 3）。TypeScript/Next.js，统一 PostgreSQL，复用已有：鉴权(admin/member/viewer,401/403)、工作流引擎(运行 workflow、SSE、版本)、审计(audit)、LiteLLM 接入。
+
+目标：把已编排好的工作流封装成可对外发布的"Agent"，第三方无需登录平台，用独立 API Key 通过公开 HTTP 端点调用。
+
+## 一、数据表（public，幂等创建/迁移，沿用 ensureSchema 风格）
+1. agents：
+   - id text PK；name text NOT NULL；description text
+   - workflow_id text NOT NULL（关联 workflows.id，建议外键 ON DELETE RESTRICT，避免删掉已发布 Agent 依赖的工作流）
+   - status text NOT NULL DEFAULT 'draft'    （draft / published / unpublished）
+   - config jsonb                            （入参定义 input_schema、默认参数、是否同步返回等）
+   - published_version integer               （发布时绑定的 workflow 版本，可空）
+   - created_by text；updated_by text
+   - created_at, updated_at, published_at timestamptz
+2. agent_api_keys（对外调用凭证，与平台登录态、virtual_keys 区分）：
+   - id text PK
+   - agent_id text NOT NULL（外键 agents.id ON DELETE CASCADE）
+   - name text
+   - key_prefix text                          （用于展示，如 sk-agent-abcd...）
+   - key_hash text                            （只存哈希；明文仅在创建时返回一次）
+   - enabled boolean NOT NULL DEFAULT true
+   - expires_at timestamptz（可空=永不过期）
+   - call_count integer NOT NULL DEFAULT 0；last_used_at timestamptz
+   - created_by text；created_at timestamptz NOT NULL DEFAULT now()
+索引：(agent_id)、key_hash 唯一或可查。
+密钥生成：足够随机（如 32+ 字节），前缀 sk-agent-；存储用 sha256 哈希（调用方传原文，服务端哈希比对）。禁止存明文。
+
+## 二、平台内部接口（/api/v1/agents，登录态 + 角色，统一 {code,msg,data}）
+- GET /agents：列表（含状态、绑定 workflow、key 数量），支持 status 筛选。
+- POST /agents：创建（name、workflow_id、description、config）。
+- GET /agents/{id}：详情（含 config、发布版本、keys 列表只含前缀/状态/用量，不含明文）。
+- PATCH /agents/{id}：更新名称/描述/config；已发布 Agent 修改草稿不影响线上，直到重新发布。
+- POST /agents/{id}/publish：发布。校验 workflow 存在且图有效；记录 published_version（当前 current_version，或可选传入版本号）。status=published、写 published_at。
+- POST /agents/{id}/unpublish：下线（status=unpublished），对外调用立即失效。
+- API Key 管理：
+  - POST /agents/{id}/keys：创建 key（name, expires_at），响应里仅此一次返回完整明文 key，提示用户保存。
+  - GET /agents/{id}/keys：列出（key_prefix/name/enabled/过期/调用次数/最后使用时间，不含明文）。
+  - PATCH/DELETE /agents/{id}/keys/{keyId}：启用/禁用（PATCH enabled）、删除（DELETE 或 revoke）。
+- 角色：agents 资源读写，member 可创建/编辑自己的业务、admin 全部；viewer 只读（写操作 403）。可沿用现有业务资源角色规则。
+
+## 三、对外调用端点（无需平台登录，API Key 鉴权，面向公网）
+- POST /api/v1/external/agents/{agentId}/invoke（路径可按现有风格调整，但请明确给出最终路径）
+  - 鉴权：通过请求头，如 Authorization: Bearer sk-agent-... 或 X-Api-Key（二选一并说明）。服务端取原文→sha256→比对 agent_api_keys.key_hash。
+  - 校验顺序与错误：key 缺失/无效 → 401；key 被禁用/已过期 → 401（或 403，统一即可并说明）；Agent 不存在或非 published → 404/403（未发布不可调用）。
+  - 入参：JSON body，作为 workflow 的初始输入（顶层变量）。按 agent.config.input_schema 做基本校验，缺参/类型不符返回 400 且说明字段。
+  - 执行：运行绑定 workflow（published_version 对应的图，或当前 workflow，按发布时锁定的版本执行更稳妥，请说明策略）。
+    - 默认同步：等待执行结束返回 {code,msg,data:{agent_id,run_id,status,output,tokens?}}；工作流执行失败返回 200 但 status=failed 或 502/200（统一并说明）。
+    - 若 config 设置异步：立即返回 run_id，提供凭 key 查询结果的接口，如 GET /api/v1/external/runs/{runId}（同一 key 鉴权，且只能查本 key 发起的 run）。可作为可选项，优先实现同步。
+  - 成功调用后：call_count+1、last_used_at；写一条审计（resource_type=agent、action=agent.external_invoke、actor 用 key 标识/ created_by，不含敏感输入里的密钥）。
+  - 安全：对外端点不得信任平台 cookie；加基本的请求体大小限制；错误信息不泄露内部堆栈/master key。超时要有限制（避免长时间挂住）。
+
+## 四、前端 /agents 页面
+1. Agent 列表：名称、绑定工作流、状态徽标(草稿/已发布/已下线)、key 数量；新建/编辑。
+2. Agent 详情/编辑：选择绑定 workflow（从现有 workflows 下拉）、描述、入参定义(input_schema 简单编辑)、发布/下线按钮；显示发布版本与发布时间。
+3. API Key 管理区：创建后弹框一次性展示明文 key（明确"仅显示一次，请妥善保存"）、列表展示前缀/状态/过期/调用次数/最后使用、禁用/删除。
+4. 给出"对外调用示例"（最终 invoke URL + 鉴权头 + body 示例），可直接复制（curl 示例）。
+5. 导航加入「Agent 发布」入口；viewer 只读、写按钮隐藏，与后端 403 一致。dark 主题，风格与 /monitor /audit 一致。
+
+## 五、硬性验收（逐项自测并贴实测结果，未测不得写通过）
+1. 创建 Agent 绑定一个有效 workflow → publish；用返回的 key 调外部 invoke，传入参数，正确返回 workflow 输出。
+2. key 错误/缺失 → 401；key 禁用或过期 → 拒绝；Agent 未发布/已下线 → 调用失败(404/403)。
+3. 入参缺失/非法（按 input_schema）→ 400 且指出字段。
+4. 重新发布/下线生效；下线后原 key 调用立即失败；删除 key 后该 key 失效。
+5. call_count / last_used_at 正确；审计有 external_invoke 记录；平台未登录不能访问 /agents 管理接口(401)，viewer 写操作 403。
+6. key 明文仅创建时返回一次，库中只有 hash；master key、内部堆栈不泄露。
+7. 迁移幂等，重复执行不报错。
+
+如真实 LiteLLM 网关当前离线导致 workflow 无法真实跑出 LLM 结果，可用纯计算/工具节点的 workflow（不依赖 LLM）完成对外 invoke 的真实验证；请明确说明用的是哪种 workflow，以及哪些项实测/未测。
+
+完成后说明：新增/修改文件、最终对外 invoke 路径与鉴权头、发布版本锁定策略、同步/异步策略，以及上述验收实测情况。

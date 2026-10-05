@@ -54,6 +54,15 @@ export const AUDIT = {
   SKILL_UPDATE: "skill.update",
   SKILL_DELETE: "skill.delete",
   GATEWAY_CONFIG_UPDATE: "gateway.config_update",
+  AGENT_CREATE: "agent.create",
+  AGENT_UPDATE: "agent.update",
+  AGENT_DELETE: "agent.delete",
+  AGENT_PUBLISH: "agent.publish",
+  AGENT_UNPUBLISH: "agent.unpublish",
+  AGENT_KEY_CREATE: "agent.key_create",
+  AGENT_KEY_UPDATE: "agent.key_update",
+  AGENT_KEY_DELETE: "agent.key_delete",
+  AGENT_EXTERNAL_INVOKE: "agent.external_invoke",
   PERMISSION_DENIED: "permission.denied",
 } as const;
 

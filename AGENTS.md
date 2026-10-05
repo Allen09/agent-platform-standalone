@@ -72,6 +72,9 @@ src/
 │   ├── monitor/                  # === 成本监控模块 (admin) ===
 │   │   └── page.tsx              # 成本报表仪表盘（recharts）
 │   │
+│   ├── agents/                   # === Agent 发布模块 ===
+│   │   └── page.tsx              # Agent 列表/新建/编辑/发布/下线/API Key 管理/调用示例
+│   │
 │   ├── login/                    # === 登录页 ===
 │   │   └── page.tsx
 │   │
@@ -117,6 +120,21 @@ src/
 │       └── internal/
 │           └── audit-denied/route.ts # POST middleware 403 审计重写落库
 │
+│       └── agents/               # Agent 发布内部 API（登录态+RBAC）
+│           ├── route.ts          # GET 列表 + POST 创建
+│           └── [id]/
+│               ├── route.ts      # GET 详情 + PATCH 更新
+│               ├── publish/route.ts   # POST 发布
+│               ├── unpublish/route.ts # POST 下线
+│               └── keys/
+│                   ├── route.ts          # GET 列表 + POST 创建（明文仅一次）
+│                   └── [keyId]/route.ts  # PATCH 启用/禁用 + DELETE 吊销
+│
+│       └── external/             # 对外公开调用 API（API Key 鉴权，不信任 cookie）
+│           └── agents/
+│               └── [agentId]/
+│                   └── invoke/route.ts   # POST 对外调用（执行绑定工作流）
+│
 │   ├── middleware.ts              # 全局中间件（登录态+RBAC+页面重定向）
 │
 ├── components/
@@ -132,6 +150,7 @@ src/
 │   ├── audit.ts                  # 审计核心（audit_logs 表/脱敏/recordAudit 统一写入）
 │   ├── litellm.ts                # LiteLLM 网关接入（getBaseUrl 读 app_settings，env 兜底）
 │   ├── litellm-admin.ts          # LiteLLM 管理 API 封装（adminFetch/缓存/离线降级/范围解析）
+│   ├── agents.ts                 # Agent 发布核心（agents/agent_api_keys 表、API Key 生成与 sha256 哈希、对外鉴权、版本图解析）
 │   └── utils.ts                  # 通用工具函数 (cn 等)
 │
 └── hooks/                        # 自定义 Hooks
@@ -197,6 +216,15 @@ src/
 - **前端** (`/monitor`): recharts 仪表盘（数据源状态徽章、范围选择器、概览卡片、趋势图、模型分布、预算表、明细分页）
 - **缓存策略**: 进程级 30s TTL，避免网关高频轮询
 
+### 8. Agent 发布 / 对外 API (Agent Publish)
+- **数据表**: `agents`（meta/config/状态/发布版本）+ `agent_api_keys`（仅存 sha256 哈希 + 前缀，明文不落库）
+- **状态机**: draft（草稿）→ published（已发布）→ unpublished（已下线）
+- **发布版本锁定**: 发布时可选指定版本号；未指定则优先档案已锁定版本 > 工作流当前版本；执行时按发布锁定版本取 `workflow_versions.graph_json`，取不到回退当前图（`resolveWorkflowGraph`）
+- **权限**: admin 全部；member 仅能管理自己创建的（`canManageAgent`）；viewer 只读（写操作 middleware 拦截 403）；已发布 Agent 创建 API Key 需 `member+`
+- **对外端点** (`/api/v1/external/agents/{id}/invoke`, 公开): 仅用 `Authorization: Bearer sk-agent-xxx` 或 `X-Api-Key` 鉴权，**不信任平台 cookie**；校验 key（enabled+未过期）→ agent 存在且 published → 2MB body 限制 → input_schema 校验 → 执行同步工作流（默认超时 90s）→ 成功后 `call_count+1`/`last_used_at`；失败语义：无/无效/禁用/过期 key→401，agent 缺失或未发布→404，参数错误→400，超时→500；整个调用链路入审计
+- **密钥安全**: 明文仅创建响应返回一次，前端给出立即保存提示；key_hash 用 sha256 存储，索引查询
+- **前端** (`/agents`): 列表（状态筛选/搜索/Key 数）、新建/编辑弹窗（input_schema JSON 编辑）、详情弹窗（发布/下线、调用示例 curl、API Key 创建/启停/吊销、调用次数）
+
 ## API 规范
 
 ### 统一响应格式
@@ -243,6 +271,17 @@ interface PaginatedResponse<T> {
 | GET | `/api/v1/monitor/spend-logs` | 花费明细（admin） |
 | GET | `/api/v1/monitor/keys` | 虚拟密钥预算/超支（admin） |
 | GET | `/api/v1/monitor/models` | 按模型汇总（admin） |
+| GET | `/api/v1/agents` | Agent 列表（分页+状态+搜索） |
+| POST | `/api/v1/agents` | 新建 Agent |
+| GET | `/api/v1/agents/:id` | Agent 详情（含 keys） |
+| PATCH | `/api/v1/agents/:id` | 更新 Agent（名称/描述/工作流/config） |
+| POST | `/api/v1/agents/:id/publish` | 发布 Agent |
+| POST | `/api/v1/agents/:id/unpublish` | 下线 Agent |
+| GET | `/api/v1/agents/:id/keys` | 列出 API Key（不含明文） |
+| POST | `/api/v1/agents/:id/keys` | 创建 API Key（明文仅此一次） |
+| PATCH | `/api/v1/agents/:id/keys/:keyId` | 启用/禁用 Key |
+| DELETE | `/api/v1/agents/:id/keys/:keyId` | 吊销 Key |
+| POST | `/api/v1/external/agents/:agentId/invoke` | 对外调用（API Key 鉴权，公开） |
 
 ## 构建与运行
 

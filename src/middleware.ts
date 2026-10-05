@@ -8,6 +8,8 @@ const PUBLIC_APIS = [
   "/api/v1/auth/login",
   "/api/v1/auth/logout",
   "/api/v1/gateway/health",
+  // 对外 Agent 调用端点：使用独立 API Key 鉴权（不信任平台 cookie）
+  "/api/v1/external",
 ];
 
 // 内部审计落库路由（Edge middleware 无法直接写库，通过 rewrite 到该路由完成 403 审计）

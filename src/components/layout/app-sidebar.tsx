@@ -15,6 +15,7 @@ import {
   Building2,
   ScrollText,
   TrendingUp,
+  Rocket,
   LogOut,
 } from 'lucide-react';
 import {
@@ -52,6 +53,7 @@ const navItems: Array<{ title: string; items: NavItem[] }> = [
       { label: '技能管理', href: '/skills', icon: Sparkles },
       { label: '工具管理', href: '/tools', icon: Wrench },
       { label: 'Workflow', href: '/workflow', icon: Workflow },
+      { label: 'Agent 发布', href: '/agents', icon: Rocket },
       { label: '对话界面', href: '/chat', icon: MessageSquare },
     ],
   },
