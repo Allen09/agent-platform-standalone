@@ -43,10 +43,21 @@ function getAuthSecret(): string {
 }
 
 // ============ 密码哈希 ============
+// 说明：salt 以 16 字节随机值生成，转成 32-hex 字符存库；
+// 计算时统一将 hex salt 解析为底层字节（Buffer.from(salt, 'hex')）再传给 scrypt，
+// 而非把 hex 字符串当 UTF-8 文本，保证与外部生成/校验工具（dkLen=32）完全一致。
+function scryptSalt(salt: string): Buffer {
+  return Buffer.from(salt, "hex");
+}
+
 export function hashPassword(password: string): { hash: string; salt: string } {
   const salt = crypto.randomBytes(SALT_LEN).toString("hex");
   const hash = crypto
-    .scryptSync(password, salt, SCRYPT_KEYLEN, { N: 16384, r: 8, p: 1 })
+    .scryptSync(password, scryptSalt(salt), SCRYPT_KEYLEN, {
+      N: 16384,
+      r: 8,
+      p: 1,
+    })
     .toString("hex");
   return { hash, salt };
 }
@@ -58,9 +69,17 @@ export function verifyPassword(
 ): boolean {
   try {
     const candidate = crypto
-      .scryptSync(password, salt, SCRYPT_KEYLEN, { N: 16384, r: 8, p: 1 })
+      .scryptSync(password, scryptSalt(salt), SCRYPT_KEYLEN, {
+        N: 16384,
+        r: 8,
+        p: 1,
+      })
       .toString("hex");
-    return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(hash));
+    const a = Buffer.from(candidate, "hex");
+    const b = Buffer.from(hash, "hex");
+    // 长度不同直接判 false，长度相同才用 timingSafeEqual
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
   } catch {
     return false;
   }
