@@ -1,0 +1,78 @@
+进入 Phase 4 第1批：技能市场 + 工具市场。TypeScript/Next.js，统一 PostgreSQL。复用已有：skills(6条,status draft/published)、mcp_tools(6条,visibility ui_only/model_visible,connection_id)、mcp_connections(5)；鉴权 admin/member/viewer(401/403)、审计(audit)、统一返回 {code,msg,data}。
+
+目标：把"我个人/本团队的技能、工具"发布到市场，其他用户能浏览、搜索、一键安装到自己的空间并使用；形成"发布→发现→安装→使用→卸载"闭环。请给出最终采用的表与接口方案。
+
+## 一、数据模型（public，幂等，沿用 ensureSchema 迁移风格）
+建议用统一的市场登记 + 安装记录两张表（更利于本批与后续 Workflow 模板复用；如你有更贴合现有表的方案，可调整但需说明）：
+
+1. marketplace_items（市场条目，一次发布一条）：
+   - id text PK
+   - kind text NOT NULL            （'skill' / 'mcp_tool'，为后续 'workflow_template' 预留）
+   - source_id text NOT NULL       （指向 skills.id 或 mcp_tools.id）
+   - name text；description text
+   - category text；tags jsonb
+   - icon text（可空）
+   - publisher_id text；publisher_name text
+   - version text
+   - payload_snapshot jsonb        （发布时的内容快照：技能的 content/references/scripts/assets 等；或工具的 input_schema/source_service/connection 必要信息。用于无依赖安装）
+   - install_count integer NOT NULL DEFAULT 0
+   - status text NOT NULL DEFAULT 'listed'   （listed / delisted）
+   - created_at, updated_at, delisted_at timestamptz
+   约束：同一 kind+source_id 同时只允许一条 listed（可用部分唯一索引，或发布时先 delist 旧的再插入，避免重复登记）。
+   索引：kind、category、status、tags 的 GIN、name/description 搜索（pg_trgm 或 ILIKE 均可）。
+2. marketplace_installs（谁安装了什么）：
+   - id text PK
+   - item_id text NOT NULL（外键 marketplace_items.id ON DELETE CASCADE）
+   - installer_id text NOT NULL
+   - installed_kind text；installed_resource_id text   （安装后在自己空间生成的 skills.id 或 mcp_tools.id / mcp_connections.id）
+   - status text NOT NULL DEFAULT 'installed'          （installed / uninstalled）
+   - created_at, uninstalled_at timestamptz
+   部分唯一索引：(item_id, installer_id) where status='installed'，防止同一用户重复安装同一市场条目。
+
+## 二、发布 / 撤销发布（登录态）
+- POST /api/v1/marketplace/publish：body {kind, source_id, category, tags, icon?}
+  - kind=skill：校验 skills.id 存在且 status='published'（若仍是 draft，应要求先发布技能，或返回明确错误）。读取技能内容生成 payload_snapshot（content/references/scripts/assets/description/version）。
+  - kind=mcp_tool：校验 mcp_tools.id 存在；快照包含 name/description/input_schema/source_service 及重建调用所需的 connection 信息（注意：连接里的密钥等敏感信息不得进快照、不得对其他用户泄露；如需用户安装时自己填凭证/自己建连接，按此设计）。
+  - 记录 publisher。重复发布同一来源：更新已有 listed 条目（覆盖快照与元数据）而不是新建第二条。
+- POST /api/v1/marketplace/items/{id}/delist：仅发布者本人或 admin 可撤销；status=delisted。已安装用户不受影响（本地副本保留），但新用户看不到、不能安装。
+- 权限：发布/撤销需 member 及以上；viewer → 403。
+
+## 三、浏览 / 搜索 / 详情（登录即可读）
+- GET /api/v1/marketplace/items：只返回 status=listed。
+  - 查询参数：kind（skill/mcp_tool，可空=全部）、category、q（名称/描述模糊）、tag、sort（install_count 或 created_at）、分页 page/page_size。
+  - 列表项不返回 payload_snapshot 全量、不返回任何密钥；返回 id/kind/name/description/category/tags/icon/publisher_name/version/install_count/created_at，以及当前登录用户是否已安装（installed:boolean）。
+- GET /api/v1/marketplace/items/{id}：详情，含 payload 的非敏感元信息（如技能的说明/参数、工具的 input_schema），以及 install_count、当前用户 installed 状态；密钥类字段一律不返回。
+
+## 四、安装 / 卸载（登录态，member 及以上可写）
+- POST /api/v1/marketplace/items/{id}/install：
+  - 条目必须 listed；同一用户未安装过（否则返回已安装/幂等成功，不重复创建）。
+  - kind=skill：在 skills 表为当前用户创建一份本地副本（新 id；名称/描述/category/tags/content/references/scripts/assets 从 payload_snapshot 复制；可加来源标记，如来源市场条目 id 存在 tags 或单独列；status 默认 draft 或按平台惯例）。返回新 skill id。
+  - kind=mcp_tool：在安装者空间生成可调用工具。若该工具依赖某个需要凭证的 MCP connection，而快照不能携带他人密钥：为安装者创建/复用一个 mcp_connections（状态可能 pending，需用户补 URL/命令或鉴权），并生成对应 mcp_tools 记录；返回工具 id 及"可能需要完成连接配置"的提示。请明确说明无凭证工具与有凭证工具分别如何安装。
+  - install_count+1；写 marketplace_installs；审计 marketplace.install（不含敏感信息）。
+- POST /api/v1/marketplace/installs/{installId}/uninstall（或 /api/v1/marketplace/items/{id}/uninstall）：
+  - 仅安装者本人或 admin；把本地生成的资源按安全方式处理（技能本地副本可删除；工具/连接的删除要避免影响其他人，仅删当前用户自己安装产生的记录）。
+  - 更新 marketplace_installs.status=uninstalled；install_count-1；审计 marketplace.uninstall。允许之后重新安装。
+- viewer 安装/卸载 → 403；未登录 → 401。
+
+## 五、前端
+1. 市场页 /marketplace（本批先承载技能+工具两类）：
+   - 顶部 tab/筛选：全部 / 技能 / 工具；分类、标签、关键词搜索；排序（最热/最新）；分页或滚动加载。
+   - 卡片网格：图标、名称、类型徽标、简介、发布者、版本、安装量；按钮"安装"/"已安装·打开"/"卸载"。
+   - 详情（弹层或页面）：完整说明、参数/输入 schema、版本、发布者、安装量；安装/卸载按钮；技能安装后可跳到 /skills，工具安装后跳到对应 MCP/工具页。
+   - 发布入口：在 /skills、MCP 工具管理的条目上提供"发布到市场"；或市场页"发布"按钮选择来源（列出我有权发布的技能/工具）。viewer 隐藏写操作，与后端 403 一致。
+   - 需要补连接配置的工具，安装后给出明确引导。
+2. 侧边栏加入「市场」入口。dark 主题，风格与 /agents /monitor 一致。
+
+## 六、硬性验收（逐项真实自测并贴结果，未测不得写通过）
+1. 用 admin/member 各发布一个技能到市场；市场列表能看到，搜索（按名称/分类/标签）能命中，install_count 正确。
+2. 另一个用户（如 member/viewer 切换）浏览并一键安装技能 → 自己 skills 中出现独立副本，内容一致，且与源技能是不同 id；修改本地副本不影响市场源条目。
+3. 重复安装同一条目被拦截或幂等（不产生第二条）；卸载后本地副本移除、install_count-1、可重新安装。
+4. 工具安装全流程：验证无凭证工具可直接安装可用；需要凭证/连接的工具安装后被引导完成配置，且安装者拿不到发布者的密钥。
+5. 权限：viewer 能浏览但发布/安装/卸载 403；未登录 401；只有发布者本人或 admin 能 delist。
+6. 撤销发布后列表不可见、不能新安装，已安装用户本地副本仍可用。
+7. 全链路敏感检查：市场列表/详情/快照/审计中不出现连接密码、api key、master key、AUTH_SECRET 等明文。
+8. 迁移幂等，重复执行不报错；不破坏现有 skills/mcp_tools/mcp_connections 数据与已有功能。
+
+如某些工具因依赖外部 MCP 服务离线而无法真实调用，可在"安装生成记录"层面完成验证并说明；技能市场（内容型，不依赖外部服务）要求完整真实验证安装出的副本可被查看/使用。
+
+完成后说明：最终表结构、发布与安装（含工具连接/凭证）方案、新增/修改的文件与页面路由，以及上述验收的实测情况。

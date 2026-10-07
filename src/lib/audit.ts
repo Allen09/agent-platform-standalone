@@ -63,6 +63,10 @@ export const AUDIT = {
   AGENT_KEY_UPDATE: "agent.key_update",
   AGENT_KEY_DELETE: "agent.key_delete",
   AGENT_EXTERNAL_INVOKE: "agent.external_invoke",
+  MARKETPLACE_PUBLISH: "marketplace.publish",
+  MARKETPLACE_DELIST: "marketplace.delist",
+  MARKETPLACE_INSTALL: "marketplace.install",
+  MARKETPLACE_UNINSTALL: "marketplace.uninstall",
   PERMISSION_DENIED: "permission.denied",
 } as const;
 
