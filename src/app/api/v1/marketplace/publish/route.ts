@@ -7,6 +7,7 @@ import {
   genMarketId,
   type MarketKind,
 } from "@/lib/marketplace";
+import { validateGraph } from "@/app/api/v1/workflows/engine";
 
 class ApiError extends Error {
   status: number;
@@ -117,6 +118,69 @@ async function buildToolSnapshot(
   return { snapshot, name: t.name, category: t.source_service || "tool", version: "1.0.0" };
 }
 
+const SENSITIVE_KEYS = /(api|api_?key|secret|master|token|password|passwd|auth|credential|private)/i;
+
+/** 递归消除对象中的敏感字段，避免密钥 / master key 进入模板快照 */
+function sanitizeGraph(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((v) => sanitizeGraph(v));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_KEYS.test(k)) continue; // 跳过敏感键（如 api_key / masterKey）
+      out[k] = sanitizeGraph(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+interface WorkflowRow {
+  id: string;
+  name: string;
+  description: string;
+  graph_json: Record<string, unknown>;
+  current_version: string;
+  owner_id: string;
+}
+
+/** 读取工作流并校验；生成不携带任何密钥/凭证、仅含图结构与配置的快照（发布时版本锁定） */
+async function buildWorkflowTemplateSnapshot(
+  sourceId: string,
+): Promise<{ snapshot: Record<string, unknown>; name: string; category: string; version: string }> {
+  const res = await queryDb(
+    `SELECT id, name, description, graph_json, current_version, owner_id FROM workflows WHERE id = $1`,
+    [sourceId],
+  );
+  if (res.rowCount === 0) throw new ApiError("工作流不存在", 404);
+  const w = res.rows[0] as WorkflowRow;
+
+  const rawGraph = (w.graph_json || {}) as { nodes?: Array<{ id: string; type: string }>; edges?: unknown[] };
+  if (!Array.isArray(rawGraph.nodes) || !Array.isArray(rawGraph.edges)) {
+    throw new ApiError("该工作流尚未定义图结构，无法发布为模板", 400);
+  }
+  const errors = validateGraph(rawGraph as Parameters<typeof validateGraph>[0]);
+  if (errors.length > 0) {
+    throw new ApiError(`该工作流图不完整，无法发布为模板：${errors.join("；")}`, 400);
+  }
+
+  const graph = sanitizeGraph(rawGraph) as typeof rawGraph;
+  const nodes = graph.nodes ?? [];
+  const nodeTypes = Array.from(new Set(nodes.map((n) => n.type)));
+  const startNode = nodes.find((n) => n.type === "start");
+  const inputVars = ((startNode as { data?: { input_vars?: unknown } } | undefined)?.data?.input_vars) || [];
+
+  const publishVersion = w.current_version || "1";
+  const snapshot: Record<string, unknown> = {
+    graph_json: graph,
+    input_vars: inputVars, // 模板入口参数
+    description: w.description || "",
+    publish_version: publishVersion, // 发布时的版本标识（锁定用）
+    node_count: nodes.length,
+    node_types: nodeTypes, // 节点类型概览（不含图全量以外的敏感信息）
+  };
+  return { snapshot, name: w.name, category: "workflow", version: publishVersion };
+}
+
 // POST /api/v1/marketplace/publish — 发布到市场（member+）
 export async function POST(request: Request) {
   try {
@@ -132,8 +196,8 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => ({}));
     const kind = body.kind as MarketKind;
     const sourceId = body.source_id as string;
-    if (kind !== "skill" && kind !== "mcp_tool") {
-      return NextResponse.json({ code: 1, msg: "kind 仅支持 skill / mcp_tool", data: null }, { status: 400 });
+    if (kind !== "skill" && kind !== "mcp_tool" && kind !== "workflow_template") {
+      return NextResponse.json({ code: 1, msg: "kind 仅支持 skill / mcp_tool / workflow_template", data: null }, { status: 400 });
     }
     if (!sourceId) {
       return NextResponse.json({ code: 1, msg: "source_id 不能为空", data: null }, { status: 400 });
@@ -154,6 +218,13 @@ export async function POST(request: Request) {
       name = s.name;
       resolvedCategory = category || s.category;
       resolvedTags = tags.length ? tags : s.tags;
+      version = s.version;
+    } else if (kind === "workflow_template") {
+      const s = await buildWorkflowTemplateSnapshot(String(sourceId));
+      snapshot = s.snapshot;
+      name = s.name;
+      resolvedCategory = category || s.category;
+      resolvedTags = tags;
       version = s.version;
     } else {
       const t = await buildToolSnapshot(String(sourceId));

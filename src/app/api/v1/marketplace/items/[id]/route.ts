@@ -29,6 +29,7 @@ export async function GET(request: Request, ctx: { params: Promise<{ id: string 
       return NextResponse.json({ code: 404, msg: "市场条目不存在", data: null }, { status: 404 });
     }
     const r = res.rows[0] as Record<string, unknown>;
+    // 已撤销发布的条目：仅当当前用户安装/使用过才允许查看（便于维护自己的已安装内容）
     if (r.status !== "listed" && !r.installed) {
       return NextResponse.json({ code: 404, msg: "该条目已撤销发布", data: null }, { status: 404 });
     }
@@ -48,6 +49,19 @@ export async function GET(request: Request, ctx: { params: Promise<{ id: string 
         version: snapshot.version,
         // 内容型技能：提供说明预览，安装到本地后可见完整内容
         content_preview: typeof snapshot.content === "string" ? snapshot.content.slice(0, 500) : "",
+      };
+    } else if (r.kind === "workflow_template") {
+      // 模板：仅展示概览（节点类型/个数、入口变量、版本），绝不返回全量图
+      detail = {
+        name: snapshot.name,
+        description: snapshot.description,
+        node_count: (snapshot.node_count as number) ?? 0,
+        node_types: (snapshot.node_types as string[]) ?? [],
+        input_vars: (snapshot.input_vars as unknown[]) ?? [],
+        publish_version: (snapshot.publish_version as string) ?? rn.version,
+        source_version: (snapshot.publish_version as string) ?? "",
+        // 供前端提示"图结构已锁定为发布时快照，实例图与之完全一致"
+        snapshot_locked: true,
       };
     } else {
       const t = snapshot as Record<string, unknown>;
@@ -83,6 +97,7 @@ export async function GET(request: Request, ctx: { params: Promise<{ id: string 
         created_at: rn.created_at ? new Date(rn.created_at as string).toISOString() : "",
         detail,
         installed: Boolean(rn.installed),
+        used: Boolean(rn.installed),
         install_id: rn.install_id as string | null,
         installed_resource_id: rn.installed_resource_id as string | null,
       },

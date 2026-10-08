@@ -31,23 +31,25 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
     const kind = item.kind as string;
     const snapshot = (item.payload_snapshot as Record<string, unknown>) || {};
 
-    // 幂等：已安装直接返回（不重复创建）
-    const installedRes = await queryDb(
-      `SELECT id, installed_resource_id, installed_kind FROM marketplace_installs WHERE item_id = $1 AND installer_id = $2 AND status = 'installed'`,
-      [id, user.id],
-    );
-    if (installedRes.rowCount > 0) {
-      const existing = installedRes.rows[0] as Record<string, unknown>;
-      return NextResponse.json({
-        code: 0,
-        msg: "已安装",
-        data: {
-          idempotent: true,
-          install_id: existing.id as string,
-          resource_id: existing.installed_resource_id as string | null,
-          installed_kind: existing.installed_kind as string,
-        },
-      });
+    // 幂等：技能/工具已安装直接返回（不重复创建）。workflow_template 允许多次实例化，不做幂等拦截
+    if (kind !== "workflow_template") {
+      const installedRes = await queryDb(
+        `SELECT id, installed_resource_id, installed_kind FROM marketplace_installs WHERE item_id = $1 AND installer_id = $2 AND status = 'installed'`,
+        [id, user.id],
+      );
+      if (installedRes.rowCount > 0) {
+        const existing = installedRes.rows[0] as Record<string, unknown>;
+        return NextResponse.json({
+          code: 0,
+          msg: "已安装",
+          data: {
+            idempotent: true,
+            install_id: existing.id as string,
+            resource_id: existing.installed_resource_id as string | null,
+            installed_kind: existing.installed_kind as string,
+          },
+        });
+      }
     }
 
     // ---- 技能安装：在本地创建独立副本（与源技能不同 id，内容一致）----
@@ -193,6 +195,67 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
           requires_credential: requiresCredential,
           credential_hint: connErr || undefined,
           goto: "/tools",
+        },
+      });
+    }
+
+    // ---- 工作流模板实例化：为自己创建一份独立可编辑的工作流副本（允许多次实例化）----
+    if (kind === "workflow_template") {
+      const graph = snapshot.graph_json;
+      if (!graph || typeof graph !== "object") {
+        return NextResponse.json({ code: 1, msg: "模板数据异常：缺少图快照", data: null }, { status: 400 });
+      }
+
+      const newWfId = `wf-${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36).slice(-4)}`;
+      const tplName = (snapshot.name as string) || (item.name as string);
+      const newName = `${tplName} 的副本`;
+      // 兼容性：确保 owner_id / status 列存在（旧库可能缺失）
+      await queryDb(
+        `ALTER TABLE workflows ADD COLUMN IF NOT EXISTS owner_id TEXT,
+                                      ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'draft'`,
+      );
+      await queryDb(
+        `INSERT INTO workflows (id, name, description, graph_json, owner_id, status, current_version)
+         VALUES ($1,$2,$3,$4::jsonb,$5,'draft',NULL)`,
+        [
+          newWfId,
+          newName,
+          (snapshot.description as string) || "",
+          JSON.stringify(graph),
+          user.id,
+        ],
+      );
+
+      const installId = `inst-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
+      await queryDb(
+        `INSERT INTO marketplace_installs (id, item_id, installer_id, installer_name, installed_kind, installed_resource_id, status)
+         VALUES ($1,$2,$3,$4,'workflow_template',$5,'installed')`,
+        [installId, id, user.id, user.display_name || user.email, newWfId],
+      );
+      await queryDb(`UPDATE marketplace_items SET install_count = install_count + 1, updated_at = now() WHERE id = $1`, [id]);
+
+      await recordAudit({
+        action: AUDIT.MARKETPLACE_INSTALL,
+        actor: { id: user.id, email: user.email, role: user.role },
+        request,
+        resourceType: "marketplace_item",
+        resourceId: id,
+        result: "success",
+        detail: { kind, item_name: item.name, install_id: installId, workflow_id: newWfId, source_workflow: item.source_id },
+      });
+
+      return NextResponse.json({
+        code: 0,
+        msg: "模板实例化成功，已为你创建工作流副本",
+        data: {
+          install_id: installId,
+          resource_id: newWfId,
+          workflow_id: newWfId,
+          kind,
+          resource: "workflow_template",
+          name: newName,
+          node_count: (snapshot.node_count as number) || 0,
+          goto: `/workflows?id=${newWfId}`,
         },
       });
     }

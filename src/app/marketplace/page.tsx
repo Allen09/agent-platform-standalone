@@ -49,7 +49,7 @@ import {
 
 interface MarketItem {
   id: string;
-  kind: "skill" | "mcp_tool";
+  kind: "skill" | "mcp_tool" | "workflow_template";
   source_id: string;
   name: string;
   description: string;
@@ -61,6 +61,9 @@ interface MarketItem {
   install_count: number;
   created_at: string;
   installed: boolean;
+  used?: boolean;
+  node_count?: number;
+  node_types?: string[];
 }
 
 interface ItemDetail extends MarketItem {
@@ -80,18 +83,24 @@ interface ItemDetail extends MarketItem {
     input_schema?: Array<{ name: string; type: string; required?: boolean; description?: string }>;
     requires_credential?: boolean;
     transport?: string;
+    // workflow_template 概览（不返回全量图）
+    node_count?: number;
+    node_types?: string[];
+    input_vars?: Array<{ name: string; type?: string; required?: boolean }>;
+    publish_version?: string;
+    snapshot_locked?: boolean;
   };
 }
 
 interface SourceOption {
-  type: "skill" | "mcp_tool";
+  type: "skill" | "mcp_tool" | "workflow_template";
   id: string;
   name: string;
   category: string;
 }
 
-const KIND_LABEL: Record<string, string> = { skill: "技能", mcp_tool: "工具" };
-const KIND_ICON: Record<string, typeof Sparkles> = { skill: Sparkles, mcp_tool: Cpu };
+const KIND_LABEL: Record<string, string> = { skill: "技能", mcp_tool: "工具", workflow_template: "工作流模板" };
+const KIND_ICON: Record<string, typeof Sparkles> = { skill: Sparkles, mcp_tool: Cpu, workflow_template: Box };
 
 function fmtCount(n: number) {
   if (n >= 10000) return (n / 10000).toFixed(1) + "w";
@@ -115,7 +124,7 @@ export default function MarketplacePage() {
   const [busy, setBusy] = useState(false);
 
   const [publishOpen, setPublishOpen] = useState(false);
-  const [srcKind, setSrcKind] = useState<"skill" | "mcp_tool">("skill");
+  const [srcKind, setSrcKind] = useState<"skill" | "mcp_tool" | "workflow_template">("skill");
   const [srcId, setSrcId] = useState<string>("");
   const [srcCategory, setSrcCategory] = useState<string>("");
   const [sources, setSources] = useState<SourceOption[]>([]);
@@ -165,6 +174,22 @@ export default function MarketplacePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadList]);
 
+  // 支持从 /workflows「发布为模板」入口跳转：?kind=workflow_template&publish=1
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const k = params.get("kind");
+    const wantPublish = params.get("publish") === "1";
+    if (k && ["skill", "mcp_tool", "workflow_template"].includes(k)) {
+      setKind(k);
+      if (wantPublish) {
+        setSrcKind(k as "skill" | "mcp_tool" | "workflow_template");
+        setPublishOpen(true);
+        loadSources(k as "skill" | "mcp_tool" | "workflow_template");
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const canWrite = role === "admin" || role === "member";
 
   const openDetail = async (id: string) => {
@@ -183,13 +208,18 @@ export default function MarketplacePage() {
     }
   };
 
-  const doInstall = async (id: string) => {
+  const doInstall = async (id: string, opts?: { fromCard?: boolean }) => {
     setBusy(true);
     setErrMsg("");
     try {
       const r = await fetch(`/api/v1/marketplace/items/${id}/install`, { method: "POST" });
       const j = await r.json();
       if (j.code === 0) {
+        // 工作流模板：实例化后直接跳转到画布；其余安装后刷新列表
+        if (j.data?.goto) {
+          location.href = j.data.goto;
+          return;
+        }
         setDetail(null);
         setDetailOpen(false);
         await loadList();
@@ -197,7 +227,8 @@ export default function MarketplacePage() {
         setErrMsg(j.msg || "安装失败");
       }
     } finally {
-      setBusy(false);
+      if (!opts?.fromCard) setBusy(false);
+      else setBusy(false);
     }
   };
 
@@ -247,7 +278,7 @@ export default function MarketplacePage() {
     await loadSources("skill");
   };
 
-  const loadSources = async (k: "skill" | "mcp_tool") => {
+  const loadSources = async (k: "skill" | "mcp_tool" | "workflow_template") => {
     setSources([]);
     try {
       if (k === "skill") {
@@ -264,7 +295,7 @@ export default function MarketplacePage() {
             })),
           );
         }
-      } else {
+      } else if (k === "mcp_tool") {
         const r = await fetch("/api/v1/mcp/tools");
         const j = await r.json();
         if (j.code === 0) {
@@ -275,6 +306,21 @@ export default function MarketplacePage() {
               id: t.id,
               name: t.name,
               category: t.source_service || "",
+            })),
+          );
+        }
+      } else {
+        // workflow_template：列出当前用户可发布的工作流
+        const r = await fetch("/api/v1/workflows?page_size=100");
+        const j = await r.json();
+        if (j.code === 0) {
+          const list = Array.isArray(j.data.list) ? j.data.list : Array.isArray(j.data) ? j.data : [];
+          setSources(
+            list.map((w: { id: string; name: string; description?: string }) => ({
+              type: "workflow_template" as const,
+              id: w.id,
+              name: w.name || "未命名工作流",
+              category: "",
             })),
           );
         }
@@ -318,8 +364,8 @@ export default function MarketplacePage() {
             <Store className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-100">技能 &amp; 工具市场</h1>
-            <p className="text-sm text-slate-400">发布、发现并一键安装技能与工具到自己的工作空间</p>
+            <h1 className="text-2xl font-semibold tracking-tight text-slate-100">技能 · 工具 · 模板市场</h1>
+            <p className="text-sm text-slate-400">发布、发现并一键安装技能、工具与工作流模板到自己的工作空间</p>
           </div>
         </div>
         {canWrite && (
@@ -374,6 +420,7 @@ export default function MarketplacePage() {
               <TabsTrigger value="all"><Grid3X3 className="mr-1.5 h-4 w-4" />全部</TabsTrigger>
               <TabsTrigger value="skill"><Sparkles className="mr-1.5 h-4 w-4" />技能</TabsTrigger>
               <TabsTrigger value="mcp_tool"><Cpu className="mr-1.5 h-4 w-4" />工具</TabsTrigger>
+              <TabsTrigger value="workflow_template"><Box className="mr-1.5 h-4 w-4" />工作流模板</TabsTrigger>
             </TabsList>
           </Tabs>
         </CardContent>
@@ -428,9 +475,22 @@ export default function MarketplacePage() {
                   <div className="mt-3 flex items-center justify-between border-t border-slate-800 pt-3">
                     <div className="flex items-center gap-1 text-xs text-slate-500">
                       <Download className="h-3.5 w-3.5" /> {fmtCount(it.install_count)}
-                      <span className="ml-2 text-slate-600">v{it.version || "1.0.0"}</span>
+                      <span className="ml-2 text-slate-600">
+                        {it.kind === "workflow_template" ? `${it.node_count ?? 0} 节点` : `v${it.version || "1.0.0"}`}
+                      </span>
                     </div>
-                    {it.installed ? (
+                    {it.kind === "workflow_template" ? (
+                      <Button
+                        size="sm"
+                        className="h-7 bg-blue-600 px-2 text-xs hover:bg-blue-500"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          doInstall(it.id, { fromCard: true });
+                        }}
+                      >
+                        <Download className="mr-1 h-3 w-3" /> 使用模板
+                      </Button>
+                    ) : it.installed ? (
                       <Badge className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30">
                         <CheckCircle2 className="mr-1 h-3 w-3" />已安装
                       </Badge>
@@ -438,6 +498,9 @@ export default function MarketplacePage() {
                       <span className="text-xs text-slate-500">{it.publisher_name || "未知"}</span>
                     )}
                   </div>
+                  {it.kind === "workflow_template" && it.used && (
+                    <div className="mt-2 text-right text-[11px] text-slate-500">已使用过</div>
+                  )}
                 </CardContent>
               </Card>
             );
@@ -502,6 +565,38 @@ export default function MarketplacePage() {
                   </div>
                 )}
 
+                {detail.kind === "workflow_template" && (
+                  <div className="space-y-3">
+                    <div>
+                      <div className="mb-1.5 font-medium text-slate-300">节点类型</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(detail.detail.node_types || []).map((nt) => (
+                          <Badge key={nt} variant="outline" className="text-slate-400 border-slate-700">{nt}</Badge>
+                        ))}
+                        <span className="ml-1 self-center text-xs text-slate-500">共 {detail.detail.node_count ?? 0} 个节点</span>
+                      </div>
+                    </div>
+                    <div>
+                      <div className="mb-1.5 font-medium text-slate-300">入口变量</div>
+                      {(detail.detail.input_vars || []).length === 0 ? (
+                        <p className="text-slate-500">无输入变量</p>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {(detail.detail.input_vars || []).map((v, i) => (
+                            <Badge key={i} variant="outline" className="font-mono text-slate-400 border-slate-700">
+                              {v.name}{v.required ? " *" : ""}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <p className="flex items-start gap-2 text-xs text-slate-500">
+                      <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      图结构已锁定为发布时快照，使用后生成独立副本，可自由编辑/运行，不影响源模板。
+                    </p>
+                  </div>
+                )}
+
                 {detail.kind === "skill" && detail.detail.content_preview && (
                   <div>
                     <div className="mb-1 font-medium text-slate-300">内容预览</div>
@@ -540,7 +635,36 @@ export default function MarketplacePage() {
               </div>
 
               <DialogFooter className="gap-2">
-                {!detail.installed ? (
+                {detail.kind === "workflow_template" ? (
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Button
+                        onClick={() => doInstall(detail.id)}
+                        disabled={busy}
+                        className="bg-blue-600 hover:bg-blue-500"
+                      >
+                        <Download className="mr-2 h-4 w-4" /> 使用此模板
+                      </Button>
+                      {detail.used && (
+                        <Badge className="bg-emerald-500/15 text-emerald-400 border-emerald-500/30">
+                          <CheckCircle2 className="mr-1 h-3 w-3" />已使用过
+                        </Badge>
+                      )}
+                    </div>
+                    {canWrite && !detail.used && detail.status === "listed" && (
+                      <a
+                        href="#"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          doDelist(detail.id);
+                        }}
+                        className="text-xs text-slate-500 hover:text-amber-400"
+                      >
+                        撤销发布
+                      </a>
+                    )}
+                  </div>
+                ) : !detail.installed ? (
                   <Button
                     onClick={() => doInstall(detail.id)}
                     disabled={busy}
@@ -566,7 +690,7 @@ export default function MarketplacePage() {
                     </Button>
                   </div>
                 )}
-                {canWrite && !detail.installed && detail.status === "listed" && (
+                {canWrite && !detail.installed && detail.status === "listed" && detail.kind !== "workflow_template" && (
                   <a
                     href="#"
                     onClick={(e) => {
@@ -592,22 +716,23 @@ export default function MarketplacePage() {
               <ArrowUpDown className="h-5 w-5 text-blue-400" /> 发布到市场
             </DialogTitle>
             <DialogDescription className="text-slate-400">
-              选择你有权发布的技能或工具，发布后其他用户可浏览并一键安装
+              选择你有权发布的技能、工具或工作流，发布后其他用户可浏览并一键安装/使用
             </DialogDescription>
           </DialogHeader>
 
           <Tabs
             value={srcKind}
             onValueChange={(v) => {
-              setSrcKind(v as "skill" | "mcp_tool");
+              setSrcKind(v as "skill" | "mcp_tool" | "workflow_template");
               setSrcId("");
               setSrcCategory("");
-              loadSources(v as "skill" | "mcp_tool");
+              loadSources(v as "skill" | "mcp_tool" | "workflow_template");
             }}
           >
             <TabsList className="bg-slate-800/60">
               <TabsTrigger value="skill"><Sparkles className="mr-1.5 h-4 w-4" />技能</TabsTrigger>
               <TabsTrigger value="mcp_tool"><Cpu className="mr-1.5 h-4 w-4" />工具</TabsTrigger>
+              <TabsTrigger value="workflow_template"><Box className="mr-1.5 h-4 w-4" />工作流模板</TabsTrigger>
             </TabsList>
           </Tabs>
 
@@ -618,7 +743,7 @@ export default function MarketplacePage() {
             </div>
           )}
 
-          {srcKind === "skill" && (
+          {srcKind !== "mcp_tool" && (
             <Input
               className="max-w-xs bg-slate-800/60 border-slate-700"
               placeholder="分类（可选）"
@@ -630,7 +755,9 @@ export default function MarketplacePage() {
           <div className="max-h-60 space-y-1.5 overflow-auto pr-1">
             {sources.length === 0 ? (
               <p className="py-4 text-center text-sm text-slate-500">
-                {srcKind === "skill" ? "暂无已发布的技能可上架" : "暂无工具可上架"}
+                {srcKind === "skill" && "暂无已发布的技能可上架"}
+                {srcKind === "mcp_tool" && "暂无工具可上架"}
+                {srcKind === "workflow_template" && "暂无工作流可上架，请先在 /workflows 创建一个工作流"}
               </p>
             ) : (
               sources.map((s) => (

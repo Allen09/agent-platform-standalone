@@ -47,8 +47,22 @@ export async function ensureMarketplaceSchema(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_installs_item ON public.marketplace_installs(item_id);
     CREATE INDEX IF NOT EXISTS idx_installs_installer ON public.marketplace_installs(installer_id);
+    -- 收入型资源（技能/工具）同一用户对同一条目仅一条 installed（幂等）；
+    -- workflow_template 允许多次实例化（每次新生成工作流，故排除在唯一索引之外）
+    -- 兼容旧批次索引：若旧索引定义不含 installed_kind，先重建以允许模板多实例化
+    DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1 FROM pg_indexes
+        WHERE schemaname = 'public' AND indexname = 'idx_installs_unique_active'
+          AND indexdef NOT LIKE '%installed_kind%'
+      ) THEN
+        DROP INDEX public.idx_installs_unique_active;
+      END IF;
+    END $$;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_installs_unique_active
-      ON public.marketplace_installs(item_id, installer_id) WHERE status = 'installed';
+      ON public.marketplace_installs(item_id, installer_id)
+      WHERE status = 'installed' AND installed_kind IN ('skill', 'mcp_tool');
   `);
 }
 
@@ -57,8 +71,8 @@ export function genMarketId(prefix = "mi"): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
 }
 
-/** 市场条目类型 */
-export type MarketKind = "skill" | "mcp_tool";
+/** 市场条目类型（kind 已预留 workflow_template） */
+export type MarketKind = "skill" | "mcp_tool" | "workflow_template";
 
 export interface MarketplaceItemRow {
   id: string;

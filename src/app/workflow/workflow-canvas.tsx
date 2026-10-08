@@ -47,6 +47,7 @@ import {
   Loader2,
   Eye,
   GitCompare,
+  PackageOpen,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
@@ -442,6 +443,17 @@ function WorkflowCanvasInner() {
         <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleSaveRemote}>
           <Save className="h-3.5 w-3.5 mr-1.5" />
           保存
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8 text-xs text-violet-300 border-violet-500/40 hover:bg-violet-500/10"
+          onClick={() => {
+            location.href = "/marketplace?kind=workflow_template&publish=1";
+          }}
+        >
+          <PackageOpen className="h-3.5 w-3.5 mr-1.5" />
+          发布为模板
         </Button>
         {isRunning ? (
           <Button size="sm" className="h-8 text-xs bg-amber-600 hover:bg-amber-700" disabled>

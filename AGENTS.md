@@ -289,16 +289,16 @@ interface PaginatedResponse<T> {
 | POST | `/api/v1/marketplace/items/:id/install` | 安装（member+） |
 | POST | `/api/v1/marketplace/items/:id/uninstall` | 卸载（安装者/admin） |
 
-## 技能 / 工具市场 (Marketplace)
+## 技能 / 工具 / 工作流模板市场 (Marketplace)
 
-- **数据表**：`marketplace_items`（market 条目，kind=skill/mcp_tool，同 kind+source_id 同时仅一条 listed）+ `marketplace_installs`（item_id+installer_id 下同时仅一条 installed），`src/lib/marketplace.ts` 幂等迁移。
-- **发布**：kind=skill 需技能已 published，快照携带 content/references/scripts/assets 全量（内容型，安装成独立副本）；kind=mcp_tool 快照仅含 name/description/input_schema/source_service/connection 非敏感元信息，**不携带任何密钥**（无依赖连接工具可直接安装，需凭证连接安装后置 disconnected 引导补凭证）。
-- **安装**：技能→在本地创建独立副本（不同 id，内容一致，tags 打 market: 标记，status=draft）；工具→无连接直接克隆可调用，有连接克隆连接副本。重复安装幂等。install_count 维护。
-- **卸载**：仅删除本次安装产生的本地副本与连接（连接无其他工具引用才删），install_count-1，可重新安装。
-- **浏览**：仅 listed；列表/详情不返回快照全量与密钥，附当前用户 installed 状态；支持 kind/category/q/tag 过滤、最热/最新排序、分页。
+- **数据表**：`marketplace_items`（kind=skill/mcp_tool/workflow_template，同 kind+source_id 同时仅一条 listed）+ `marketplace_installs`，`src/lib/marketplace.ts` 幂等迁移。**唯一索引 `idx_installs_unique_active` 限定 `installed_kind IN ('skill','mcp_tool')`，workflow_template 允许多实例化**（迁移内含旧索引检测重建，避免旧 `WHERE status='installed'` 索引阻塞多实例）。
+- **发布**：kind=skill 需技能已 published，快照携带 content/references/scripts/assets 全量（内容型，安装成独立副本）；kind=mcp_tool 快照仅含 name/description/input_schema/source_service/connection 非敏感元信息，**不携带任何密钥**（无依赖连接工具可直接安装，需凭证连接安装后置 disconnected 引导补凭证）；kind=workflow_template 读 workflows 用 `validateGraph` 校验图，快照 `payload_snapshot` 存规范化 graph_json（LLM 节点仅 model_alias，经 `sanitizeGraph` 递归清掉 api_key/secret/token 等键）+ `publish_version`（发布时版本锁定）+ node_count/node_types/input_vars，**图结构与版本在发布时锁定**，同源复用更新现有 listed 条目。
+- **安装**：技能→在本地创建独立副本（不同 id，内容一致，tags 打 market: 标记，status=draft）；工具→无连接直接克隆可调用，有连接克隆连接副本；**workflow_template→为当前用户创建独立可编辑工作流副本（`{模板名} 的副本`，graph_json 取自快照，owner_id=当前用户，draft，current_version=NULL），每次实例化插入一条 installs 记录且 install_count+1，无幂等拦截**。重复安装技能/工具幂等。
+- **卸载/删除实例**：技能/工具走 uninstall（删本地副本与连接，install_count-1）；**workflow_template 删实例走现有 `DELETE /api/v1/workflows/{id}`（级联删除 runs），不减 install_count**（累计使用次数）。
+- **浏览**：仅 listed；列表/详情不返回快照全量与密钥，附当前用户 installed/used 状态；workflow_template 列表带 node_count/node_types、详情带 input_vars/publish_version/snapshot_locked 概览；支持 kind/category/q/tag 过滤、最热/最新排序、分页。
 - **权限**：浏览/详情登录即可；发布/安装/卸载/撤销需 member+（viewer→403）；delist 仅发布者或 admin；未登录→401。
 - **审计**：marketplace.publish/delist/install/uninstall，detail 不含敏感字段。
-- **前端 `/marketplace`**：全部/技能/工具 tab、分类/标签/关键词搜索、最热/最新排序、卡片网格、详情弹窗（参数/输入 schema/凭证提示）、安装/卸载/撤销、发布入口（可选有权限发布的技能/工具）；侧边栏「市场」入口。
+- **前端 `/marketplace`**：统一首页，全部/技能/工具/工作流模板 tab（types 徽章与图标区分）、分类/标签/关键词搜索、最热/最新排序、卡片网格；workflow_template 卡片显示节点数+「使用模板」主按钮（stopPropagation），详情弹窗展示节点类型/入口变量 + 「使用此模板」（已使用过 小标记不置灰）+ 撤销发布；publish 弹窗支持 技能/工具/工作流模板 三类源（模板源取 `/api/v1/workflows`）；**/workflows 画布工具栏新增「发布为模板」入口**（跳 `/marketplace?kind=workflow_template&publish=1` 直接打开发布弹窗）。侧边栏「市场」入口。
 
 ## 构建与运行
 
