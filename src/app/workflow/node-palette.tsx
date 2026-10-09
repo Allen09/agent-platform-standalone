@@ -12,6 +12,8 @@ import {
   Code2,
   Layers,
   GripVertical,
+  SplitSquareHorizontal,
+  Combine,
 } from 'lucide-react';
 import {
   Accordion,
@@ -50,6 +52,8 @@ const categories = [
     items: [
       { type: 'condition' as NodeType, icon: GitBranch, label: '条件分支', color: 'text-cyan-400', bg: 'bg-cyan-500/10' },
       { type: 'loop' as NodeType, icon: Repeat, label: '循环控制', color: 'text-lime-400', bg: 'bg-lime-500/10' },
+      { type: 'parallel' as NodeType, icon: SplitSquareHorizontal, label: '并行分支', color: 'text-fuchsia-400', bg: 'bg-fuchsia-500/10' },
+      { type: 'join' as NodeType, icon: Combine, label: '汇聚 Join', color: 'text-teal-400', bg: 'bg-teal-500/10' },
     ],
   },
   {

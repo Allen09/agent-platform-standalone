@@ -1,0 +1,71 @@
+Phase 5 批次1 需求：高级控制流 —— Parallel 并行节点 + Join 聚合 + Subgraph 子工作流嵌套节点
+
+【背景与硬约束】
+- 现有编排引擎是单工作流指针式顺序推进（workflow_runs / workflow_node_runs），已支持 start/end/llm/tool/skill/condition/loop/human 节点；变量契约为 {{query}} 平铺 + {{node_id.field}} 命名空间双通道；配置全部放在节点 data 顶层（无 typeData）。
+- 必须保持 Next.js + TypeScript 全栈 + 统一 PostgreSQL，不引入 Python 服务、不引入 Redis/MQ。并行用 Node 运行时内并发（Promise.all / Promise.allSettled）实现，禁止用轮询数据库模拟并行。
+- 本批只做"高级控制流"，不做 Agent 间互调/Teams/共享黑板（那是批次2），不要提前实现。
+
+【一、新增节点类型：parallel（并行分叉）】
+1. 节点 type = "parallel"，配置字段（均在 data 顶层）：
+   - label: string
+   - branches: 数组，每个元素 { id: string, label: string }，至少 2 个分支。
+   - error_strategy: "fail_fast" | "continue"（默认 fail_fast）。fail_fast 表示任一分支失败则整个并行节点失败并终止其余分支（尽量 abort / 不再采用其结果）；continue 表示收集所有分支结果，失败分支在结果里标 error，整体仍可向下。
+2. 画布语义：parallel 节点是分叉点，从该节点出发有多条出边，每条出边 data/边上带 branch_id 对应 branches[].id；各分支是一段独立节点链，最终汇入 join 节点。一个 parallel 与一个 join 配对（join 节点用 data.parallel_id 指回 parallel 节点 id）。
+3. 运行时：进入 parallel 后，所有分支并发执行（真正同时发起，LLM/工具调用应并发发出）；每个分支独立维护自己的执行游标，分支内部仍可包含 condition/loop 等已有节点；分支内变量作用域隔离（分支内部节点不能读到其它兄弟分支的中间变量），但都能读到进入 parallel 之前的上游变量。
+4. 每个分支的执行都要在 workflow_node_runs 中如实落库（新增字段或用 branch_id 字段区分，见第三节），节点高亮/SSE 要能同时高亮多个正在执行的分支节点。
+
+【二、新增节点类型：join（聚合）】
+1. 节点 type = "join"，配置字段：
+   - label: string
+   - parallel_id: string（对应的 parallel 节点 id）
+   - mode: "wait_all" | "wait_any" | "race"
+     · wait_all：等待所有分支结束后聚合（默认）。
+     · wait_any：任意一个分支成功即继续，其它分支结果若稍后到达则忽略（不再阻塞下游）。
+     · race：取最先结束（成功或失败）的分支结果，其余忽略。
+   - result_map: 对象，键为下游可引用的变量名，值为表达式，默认生成 {{<parallel_node_id>.branches.<branch_id>.output}} 形式，可改。
+2. 聚合结果结构：parallel 节点的输出命名空间为 {{parallel_node_id.branches.<branch_id>.output}}（分支末端节点的输出），以及 {{parallel_node_id.branches.<branch_id>.status}}（success/failed/skipped）；join 节点把结果按 result_map 映射成平铺变量供后续节点引用。
+3. wait_all 下某分支失败：error_strategy=fail_fast 则整个节点失败；continue 则该分支 status=failed、output 为 null，其它分支照常聚合。
+4. join 通过后，后续节点回到正常顺序执行。
+
+【三、新增节点类型：subgraph（子工作流嵌套）】
+1. 节点 type = "subgraph"，配置字段：
+   - label: string
+   - workflow_id: string（被调用的子工作流 id；外键引用 workflows(id)，删除被引用工作流时应受 RESTRICT 保护，不允许删除仍被引用的子工作流，需返回明确报错）。
+   - inputs: 对象，键为子工作流入参名，值为父工作流上下文表达式（如 {{query}}、{{node_x.field}}）。
+   - output_expr / output_mapping: 对象，把子工作流最终输出映射为该节点输出字段。
+   - error_strategy: "abort" | "fallback"（fallback 时用 fallback_value）。
+   - 同步执行语义：父流程执行到该节点时，启动一次子工作流运行并等待其结束，再继续。
+2. 子工作流是独立的 workflow（有自己的 start 输入变量 / end 输出），通过独立的 workflow_run 执行，父子 run 通过 parent_run_id + parent_node_id 字段关联（见第三节表变更）。子工作流内部变量作用域与父完全隔离，只通过 inputs 传入、output_mapping 传出。
+3. 支持多层嵌套（subgraph 内再调 subgraph），必须有最大嵌套深度限制（建议 ≤ 8），超过直接报错，防止无限递归；并检测直接/间接自引用环（A→B→A），命中报错。
+4. 子工作流运行状态在画布/SSE 上可体现（节点上显示子 run 状态，可点击查看子 run 详情，至少接口能查到）。
+
+【四、表结构与迁移（项目幂等迁移函数，不要破坏现有数据）】
+1. workflow_runs 增加可空字段：parent_run_id text、parent_node_id text、run_scope/branch_id text（用于标识分支或子运行）；加 parent_run_id 索引。字段名可按现有规范调整，但要能表达"父运行"和"所属分支"。
+2. workflow_node_runs 增加可空 branch_id text、parallel_node_id text、subgraph_run_id text，用于区分并行分支内节点与子工作流节点。
+3. 增加一条约束/检查：删除被 subgraph 引用的 workflow 时 RESTRICT 并返回友好错误（可在删除接口中先查询引用，或加外键关系表；推荐在 workflows 删除/级联逻辑里显式检查 subgraph 引用）。
+4. 所有迁移走现有 ensureSchema() 幂等模式；现有 workflows/runs 数据必须保留可正常运行。
+
+【五、执行引擎与可视化】
+1. 扩展 TS 执行引擎支持：parallel 并发调度、join 等待/竞速聚合、subgraph 同步嵌套调用；不得使用 setInterval 轮询数据库来推进，并发用 Promise 实现。
+2. SSE（workflows/runs/{id}/events）：并行分支节点并发高亮，subgraph 节点显示子运行状态/可下钻；断连降级轮询仍可用。
+3. 检查点：parallel/join/subgraph 节点都要能存检查点；parallel 中断恢复时能正确恢复各分支状态（至少不重复执行已完成分支、不丢失分支结果）。
+4. 审计：新增节点执行沿用现有执行审计；画布保存并行/子图结构不报错。
+
+【六、画布编辑器】
+1. React Flow 节点面板新增 并行分叉、聚合、子工作流 三类节点，可拖拽、可连线；parallel 支持配置分支数量（增删分支，删除分支需联动处理其边）、join 选择 mode/result_map、subgraph 选择子工作流（下拉现有工作流，不允许选自己）并配置 inputs/output_mapping。
+2. parallel→多分支→join 的连线做基本校验：分支必须汇入配对 join；保存非法结构（如分支悬空、join 找不到 parallel_id）时给出明确错误，不允许落库半残图。
+3. 子工作流选择器只列出其它工作流，支持"新建子工作流"快捷入口更佳（非必须）。
+
+【七、硬性验收（请逐条自测并在回复中给出证据）】
+1. 两个分支各含一个 LLM/工具节点时，两个调用是真正并发发出的（用时间戳/耗时证明并行而非串行；在网关离线时可用纯表达式/code 类不依赖网关的节点验证并发时序，若现有无 code 节点则用 condition+end 构造确定性分支）。
+2. wait_all 正确聚合两个分支输出；wait_any 在一分支先成功时即继续；race 取最先结束分支。
+3. fail_fast 下一分支失败整体失败；continue 下失败分支 status=failed、output=null，其它分支结果保留、流程继续。
+4. subgraph：父流程传入 inputs，子工作流独立运行，output_mapping 正确回传父流程；父子变量隔离（子内改同名变量不影响父）。
+5. 多层嵌套（≥2 层）正常；超过深度上限报错；自引用环被检测并报错；删除被子工作流引用的 workflow 返回 RESTRICT/明确错误。
+6. 分支内中间变量对兄弟分支不可见；所有分支都能读到分叉前的上游变量；join 结果可被后续节点用 {{node_id...}} 正确引用。
+7. SSE 并发展示、检查点恢复（中断后不重复跑完成分支）正常；workflow_node_runs 中分支节点、子运行节点可区分。
+8. 保存非法并行/子图结构被拒绝；迁移后原有 wf-default 及历史数据完好、旧工作流回归通过。
+
+【八、收尾】
+- 自测产生的并行/子图测试工作流请全部清理，恢复基线（workflows 仅 wf-default）。
+- 更新 AGENTS.md 记录新节点与执行语义。

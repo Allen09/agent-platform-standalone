@@ -309,6 +309,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       human: '人工审批',
       code: '代码节点',
       subgraph: '子图',
+      parallel: '并行分支',
+      join: '汇聚 Join',
     };
 
     const baseData: Partial<NodeData> = {
@@ -369,6 +371,21 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         typeData.subgraph_collapsed = false;
         typeData.subgraph_nodes = [];
         typeData.subgraph_edges = [];
+        break;
+      case 'parallel':
+        typeData.concurrency_policy = 'wait_all';
+        typeData.wait_n_count = 1;
+        typeData.branches = [
+          { id: 'branch_1', index: 0, headId: '' },
+          { id: 'branch_2', index: 1, headId: '' },
+        ];
+        typeData.join_for = '';
+        break;
+      case 'join':
+        typeData.join_policy = 'wait_all';
+        typeData.wait_type = 'wait_all';
+        typeData.min_count = 1;
+        typeData.on_multiple_errors = 'fail_run';
         break;
     }
 

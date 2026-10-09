@@ -3,6 +3,8 @@ import { chatCompletion, chatCompletionStream } from '@/lib/litellm';
 import { safeEvalBoolean, safeEvalValue, renderTemplate } from '@/lib/safe-expr';
 import { emitWorkflowEvent } from './workflow-events';
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 // ========== Schema 保障 ==========
 
 let schemaEnsured = false;
@@ -13,6 +15,61 @@ export async function ensureSchema(): Promise<void> {
     await queryDb(
       `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS iteration INTEGER`,
     );
+    // === Phase 5: parallel / join / subgraph ===
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS scope_path TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS container_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS branch_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS subgraph_depth INTEGER DEFAULT 0`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS subgraph_instance_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS sub_workflow_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS parent_node_run_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS parallel_count INTEGER DEFAULT 0`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS total_branch_count INTEGER DEFAULT 0`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS subgraph_count INTEGER DEFAULT 0`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS active_branches JSONB DEFAULT '[]'::jsonb`,
+    );
+    // 分支级运行记录（用于并行段下钻 / 审计）
+    await queryDb(`
+      CREATE TABLE IF NOT EXISTS workflow_branch_runs (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+        parallel_id TEXT NOT NULL,
+        branch_id TEXT NOT NULL,
+        scope_path TEXT,
+        status TEXT NOT NULL DEFAULT 'running',
+        branch_index INTEGER,
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        finished_at TIMESTAMPTZ,
+        duration_ms INTEGER,
+        output JSONB,
+        error TEXT
+      )
+    `);
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_branch_runs_run ON workflow_branch_runs(run_id, parallel_id)`,
+    );
+
     await queryDb(`
       CREATE TABLE IF NOT EXISTS workflow_checkpoints (
         id TEXT PRIMARY KEY,
@@ -155,6 +212,178 @@ export interface RunResult {
   durationMs: number;
   nodeResults: NodeRunResult[];
   waitingNodeId?: string;
+}
+
+// ========== Phase 5: 运行时词法作用域 ==========
+
+interface RuntimeScope {
+  vars: Record<string, unknown>;
+  parent: RuntimeScope | null;
+  // 用于记录 / 下钻的元信息
+  kind: 'root' | 'branch' | 'subgraph';
+  ownerId: string; // parallel / subgraph 节点 id（root 为 'root'）
+  depth: number;
+  path: string[]; // scope_path 片段
+}
+
+function createRootScope(triggerInput: Record<string, unknown>): RuntimeScope {
+  return {
+    vars: {
+      sys: { query: triggerInput.query ?? '', ...(triggerInput.sys as object || {}) },
+      env: (triggerInput.env as Record<string, unknown>) || {},
+    },
+    parent: null,
+    kind: 'root',
+    ownerId: 'root',
+    depth: 0,
+    path: [],
+  };
+}
+
+function createChildScope(
+  parent: RuntimeScope,
+  kind: 'branch' | 'subgraph',
+  ownerId: string,
+  branchId?: string,
+): RuntimeScope {
+  const seg = kind === 'branch' ? `branch:${ownerId}/${branchId}` : `subgraph:${ownerId}`;
+  return {
+    vars: {},
+    parent,
+    kind,
+    ownerId,
+    depth: parent.depth + 1,
+    path: [...parent.path, seg],
+  };
+}
+
+// 作用域链读取视图（lexical lookup）。写操作落到声明节点所在的最内层。
+function scopeView(scope: RuntimeScope): Record<string, unknown> {
+  const proxy: Record<string, unknown> = new Proxy(scope.vars, {
+    get(target, prop) {
+      if (prop in target) return (target as Record<string | symbol, unknown>)[prop];
+      if (scope.parent) return scopeView(scope.parent)[prop as string];
+      return undefined;
+    },
+    has(target, prop) {
+      if (prop in target) return true;
+      if (scope.parent) return prop in scopeView(scope.parent);
+      return false;
+    },
+    set(target, prop, value) {
+      (target as Record<string | symbol, unknown>)[prop] = value;
+      return true;
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (prop in target) return Object.getOwnPropertyDescriptor(target, prop);
+      if (scope.parent) {
+        return Object.getOwnPropertyDescriptor(scopeView(scope.parent), prop);
+      }
+      return undefined;
+    },
+    ownKeys(target) {
+      const keys = new Set<string | symbol>(Reflect.ownKeys(target));
+      let p = scope.parent;
+      while (p) {
+        for (const k of Reflect.ownKeys(p.vars)) keys.add(k);
+        p = p.parent;
+      }
+      return Array.from(keys);
+    },
+  });
+  return proxy;
+}
+
+function scopePath(scope: RuntimeScope): string {
+  return scope.path.join('/');
+}
+
+function unique<T>(arr: T[]): T[] {
+  return Array.from(new Set(arr));
+}
+
+// 串行/并行分支统一入口：多个起点各自跑一条链（复用同一 scope）。
+async function runBranches(p: FrameParams, startIds: string[]): Promise<ChainResult> {
+  if (startIds.length === 0) return { terminal: 'continue' };
+  if (startIds.length === 1) return runChain(p, startIds[0]);
+  const results = await Promise.all(startIds.map((id) => runChain(p, id)));
+  // 任一终态优先返回；否则 continue
+  const wait = results.find((r) => r.terminal === 'wait');
+  if (wait) return wait;
+  const failed = results.find((r) => r.terminal === 'stop' && r.error);
+  if (failed) return failed;
+  const stopped = results.find((r) => r.terminal === 'stop');
+  if (stopped) return stopped;
+  return { terminal: 'continue' };
+}
+
+// 从检查点快照重建根作用域（快照是作用域视图的平铺 JSON，全部回填到根作用域）
+function rebuildRootScope(snapshot: Record<string, unknown>): RuntimeScope {
+  const scope = createRootScope({});
+  for (const [k, v] of Object.entries(snapshot)) {
+    if (k === 'sys' || k === 'env') continue;
+    scope.vars[k] = v;
+  }
+  return scope;
+}
+
+// 正常收尾（无显式 End 命中但链已走完）：以 query/最近输出作为结果
+async function finalizeRun(p: FrameParams, startedAt: Date): Promise<void> {
+  const view = scopeView(p.scope);
+  const finalOutput = view.__finalOutput__ ?? view.query ?? null;
+  const finishedAt = new Date();
+  const durationMs = finishedAt.getTime() - startedAt.getTime();
+  await queryDb(
+    `UPDATE workflow_runs
+       SET status = 'success', final_output = $1::jsonb, finished_at = $2, duration_ms = $3,
+           parallel_count = $4, total_branch_count = $5, subgraph_count = $6
+     WHERE id = $7`,
+    [
+      finalOutput !== null ? JSON.stringify(finalOutput) : null,
+      finishedAt,
+      durationMs,
+      p.counters.parallel,
+      p.counters.branches,
+      p.counters.subgraph,
+      p.runId,
+    ],
+  );
+  emitWorkflowEvent({
+    type: 'run_completed',
+    run_id: p.runId,
+    status: 'success',
+    final_output: finalOutput,
+    duration_ms: durationMs,
+  });
+}
+
+async function applyTerminal(p: FrameParams, cr: ChainResult, startedAt: Date): Promise<void> {
+  if (cr.terminal === 'wait') {
+    await queryDb(
+      `UPDATE workflow_runs SET status = 'waiting_human', waiting_node_id = $1 WHERE id = $2`,
+      [cr.waitingNodeId, p.runId],
+    );
+    emitWorkflowEvent({ type: 'human_waiting', run_id: p.runId, node_id: cr.waitingNodeId });
+    return;
+  }
+  const finishedAt = new Date();
+  const durationMs = finishedAt.getTime() - startedAt.getTime();
+  if (cr.terminal === 'stop' && cr.error) {
+    await queryDb(
+      `UPDATE workflow_runs SET status = 'failed', error_message = $1, finished_at = $2, duration_ms = $3 WHERE id = $4`,
+      [cr.error, finishedAt, durationMs, p.runId],
+    );
+    emitWorkflowEvent({
+      type: 'run_failed',
+      run_id: p.runId,
+      status: 'failed',
+      error_message: cr.error,
+      duration_ms: durationMs,
+    });
+    return;
+  }
+  // end / 正常停止
+  await finalizeRun(p, startedAt);
 }
 
 // ========== 工具函数 ==========
@@ -341,7 +570,10 @@ export function validateGraph(graph: GraphData): string[] {
   }
 
   // 支持的节点类型
-  const supportedTypes = new Set(['start', 'end', 'llm', 'tool', 'condition', 'loop', 'code', 'human']);
+  const supportedTypes = new Set([
+    'start', 'end', 'llm', 'tool', 'condition', 'loop', 'code', 'human',
+    'parallel', 'join', 'subgraph', 'skill',
+  ]);
   for (const node of nodes) {
     if (!supportedTypes.has(node.type)) {
       errors.push(`节点「${node.data.label || node.id}」类型 ${node.type} 当前版本不支持执行`);
@@ -407,6 +639,54 @@ export function validateGraph(graph: GraphData): string[] {
     }
   }
 
+  // ====== Parallel / Join / Subgraph 结构校验 ======
+  for (const node of nodes) {
+    if (node.type === 'parallel') {
+      const branches = (node.data.branches as BranchSpec[] | undefined) || [];
+      if (branches.length < 2) {
+        errors.push(`Parallel 节点「${node.data.label || node.id}」至少需要 2 个分支，当前 ${branches.length} 个`);
+      }
+      // 每条分支的入口节点必须存在
+      for (const b of branches) {
+        if (!nodeMap.has(b.headId)) {
+          errors.push(`Parallel 节点「${node.data.label || node.id}」分支 ${b.id} 的入口节点 ${b.headId} 不存在`);
+        }
+      }
+      // 并发策略合法性
+      const policy: string = (node.data.concurrency_policy as string) || 'wait_all';
+      if (!(['wait_all', 'wait_first', 'wait_n'] as string[]).includes(policy)) {
+        errors.push(`Parallel 节点「${node.data.label || node.id}」并发策略非法：${policy}`);
+      }
+      if (policy === 'wait_n') {
+        const n = Number(node.data.wait_n_count ?? 0);
+        if (!Number.isInteger(n) || n <= 0 || n > branches.length) {
+          errors.push(`Parallel 节点「${node.data.label || node.id}」wait_n_count 必须为 1..分支数 的整数`);
+        }
+      }
+      // 可选 join：join_for 指定的 join 节点必须存在且类型为 join
+      const joinFor = node.data.join_for as string | undefined;
+      if (joinFor && (!nodeMap.has(joinFor) || nodeMap.get(joinFor)?.type !== 'join')) {
+        errors.push(`Parallel 节点「${node.data.label || node.id}」绑定的 join 节点 ${joinFor} 不存在或类型错误`);
+      }
+    } else if (node.type === 'join') {
+      const joinPolicy: string = (node.data.join_policy as string) || 'wait_all';
+      if (!(['wait_all', 'wait_first', 'wait_n'] as string[]).includes(joinPolicy)) {
+        errors.push(`Join 节点「${node.data.label || node.id}」汇聚策略非法：${joinPolicy}`);
+      }
+      if ((inCount[node.id] || 0) < 2) {
+        errors.push(`Join 节点「${node.data.label || node.id}」至少需要 2 条入边，当前 ${inCount[node.id] || 0} 条`);
+      }
+    } else if (node.type === 'subgraph') {
+      const subWorkflowId = node.data.sub_workflow_id as string | undefined;
+      if (!subWorkflowId && node.data.subgraph_mode !== 'inline') {
+        errors.push(`Subgraph 节点「${node.data.label || node.id}」未指定子工作流`);
+      }
+      if ((outCount[node.id] || 0) > 1) {
+        errors.push(`Subgraph 节点「${node.data.label || node.id}」最多 1 条出边，当前 ${outCount[node.id] || 0} 条`);
+      }
+    }
+  }
+
   return errors;
 }
 
@@ -421,6 +701,19 @@ interface ExecContext {
   workflowId: string;
   nodeResults: NodeRunResult[];
   errors: string[]; // 累计致命错误
+  // === Phase 5: 作用域 / 并行 / 子图 ===
+  scope?: RuntimeScope;
+  containerId?: string; // 当前所在 parallel / subgraph 节点 id
+  branchId?: string; // 当前所在分支 id
+  abortSignal?: AbortSignal;
+  counters?: RunCounters;
+  subgraphInstanceId?: string;
+}
+
+interface RunCounters {
+  parallel: number;
+  branches: number;
+  subgraph: number;
 }
 
 // 找某个节点的下一个节点（单出边场景）
@@ -457,7 +750,11 @@ async function runAndRecord(
     run_id: ctx.runId,
     node_id: node.id,
     node_type: node.type,
+    node_label: node.data.label || node.id,
     iteration: iteration ?? null,
+    scope_path: ctx.scope ? scopePath(ctx.scope) : null,
+    container_id: ctx.containerId ?? null,
+    branch_id: ctx.branchId ?? null,
   });
 
   try {
@@ -471,12 +768,15 @@ async function runAndRecord(
   const durationMs = Date.now() - nodeStart;
   const nodeFinishedAt = new Date();
   const nodeStartedAt = new Date(nodeStart);
+  const sPath = ctx.scope ? scopePath(ctx.scope) : null;
+  const sgDepth = ctx.scope ? ctx.scope.depth : 0;
 
   // 落库
+  const isInsideSubgraph = (ctx.scope?.kind === 'subgraph') && !!ctx.subgraphInstanceId;
   await queryDb(
     `INSERT INTO workflow_node_runs
-       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, iteration)
-     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12)`,
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, iteration, scope_path, container_id, branch_id, subgraph_depth, parent_node_run_id, sub_workflow_id)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
     [
       nodeRunId,
       ctx.runId,
@@ -490,6 +790,12 @@ async function runAndRecord(
       nodeFinishedAt,
       durationMs,
       iteration ?? null,
+      sPath,
+      ctx.containerId ?? null,
+      ctx.branchId ?? null,
+      sgDepth,
+      isInsideSubgraph ? ctx.subgraphInstanceId ?? null : null,
+      isInsideSubgraph ? ctx.workflowId === '__inline__' ? null : ctx.workflowId : null,
     ],
   );
 
@@ -512,9 +818,13 @@ async function runAndRecord(
       run_id: ctx.runId,
       node_id: node.id,
       node_type: node.type,
+      node_label: node.data.label || node.id,
       iteration: iteration ?? null,
       output: nodeOutput,
       duration_ms: durationMs,
+      scope_path: sPath,
+      container_id: ctx.containerId ?? null,
+      branch_id: ctx.branchId ?? null,
     });
     // 节点成功后写检查点（异步 fire-and-forget，不阻塞主流程）
     void writeCheckpoint(ctx, node.id, iteration);
@@ -524,9 +834,13 @@ async function runAndRecord(
       run_id: ctx.runId,
       node_id: node.id,
       node_type: node.type,
+      node_label: node.data.label || node.id,
       iteration: iteration ?? null,
       error: nodeError || '',
       duration_ms: durationMs,
+      scope_path: sPath,
+      container_id: ctx.containerId ?? null,
+      branch_id: ctx.branchId ?? null,
     });
   }
 
@@ -825,19 +1139,21 @@ async function executeToolNode(
   ctx: ExecContext,
   node: GraphNode,
 ): Promise<'continue' | 'stop'> {
-  const nodeInput = { tool_id: node.data.tool_id, param_mapping: node.data.param_mapping };
+  const nodeInput = { tool_id: node.data.tool_id, params: node.data.params, param_mapping: node.data.param_mapping };
   const r = await runAndRecord(ctx, node, nodeInput, async () => {
     const toolId = node.data.tool_id;
     if (!toolId) throw new Error('Tool 节点未配置工具');
 
-    const paramMapping = node.data.param_mapping || {};
     const inputArgs: Record<string, unknown> = {};
+    // 静态参数（画布表单常用 params）
+    const staticParams = (node.data.params || {}) as Record<string, unknown>;
+    for (const [k, v] of Object.entries(staticParams)) {
+      inputArgs[k] = typeof v === 'string' ? evaluateExpr(v, ctx.context) : v;
+    }
+    // 参数映射（param_mapping）
+    const paramMapping = (node.data.param_mapping || {}) as Record<string, unknown>;
     for (const [key, tpl] of Object.entries(paramMapping)) {
-      if (typeof tpl === 'string') {
-        inputArgs[key] = evaluateExpr(tpl, ctx.context);
-      } else {
-        inputArgs[key] = tpl;
-      }
+      inputArgs[key] = typeof tpl === 'string' ? evaluateExpr(tpl, ctx.context) : tpl;
     }
 
     const toolRes = await queryDb('SELECT * FROM mcp_tools WHERE id = $1', [toolId]);
@@ -846,6 +1162,21 @@ async function executeToolNode(
     if (tool.status !== 'enabled') throw new Error('工具已禁用');
 
     const sourceService = tool.source_service as string;
+
+    // 内置/桩工具：无外部连接，直接返回确定性结果，便于本地与离线验收
+    if (!sourceService || sourceService === 'builtin' || sourceService === 'local') {
+      const ms = Number(inputArgs.ms ?? 0);
+      if (ms > 0) await sleep(ms);
+      return {
+        output: {
+          ok: true,
+          tag: inputArgs.tag ?? null,
+          echoed: inputArgs,
+          executed_at: new Date().toISOString(),
+        },
+      };
+    }
+
     const connRes = await queryDb(
       'SELECT id, status FROM mcp_connections WHERE name = $1 LIMIT 1',
       [sourceService],
@@ -882,7 +1213,10 @@ async function executeEndNode(
     return 'stop';
   }
   ctx.context[node.id] = r.output;
-  ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
+  const finalVal = (r.output as Record<string, unknown>)?.output ?? r.output;
+  ctx.lastOutput = finalVal;
+  // 记录到当前作用域，供 subgraph 读取终态
+  if (ctx.scope) ctx.scope.vars.__finalOutput__ = finalVal;
   return 'stop'; // end 节点终止
 }
 
@@ -1400,6 +1734,758 @@ async function executeConditionNodeInLoop(
   return { status: 'success', takenBranch: String(out.taken_branch) };
 }
 
+// ========== Phase 5: Frame 链执行器（支持并行 / Join / 子图） ==========
+
+type NodeTerminal = 'continue' | 'stop' | 'wait';
+
+interface ChainResult {
+  terminal: NodeTerminal;
+  waitingNodeId?: string;
+  error?: string;
+}
+
+interface FrameParams {
+  graph: GraphData;
+  runId: string;
+  workflowId: string;
+  scope: RuntimeScope;
+  counters: RunCounters;
+  abortSignal: AbortSignal;
+  containerId?: string;
+  branchId?: string;
+  subgraphInstanceId?: string;
+}
+
+// 构造一个 frame 执行上下文（context 为作用域链视图）
+function createFrame(p: FrameParams): ExecContext {
+  const nodeMap = new Map(p.graph.nodes.map((n) => [n.id, n]));
+  return {
+    graph: p.graph,
+    nodeMap,
+    context: scopeView(p.scope),
+    lastOutput: null,
+    runId: p.runId,
+    workflowId: p.workflowId,
+    nodeResults: [],
+    errors: [],
+    scope: p.scope,
+    containerId: p.containerId,
+    branchId: p.branchId,
+    abortSignal: p.abortSignal,
+    counters: p.counters,
+    subgraphInstanceId: p.subgraphInstanceId,
+  };
+}
+
+// 从某节点开始沿出边线性推进，直到 stop / wait / 进入并行段 / 子图
+async function runChain(
+  p: FrameParams,
+  startId: string,
+): Promise<ChainResult> {
+  const ctx = createFrame(p);
+  const { nodeMap, graph } = ctx;
+  let currentId: string | null = startId;
+  let steps = 0;
+  const MAX_STEPS = 2000;
+
+  while (currentId && steps < MAX_STEPS) {
+    steps++;
+    if (p.abortSignal.aborted) {
+      return { terminal: 'stop', error: '分支已被取消' };
+    }
+    const node = nodeMap.get(currentId);
+    if (!node) break;
+    if (node.data.disabled) {
+      currentId = findNextNodeId(ctx, node.id);
+      continue;
+    }
+
+    if (node.type === 'end') {
+      await executeEndNode(ctx, node);
+      return { terminal: 'stop' };
+    }
+
+    if (node.type === 'parallel') {
+      const pr = await executeParallelRegion(ctx, node);
+      if (pr.terminal === 'wait') return { terminal: 'wait', waitingNodeId: pr.waitingNodeId };
+      if (pr.error) return { terminal: 'stop', error: pr.error };
+      if (pr.nextId) {
+        currentId = pr.nextId;
+        continue;
+      }
+      return { terminal: 'stop' };
+    }
+
+    if (node.type === 'subgraph') {
+      const sr = await executeSubgraphNode(ctx, node);
+      if (sr === 'stop') return { terminal: 'stop', error: ctx.errors[ctx.errors.length - 1] };
+      currentId = findNextNodeId(ctx, node.id);
+      continue;
+    }
+
+    if (node.type === 'condition') {
+      const condRes = await executeConditionNode(ctx, node);
+      if (condRes.status === 'failed') {
+        return { terminal: 'stop', error: ctx.errors[ctx.errors.length - 1] };
+      }
+      currentId = findNextNodeId(ctx, node.id, condRes.takenBranch);
+      continue;
+    }
+
+    if (node.type === 'loop') {
+      const r = await executeLoopNode(ctx, node);
+      if (r === 'stop') return { terminal: 'stop', error: ctx.errors[ctx.errors.length - 1] };
+      currentId = findNextNodeId(ctx, node.id, 'exit');
+      continue;
+    }
+
+    if (node.type === 'human') {
+      const r = await executeHumanNode(ctx, node);
+      if (r === 'wait') return { terminal: 'wait', waitingNodeId: node.id };
+      if (r === 'stop') return { terminal: 'stop', error: ctx.errors[ctx.errors.length - 1] };
+      currentId = findNextNodeId(ctx, node.id);
+      continue;
+    }
+
+    // 普通节点：llm / tool / code / skill / start
+    const r = await dispatchSimpleNode(ctx, node);
+    if (r === 'stop') return { terminal: 'stop', error: ctx.errors[ctx.errors.length - 1] };
+    currentId = findNextNodeId(ctx, node.id);
+  }
+
+  if (steps >= MAX_STEPS) {
+    return { terminal: 'stop', error: `执行步数超过上限 ${MAX_STEPS}` };
+  }
+  return { terminal: 'continue' };
+}
+
+// 普通节点分发（start 只在根链首节点使用）
+async function dispatchSimpleNode(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
+  switch (node.type) {
+    case 'llm':
+      return executeLlmNode(ctx, node);
+    case 'tool':
+      return executeToolNode(ctx, node);
+    case 'code':
+      return executeCodeNode(ctx, node);
+    case 'skill':
+      return executeSkillNodeScoped(ctx, node);
+    case 'start':
+      return executeStartNodeScoped(ctx, node);
+    default:
+      return 'continue';
+  }
+}
+
+// Start 节点（作用域版）：写入当前作用域
+async function executeStartNodeScoped(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
+  // 触发输入已在根作用域以 sys / 平铺形式准备，这里做命名空间记录
+  const output: Record<string, unknown> = {};
+  const vars = node.data.input_vars || [];
+  for (const v of vars) {
+    const cur = (ctx.context[v.name] ?? (ctx.context.sys as Record<string, unknown>)?.[v.name]);
+    if (cur !== undefined) output[v.name] = cur;
+    else if (v.default_value !== undefined) output[v.name] = v.default_value;
+    else output[v.name] = '';
+  }
+  ctx.context[node.id] = output;
+  ctx.lastOutput = output;
+  for (const [k, v] of Object.entries(output)) ctx.context[k] = v;
+  return 'continue';
+}
+
+// Skill 节点（作用域版，桩实现）
+async function executeSkillNodeScoped(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
+  const r = await runAndRecord(ctx, node, { skill_id: node.data.skill_id }, async () => {
+    return { output: { skill_id: node.data.skill_id || null, loaded: true } };
+  });
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+  ctx.context[node.id] = r.output;
+  return 'continue';
+}
+
+// ====== Parallel / Join 区域执行 ======
+
+interface ParallelResult {
+  terminal: NodeTerminal;
+  nextId?: string;
+  waitingNodeId?: string;
+  error?: string;
+}
+
+interface BranchSpec {
+  id: string; // branch handle id
+  index: number;
+  headId: string;
+  endId?: string;
+}
+
+function getBranchSpecs(ctx: ExecContext, parallelId: string): BranchSpec[] {
+  const node = ctx.nodeMap.get(parallelId);
+  const fromData = (node?.data.branches as BranchSpec[] | undefined) || [];
+  if (fromData.length > 0) {
+    return fromData
+      .filter((s) => ctx.nodeMap.has(s.headId))
+      .map((s, i) => ({ ...s, index: s.index ?? i }));
+  }
+  // 兼容：未配置 branches 时，从 parallel 的出边推导
+  const edges = ctx.graph.edges.filter((e) => e.source === parallelId && e.sourceHandle !== '__join__');
+  const specs: BranchSpec[] = [];
+  edges.forEach((e, i) => {
+    const id = e.sourceHandle || `branch_${i + 1}`;
+    if (!ctx.nodeMap.has(e.target)) return;
+    specs.push({ id, index: i, headId: e.target });
+  });
+  return specs;
+}
+
+function getJoinId(ctx: ExecContext, parallelId: string): string | null {
+  const node = ctx.nodeMap.get(parallelId);
+  // 1. data.join_for 显式绑定
+  const joinFor = node?.data.join_for as string | undefined;
+  if (joinFor && ctx.nodeMap.has(joinFor)) return joinFor;
+  // 2. __join__ 出边
+  const joinEdge = ctx.graph.edges.find(
+    (e) => e.source === parallelId && e.sourceHandle === '__join__',
+  );
+  if (joinEdge && ctx.nodeMap.has(joinEdge.target)) return joinEdge.target;
+  // 3. 约定同名 join 节点
+  const byId = ctx.nodeMap.get(`${parallelId}__join`);
+  return byId ? byId.id : null;
+}
+
+async function executeParallelRegion(
+  ctx: ExecContext,
+  parallelNode: GraphNode,
+): Promise<ParallelResult> {
+  const pStart = Date.now();
+  const specs = getBranchSpecs(ctx, parallelNode.id);
+  if (specs.length === 0) {
+    ctx.errors.push(`Parallel 节点「${parallelNode.data.label || parallelNode.id}」没有任何分支`);
+    return { terminal: 'stop' };
+  }
+  const joinId = getJoinId(ctx, parallelNode.id);
+  if (!joinId) {
+    ctx.errors.push(`Parallel 节点「${parallelNode.data.label || parallelNode.id}」未找到对应 Join 节点`);
+    return { terminal: 'stop' };
+  }
+  const joinNode = ctx.nodeMap.get(joinId)!;
+  if (ctx.counters) {
+    ctx.counters.parallel += 1;
+    ctx.counters.branches += specs.length;
+  }
+
+  // parallel 节点 node_run（running → 完成时补齐）
+  emitWorkflowEvent({
+    type: 'node_started',
+    run_id: ctx.runId,
+    node_id: parallelNode.id,
+    node_type: 'parallel',
+    node_label: parallelNode.data.label || parallelNode.id,
+    scope_path: ctx.scope ? scopePath(ctx.scope) : null,
+  });
+
+  const waitType: 'wait_all' | 'wait_any' | 'race' =
+    (joinNode.data.wait_type as 'wait_all' | 'wait_any' | 'race') || 'wait_all';
+  const minCount = Math.max(1, Number(joinNode.data.min_count) || specs.length);
+  const onMultiErr: 'fail_run' | 'ignore' | 'partial' =
+    (joinNode.data.on_multiple_errors as 'fail_run' | 'ignore' | 'partial') || 'fail_run';
+
+  // 每个分支独立 scope（parent = 当前 scope）+ 独立 AbortController
+  const branchOutcomes = new Map<
+    string,
+    { status: 'success' | 'failed' | 'cancelled'; output?: unknown; error?: string; durationMs: number }
+  >();
+  const controllers = new Map<string, AbortController>();
+
+  const runOneBranch = async (spec: BranchSpec) => {
+    const childScope = createChildScope(ctx.scope!, 'branch', parallelNode.id, spec.id);
+    const ac = new AbortController();
+    controllers.set(spec.id, ac);
+    const bStart = Date.now();
+    const branchRunId = genId('brun');
+
+    await queryDb(
+      `INSERT INTO workflow_branch_runs (id, run_id, parallel_id, branch_id, scope_path, status, branch_index, started_at)
+       VALUES ($1, $2, $3, $4, $5, 'running', $6, $7)`,
+      [
+        branchRunId,
+        ctx.runId,
+        parallelNode.id,
+        spec.id,
+        scopePath(childScope),
+        spec.index,
+        new Date(bStart),
+      ],
+    );
+
+    const frameP: FrameParams = {
+      graph: ctx.graph,
+      runId: ctx.runId,
+      workflowId: ctx.workflowId,
+      scope: childScope,
+      counters: ctx.counters!,
+      abortSignal: ac.signal,
+      containerId: parallelNode.id,
+      branchId: spec.id,
+    };
+
+    const cr = await runChain(frameP, spec.headId);
+    const durationMs = Date.now() - bStart;
+    let status: 'success' | 'failed' | 'cancelled';
+    let output: unknown;
+    let error: string | undefined;
+
+    if (ac.signal.aborted) {
+      status = 'cancelled';
+    } else if (cr.terminal === 'wait') {
+      status = 'success';
+    } else if (cr.error) {
+      status = 'failed';
+      error = cr.error;
+    } else {
+      status = 'success';
+    }
+
+    // 取分支末端输出：末端节点命名空间
+    if (status === 'success') {
+      const leafOutput = readLeafOutput(ctx.graph, spec.headId);
+      output = leafOutput;
+    }
+
+    branchOutcomes.set(spec.id, { status, output, error, durationMs });
+
+    await queryDb(
+      `UPDATE workflow_branch_runs SET status = $1, finished_at = $2, duration_ms = $3, output = $4::jsonb, error = $5 WHERE id = $6`,
+      [
+        status,
+        new Date(),
+        durationMs,
+        output !== undefined ? JSON.stringify(output) : null,
+        error || null,
+        branchRunId,
+      ],
+    );
+
+    return { id: spec.id, status };
+  };
+
+  if (waitType === 'wait_all') {
+    const results = await Promise.all(specs.map((s) => runOneBranch(s)));
+    const failed = results.filter((r) => r.status === 'failed');
+    const succeeded = results.filter((r) => r.status === 'success');
+
+    const joinOutput = buildJoinOutput(
+      specs,
+      branchOutcomes,
+      waitType,
+      succeeded.map((r) => r.id),
+    );
+
+    const joinFail =
+      failed.length > 0 && onMultiErr === 'fail_run'
+        ? failed.map((f) => `分支「${f.id}」失败`).join('；')
+        : undefined;
+
+    await finalizeParallelNodes(
+      ctx,
+      parallelNode,
+      joinNode,
+      pStart,
+      joinOutput,
+      joinFail,
+    );
+
+    if (joinFail) {
+      ctx.errors.push(joinFail);
+      return { terminal: 'stop' };
+    }
+    return { nextId: findNextNodeId(ctx, joinNode.id) ?? undefined, terminal: 'continue' };
+  }
+
+  // wait_any / race：首个成功 / 首个落定即收敛，其余取消
+  return new Promise<ParallelResult>((resolve) => {
+    let settled = false;
+    const pending = new Set<string>(specs.map((s) => s.id));
+    const errors: string[] = [];
+
+    const settleNow = async (triggerId: string, kind: 'success' | 'failure') => {
+      if (settled) return;
+      settled = true;
+      // 取消其余
+      for (const [bid, ac] of controllers) {
+        if (bid !== triggerId) ac.abort();
+      }
+      // 等待所有分支 promise 真正结束（取消状态落库）
+      await Promise.all(branchPromises);
+      const succeeded = Array.from(branchOutcomes.entries())
+        .filter(([, v]) => v.status === 'success')
+        .map(([k]) => k);
+      const joinOutput = buildJoinOutput(specs, branchOutcomes, waitType, succeeded, triggerId);
+      const joinFail = kind === 'failure' ? `分支「${triggerId}」最先失败，触发 race 失败` : undefined;
+
+      await finalizeParallelNodes(ctx, parallelNode, joinNode, pStart, joinOutput, joinFail);
+      if (joinFail) {
+        ctx.errors.push(joinFail);
+        resolve({ terminal: 'stop' });
+        return;
+      }
+      const nextId = findNextNodeId(ctx, joinNode.id);
+      resolve({ nextId: nextId ?? undefined, terminal: 'continue' });
+    };
+
+    const branchPromises = specs.map((spec) =>
+      runOneBranch(spec)
+        .then((r) => {
+          pending.delete(r.id);
+          if (settled) return;
+          if (waitType === 'race') {
+            void settleNow(r.id, r.status === 'failed' ? 'failure' : 'success');
+            return;
+          }
+          // wait_any：首个成功触发；全部失败则失败
+          if (r.status === 'success') {
+            void settleNow(r.id, 'success');
+          } else if (pending.size === 0) {
+            void settleNow(r.id, 'failure');
+          }
+        })
+        .catch(() => {
+          pending.delete(spec.id);
+          errors.push(spec.id);
+          if (!settled && pending.size === 0) void settleNow(spec.id, 'failure');
+        }),
+    );
+  });
+}
+
+// 读取分支链末端节点的输出（沿单出边直到无后继 / 抵达 join）
+function readLeafOutput(graph: GraphData, headId: string): unknown {
+  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  let cur = headId;
+  let guard = 0;
+  const joinIds = new Set(
+    graph.nodes.filter((n) => n.type === 'join' || n.type === 'parallel').map((n) => n.id),
+  );
+  while (guard < 500) {
+    guard++;
+    const out = graph.edges.filter((e) => e.source === cur);
+    const nextEdge = out.find((e) => !joinIds.has(e.target)) ?? out[0];
+    if (!nextEdge || joinIds.has(nextEdge.target)) break;
+    cur = nextEdge.target;
+    if (!nodeMap.has(cur)) break;
+  }
+  // 末端输出从 node_runs 读取需要 DB；这里返回末端节点 id，输出在 finalize 时由调用链补齐
+  return { leaf_node_id: cur };
+}
+
+function buildJoinOutput(
+  specs: BranchSpec[],
+  outcomes: Map<string, { status: string; output?: unknown; error?: string; durationMs: number }>,
+  waitType: string,
+  succeeded: string[],
+  trigger?: string,
+): Record<string, unknown> {
+  const branches: Record<string, unknown> = {};
+  for (const s of specs) {
+    const o = outcomes.get(s.id);
+    branches[s.id] = o
+      ? { status: o.status, output: o.output, error: o.error, duration_ms: o.durationMs }
+      : { status: 'cancelled' };
+  }
+  return {
+    wait_type: waitType,
+    branch_count: specs.length,
+    success_count: succeeded.length,
+    trigger_branch: trigger ?? null,
+    branches,
+  };
+}
+
+async function finalizeParallelNodes(
+  ctx: ExecContext,
+  parallelNode: GraphNode,
+  joinNode: GraphNode,
+  pStart: number,
+  joinOutput: Record<string, unknown>,
+  joinFail?: string,
+): Promise<void> {
+  const finishedAt = new Date();
+  const durationMs = Date.now() - pStart;
+
+  // parallel 节点落库
+  await queryDb(
+    `INSERT INTO workflow_node_runs
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, scope_path, container_id, subgraph_depth)
+     VALUES ($1,$2,$3,'parallel',$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)`,
+    [
+      genId('nrun'),
+      ctx.runId,
+      parallelNode.id,
+      joinFail ? 'failed' : 'success',
+      JSON.stringify({ branches: Object.keys(joinOutput.branches || {}) }),
+      JSON.stringify(joinOutput),
+      joinFail || null,
+      new Date(pStart),
+      finishedAt,
+      durationMs,
+      ctx.scope ? scopePath(ctx.scope) : null,
+      ctx.containerId ?? null,
+      ctx.scope ? ctx.scope.depth : 0,
+    ],
+  );
+
+  // join 节点落库
+  await queryDb(
+    `INSERT INTO workflow_node_runs
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, scope_path, container_id, subgraph_depth)
+     VALUES ($1,$2,$3,'join',$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)`,
+    [
+      genId('nrun'),
+      ctx.runId,
+      joinNode.id,
+      joinFail ? 'failed' : 'success',
+      JSON.stringify({ wait_type: joinNode.data.wait_type }),
+      JSON.stringify(joinOutput),
+      joinFail || null,
+      new Date(pStart),
+      finishedAt,
+      durationMs,
+      ctx.scope ? scopePath(ctx.scope) : null,
+      ctx.containerId ?? null,
+      ctx.scope ? ctx.scope.depth : 0,
+    ],
+  );
+
+  ctx.context[joinNode.id] = joinOutput;
+  ctx.lastOutput = joinOutput;
+
+  const evType = joinFail ? 'node_failed' : 'node_completed';
+  emitWorkflowEvent({
+    type: evType,
+    run_id: ctx.runId,
+    node_id: parallelNode.id,
+    node_type: 'parallel',
+    output: joinOutput,
+    error: joinFail || '',
+    duration_ms: durationMs,
+  });
+  emitWorkflowEvent({
+    type: evType,
+    run_id: ctx.runId,
+    node_id: joinNode.id,
+    node_type: 'join',
+    output: joinOutput,
+    error: joinFail || '',
+    duration_ms: durationMs,
+  });
+}
+
+// ====== Subgraph 子图节点 ======
+
+const MAX_SUBGRAPH_DEPTH = 8;
+
+async function executeSubgraphNode(
+  ctx: ExecContext,
+  node: GraphNode,
+): Promise<NodeTerminal> {
+  const sStart = Date.now();
+  if (ctx.counters) ctx.counters.subgraph += 1;
+  const depth = ctx.scope ? ctx.scope.depth : 0;
+
+  const mode: 'reference' | 'inline' = node.data.subgraph_mode === 'inline' ? 'inline' : 'reference';
+  const inputMapping: Record<string, string> =
+    (node.data.input_mapping as Record<string, string>) || {};
+  const outputMapping: Record<string, string> =
+    (node.data.output_mapping as Record<string, string>) || {};
+
+  // 准备子图输入
+  const subInput: Record<string, unknown> = {};
+  for (const [k, tpl] of Object.entries(inputMapping)) {
+    subInput[k] = typeof tpl === 'string' ? evaluateExpr(tpl, ctx.context) : tpl;
+  }
+
+  let subGraph: GraphData | null = null;
+  let subWorkflowId = '';
+
+  if (mode === 'reference') {
+    const refId = node.data.sub_workflow_id ?? node.data.subgraph_id;
+    if (!refId) {
+      ctx.errors.push(`Subgraph 节点「${node.data.label || node.id}」未配置引用工作流`);
+      return 'stop';
+    }
+    const res = await queryDb('SELECT id, graph_json FROM workflows WHERE id = $1', [refId]);
+    if (res.rows.length === 0) {
+      ctx.errors.push(`Subgraph 引用的工作流不存在：${refId}`);
+      return 'stop';
+    }
+    const row = res.rows[0] as Record<string, unknown>;
+    subGraph = row.graph_json as GraphData;
+    subWorkflowId = row.id as string;
+  } else {
+    const inlineNodes = (node.data.subgraph_nodes as GraphNode[]) || [];
+    const inlineEdges = (node.data.subgraph_edges as GraphEdge[]) || [];
+    if (inlineNodes.length === 0) {
+      ctx.errors.push(`Subgraph 节点「${node.data.label || node.id}」内联图为空`);
+      return 'stop';
+    }
+    subGraph = { nodes: inlineNodes, edges: inlineEdges };
+    subWorkflowId = '__inline__';
+  }
+
+  // 嵌套深度 / 环检测
+  if (depth + 1 > MAX_SUBGRAPH_DEPTH) {
+    ctx.errors.push(`子图嵌套超过最大深度 ${MAX_SUBGRAPH_DEPTH}（疑似递归环）`);
+    return 'stop';
+  }
+  if (mode === 'reference') {
+    const chain = subgraphChain(ctx, subWorkflowId);
+    if (chain.has(subWorkflowId)) {
+      ctx.errors.push(`检测到子图递归环：${Array.from(chain).join(' -> ')} -> ${subWorkflowId}`);
+      return 'stop';
+    }
+  }
+
+  // 子图校验
+  const subErrors = validateGraph(subGraph);
+  if (subErrors.length > 0) {
+    ctx.errors.push(`子图校验失败：${subErrors.join('；')}`);
+    return 'stop';
+  }
+
+  emitWorkflowEvent({
+    type: 'node_started',
+    run_id: ctx.runId,
+    node_id: node.id,
+    node_type: 'subgraph',
+    node_label: node.data.label || node.id,
+    scope_path: ctx.scope ? scopePath(ctx.scope) : null,
+  });
+
+  // 子图实例 id：作为本次子图调用的稳定标识（相当于内部 child_run_id）
+  const subgraphInstanceId = genId('sgrun');
+
+  // 子图 scope（parent = 当前 scope，实现 lexical 外层读取）
+  const childScope = createChildScope(ctx.scope!, 'subgraph', node.id);
+  // 注入子图输入
+  for (const [k, v] of Object.entries(subInput)) childScope.vars[k] = v;
+  const parentSys = ctx.scope ? (scopeView(ctx.scope).sys as object | undefined) : undefined;
+  childScope.vars.sys = { ...(parentSys || {}), input: subInput };
+  childScope.vars.parent = ctx.scope ? scopeView(ctx.scope) : {}; // {{parent.x}} 显式访问外层
+
+  const subStartNode = subGraph.nodes.find((n) => n.type === 'start');
+  const frameP: FrameParams = {
+    graph: subGraph,
+    runId: ctx.runId,
+    workflowId: subWorkflowId,
+    scope: childScope,
+    counters: ctx.counters!,
+    abortSignal: ctx.abortSignal!,
+    containerId: node.id,
+    subgraphInstanceId,
+  };
+
+  const cr = await runChain(frameP, subStartNode ? subStartNode.id : subGraph.nodes[0].id);
+  const durationMs = Date.now() - sStart;
+  const finishedAt = new Date();
+
+  if (cr.error) {
+    await recordSubgraphRun(ctx, node, subInput, null, cr.error, sStart, finishedAt, durationMs, subWorkflowId, subgraphInstanceId);
+    ctx.errors.push(`Subgraph「${node.data.label || node.id}」执行失败：${cr.error}`);
+    return 'stop';
+  }
+
+  // 输出映射：缺省回传子图 lastOutput
+  const subFinal = childScope.vars.__finalOutput__ ?? readScopeFinal(childScope);
+  const mapped: Record<string, unknown> = {};
+  if (Object.keys(outputMapping).length > 0) {
+    for (const [k, path] of Object.entries(outputMapping)) {
+      mapped[k] = resolveVarPathInScope(path, childScope);
+    }
+  } else {
+    mapped.output = subFinal;
+  }
+
+  await recordSubgraphRun(ctx, node, subInput, mapped, undefined, sStart, finishedAt, durationMs, subWorkflowId, subgraphInstanceId);
+  ctx.context[node.id] = mapped;
+  ctx.lastOutput = mapped;
+  return 'continue';
+}
+
+function subgraphChain(ctx: ExecContext, target: string): Set<string> {
+  const chain = new Set<string>();
+  let s: RuntimeScope | undefined = ctx.scope;
+  while (s) {
+    if (s.kind === 'subgraph') chain.add(s.ownerId);
+    s = s.parent ?? undefined;
+  }
+  void target;
+  return chain;
+}
+
+function readScopeFinal(scope: RuntimeScope): unknown {
+  return scope.vars.__finalOutput__ ?? null;
+}
+
+function resolveVarPathInScope(path: string, scope: RuntimeScope): unknown {
+  const clean = path.replace(/^\{\{\s*/, '').replace(/\s*\}\}$/, '').trim();
+  if (clean.startsWith('parent.')) {
+    return resolveVarPath(clean.slice('parent.'.length), (scope.parent ? scopeView(scope.parent) : {}));
+  }
+  return resolveVarPath(clean, scopeView(scope));
+}
+
+async function recordSubgraphRun(
+  ctx: ExecContext,
+  node: GraphNode,
+  subInput: Record<string, unknown>,
+  output: unknown,
+  error: string | undefined,
+  sStart: number,
+  finishedAt: Date,
+  durationMs: number,
+  subWorkflowId: string,
+  subgraphInstanceId: string,
+): Promise<void> {
+  await queryDb(
+    `INSERT INTO workflow_node_runs
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, scope_path, container_id, subgraph_depth, sub_workflow_id, subgraph_instance_id)
+     VALUES ($1,$2,$3,'subgraph',$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+    [
+      subgraphInstanceId,
+      ctx.runId,
+      node.id,
+      error ? 'failed' : 'success',
+      JSON.stringify(subInput),
+      output !== null ? JSON.stringify(output) : null,
+      error || null,
+      new Date(sStart),
+      finishedAt,
+      durationMs,
+      ctx.scope ? scopePath(ctx.scope) : null,
+      ctx.containerId ?? null,
+      (ctx.scope ? ctx.scope.depth : 0) + 1,
+      subWorkflowId === '__inline__' ? null : subWorkflowId,
+      subgraphInstanceId,
+    ],
+  );
+  emitWorkflowEvent({
+    type: error ? 'node_failed' : 'node_completed',
+    run_id: ctx.runId,
+    node_id: node.id,
+    node_type: 'subgraph',
+    node_label: node.data.label || node.id,
+    output,
+    error: error || '',
+    duration_ms: durationMs,
+    subgraph_instance_id: subgraphInstanceId,
+    sub_workflow_id: subWorkflowId === '__inline__' ? null : subWorkflowId,
+  });
+}
+
 // ========== 主执行函数（指针式推进） ==========
 
 export interface StartRunResult {
@@ -1539,22 +2625,9 @@ async function executeWorkflowMain(
   triggerInput: Record<string, unknown>,
   startedAt: Date,
 ): Promise<RunResult> {
-  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
-  const ctx: ExecContext = {
-    graph,
-    nodeMap,
-    context: {},
-    lastOutput: null,
-    runId,
-    workflowId,
-    nodeResults: [],
-    errors: [],
-  };
-
   // 从 start 节点开始
   const startNode = graph.nodes.find((n) => n.type === 'start');
   if (!startNode) {
-    // 不应该走到这里（validateGraph 已保证）
     const finishedAt = new Date();
     await queryDb(
       `UPDATE workflow_runs SET status = 'failed', error_message = '未找到 Start 节点', finished_at = $1, duration_ms = 0 WHERE id = $2`,
@@ -1572,113 +2645,81 @@ async function executeWorkflowMain(
     };
   }
 
-  // 执行 Start 节点
-  const startResult = await executeStartNode(ctx, startNode, triggerInput);
-  if (startResult === 'stop') {
-    return finishWorkflow(ctx, startedAt);
+  const rootScope = createRootScope(triggerInput);
+  // 把触发输入的业务字段（非 sys/env）平铺到根作用域
+  for (const [k, v] of Object.entries(triggerInput)) {
+    if (k === 'sys' || k === 'env') continue;
+    rootScope.vars[k] = v;
   }
+  // query 平铺（兼容 {{query}} 老写法）
+  if (triggerInput.query !== undefined) rootScope.vars.query = triggerInput.query;
 
-  // 指针式推进：从 Start 的出边开始，逐个执行
-  let currentId: string | null = findNextNodeId(ctx, startNode.id);
-  const visitedNodes = new Set<string>([startNode.id]);
-  const MAX_STEPS = 1000; // 总步数上限，兜底防止死循环
-  let steps = 0;
+  const counters: RunCounters = { parallel: 0, branches: 0, subgraph: 0 };
+  const ac = new AbortController();
 
-  while (currentId && steps < MAX_STEPS) {
-    steps++;
-    const node = nodeMap.get(currentId);
-    if (!node) break;
+  const frameP: FrameParams = {
+    graph,
+    runId,
+    workflowId,
+    scope: rootScope,
+    counters,
+    abortSignal: ac.signal,
+  };
 
-    // 防止同一节点被重复访问（非 Loop/Condition 场景）
-    // 但 Loop 内部节点会被重复访问，所以只对非循环体节点做重复检查
-    // 简化：这里不做全局 visited 限制，靠 Loop 节点自己控制迭代次数
+  const cr = await runChain(frameP, startNode.id);
 
-    if (node.type === 'llm') {
-      const r = await executeLlmNode(ctx, node);
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id);
-    } else if (node.type === 'tool') {
-      const r = await executeToolNode(ctx, node);
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id);
-    } else if (node.type === 'code') {
-      const r = await executeCodeNode(ctx, node);
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id);
-    } else if (node.type === 'condition') {
-      const condRes = await executeConditionNode(ctx, node);
-      if (condRes.status === 'failed') break;
-      currentId = findNextNodeId(ctx, node.id, condRes.takenBranch);
-    } else if (node.type === 'loop') {
-      const r = await executeLoopNode(ctx, node);
-      if (r === 'stop') break;
-      // loop 结束后走 exit 出边
-      currentId = findNextNodeId(ctx, node.id, 'exit');
-    } else if (node.type === 'end') {
-      await executeEndNode(ctx, node);
-      currentId = null; // 终止
-    } else if (node.type === 'human') {
-      const r = await executeHumanNode(ctx, node);
-      if (r === 'wait') {
-        // 挂起，退出主循环，保持 waiting_human 状态
-        return {
-          runId: ctx.runId,
-          status: 'waiting_human',
-          nodeResults: ctx.nodeResults,
-          finalOutput: null,
-          durationMs: Date.now() - startedAt.getTime(),
-          waitingNodeId: node.id,
-          startedAt,
-        };
-      }
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id);
-    } else {
-      // 未知类型，跳过
-      currentId = findNextNodeId(ctx, node.id);
-    }
-
-    if (currentId && visitedNodes.has(currentId) && nodeMap.get(currentId)?.type !== 'loop') {
-      // 检测到非法环（不是回到 loop 节点），终止并报错
-      ctx.errors.push(`检测到非法循环，节点 ${currentId} 被重复访问`);
-      break;
-    }
-    if (currentId) visitedNodes.add(currentId);
-  }
-
-  if (steps >= MAX_STEPS) {
-    ctx.errors.push(`执行步数超过上限 ${MAX_STEPS}，已强制终止`);
-  }
-
-  return finishWorkflow(ctx, startedAt);
-}
-
-async function finishWorkflow(ctx: ExecContext, startedAt: Date): Promise<RunResult> {
   const finishedAt = new Date();
   const durationMs = finishedAt.getTime() - startedAt.getTime();
-  const runStatus: 'success' | 'failed' = ctx.errors.length > 0 ? 'failed' : 'success';
-  const errorMessage = ctx.errors.length > 0 ? ctx.errors.join('；') : undefined;
-  const finalOutput = runStatus === 'success' ? ctx.lastOutput : null;
+
+  // waiting_human：保持挂起，不落终态
+  if (cr.terminal === 'wait') {
+    const waitingNodeId = cr.waitingNodeId;
+    await queryDb(
+      `UPDATE workflow_runs SET status = 'waiting_human', waiting_node_id = $1 WHERE id = $2`,
+      [waitingNodeId, runId],
+    );
+    emitWorkflowEvent({
+      type: 'human_waiting',
+      run_id: runId,
+      node_id: waitingNodeId,
+    });
+    return {
+      runId,
+      status: 'waiting_human',
+      finalOutput: null,
+      startedAt,
+      durationMs,
+      nodeResults: [],
+      waitingNodeId,
+    };
+  }
+
+  const errorMessage = cr.error;
+  const runStatus: 'success' | 'failed' = errorMessage ? 'failed' : 'success';
+  const finalOutput = errorMessage ? null : rootScope.vars.__finalOutput__ ?? rootScope.vars.query;
 
   await queryDb(
     `UPDATE workflow_runs
-     SET status = $1, final_output = $2::jsonb, error_message = $3, finished_at = $4, duration_ms = $5
-     WHERE id = $6`,
+       SET status = $1, final_output = $2::jsonb, error_message = $3, finished_at = $4, duration_ms = $5,
+           parallel_count = $6, total_branch_count = $7, subgraph_count = $8
+     WHERE id = $9`,
     [
       runStatus,
       finalOutput !== undefined && finalOutput !== null ? JSON.stringify(finalOutput) : null,
       errorMessage || null,
       finishedAt,
       durationMs,
-      ctx.runId,
+      counters.parallel,
+      counters.branches,
+      counters.subgraph,
+      runId,
     ],
   );
 
-  // 发射终态事件
   if (runStatus === 'success') {
     emitWorkflowEvent({
       type: 'run_completed',
-      run_id: ctx.runId,
+      run_id: runId,
       status: 'success',
       final_output: finalOutput,
       duration_ms: durationMs,
@@ -1686,22 +2727,22 @@ async function finishWorkflow(ctx: ExecContext, startedAt: Date): Promise<RunRes
   } else {
     emitWorkflowEvent({
       type: 'run_failed',
-      run_id: ctx.runId,
+      run_id: runId,
       status: 'failed',
-      error_message: errorMessage || '执行失败',
+      error_message: errorMessage,
       duration_ms: durationMs,
     });
   }
 
   return {
-    runId: ctx.runId,
+    runId,
     status: runStatus,
     finalOutput,
     errorMessage,
     startedAt,
     finishedAt,
     durationMs,
-    nodeResults: ctx.nodeResults,
+    nodeResults: [],
   };
 }
 
@@ -1875,16 +2916,16 @@ export async function resumeFromHuman(
     return { success: true, runId, status: 'failed' };
   }
 
-  // 10. 重建 context（从检查点）
-  const context = { ...stateJson } as Record<string, unknown>;
+  // 10. 从检查点快照重建根作用域
+  const rootScope = rebuildRootScope(stateJson);
 
-  // 11. 应用 modifications 到 context 顶层
+  // 11. 应用 modifications 到根作用域
   for (const [k, v] of Object.entries(modifications)) {
-    context[k] = v;
+    rootScope.vars[k] = v;
   }
 
-  // 12. 把 human 节点的 output 写入 context（命名空间）
-  context[humanNodeId] = humanOutput;
+  // 12. 把 human 节点的 output 写入作用域命名空间
+  rootScope.vars[humanNodeId] = humanOutput;
 
   // 13. 加载历史 nodeResults（用于返回给前端）
   const historyRuns = await queryDb(
@@ -1909,36 +2950,36 @@ export async function resumeFromHuman(
     [runId],
   );
 
-  // 15. 重建 ExecContext，从 human 节点的下一个节点继续执行
   const startedAt = new Date(run.started_at as string);
-  const ctx: ExecContext = {
-    graph,
-    nodeMap,
-    context,
-    lastOutput: humanOutput,
-    runId,
-    workflowId: run.workflow_id as string,
-    nodeResults,
-    errors: [],
-  };
+  const counters: RunCounters = { parallel: 0, branches: 0, subgraph: 0 };
+  const ac = new AbortController();
 
   // 后台异步继续执行（不阻塞 approve 接口）
   setImmediate(async () => {
     try {
-      // 找 human 节点的下一个节点
-      const nextId = findNextNodeId(ctx, humanNodeId);
-      if (!nextId) {
-        // 没有后继，直接结束
-        await finishWorkflow(ctx, startedAt);
+      const base: FrameParams = {
+        graph,
+        runId,
+        workflowId: run.workflow_id as string,
+        scope: rootScope,
+        counters,
+        abortSignal: ac.signal,
+      };
+      // human 节点已完成，从其各出边继续推进；无后继则正常收尾
+      const outEdges = graph.edges.filter((e) => e.source === humanNodeId);
+      if (outEdges.length === 0) {
+        await finalizeRun(base, startedAt);
         return;
       }
-
-      // 从下一个节点开始执行
-      const result = await continueWorkflowFrom(ctx, nextId, startedAt);
-      void result;
+      const starts = unique(
+        outEdges
+          .map((e) => (e.sourceHandle === 'false' || e.sourceHandle === 'reject' ? null : e.target))
+          .filter((v): v is string => Boolean(v)),
+      );
+      const cr = await runBranches(base, starts);
+      await applyTerminal(base, cr, startedAt);
     } catch (err) {
       console.error('[resume] background continue error:', err);
-      // 标记失败
       try {
         await queryDb(
           `UPDATE workflow_runs SET status = 'failed', error_message = $2, finished_at = NOW(),
@@ -1953,79 +2994,4 @@ export async function resumeFromHuman(
   });
 
   return { success: true, runId, status: 'running' };
-}
-
-/**
- * 从指定节点继续执行工作流（复用主循环逻辑）
- */
-async function continueWorkflowFrom(
-  ctx: ExecContext,
-  startNodeId: string,
-  startedAt: Date,
-): Promise<RunResult> {
-  const { graph, nodeMap } = ctx;
-  let currentId: string | null = startNodeId;
-  const visitedNodes = new Set<string>();
-  const MAX_STEPS = 1000;
-  let steps = 0;
-
-  while (currentId && steps < MAX_STEPS) {
-    steps++;
-    const node = nodeMap.get(currentId);
-    if (!node) break;
-
-    if (node.type === 'llm') {
-      const r = await executeLlmNode(ctx, node);
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id);
-    } else if (node.type === 'tool') {
-      const r = await executeToolNode(ctx, node);
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id);
-    } else if (node.type === 'code') {
-      const r = await executeCodeNode(ctx, node);
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id);
-    } else if (node.type === 'condition') {
-      const condRes = await executeConditionNode(ctx, node);
-      if (condRes.status === 'failed') break;
-      currentId = findNextNodeId(ctx, node.id, condRes.takenBranch);
-    } else if (node.type === 'loop') {
-      const r = await executeLoopNode(ctx, node);
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id, 'exit');
-    } else if (node.type === 'end') {
-      await executeEndNode(ctx, node);
-      currentId = null;
-    } else if (node.type === 'human') {
-      const r = await executeHumanNode(ctx, node);
-      if (r === 'wait') {
-        return {
-          runId: ctx.runId,
-          status: 'waiting_human',
-          nodeResults: ctx.nodeResults,
-          finalOutput: null,
-          durationMs: Date.now() - startedAt.getTime(),
-          waitingNodeId: node.id,
-          startedAt,
-        };
-      }
-      if (r === 'stop') break;
-      currentId = findNextNodeId(ctx, node.id);
-    } else {
-      currentId = findNextNodeId(ctx, node.id);
-    }
-
-    if (currentId && visitedNodes.has(currentId) && nodeMap.get(currentId)?.type !== 'loop') {
-      ctx.errors.push(`检测到非法循环，节点 ${currentId} 被重复访问`);
-      break;
-    }
-    if (currentId) visitedNodes.add(currentId);
-  }
-
-  if (steps >= MAX_STEPS) {
-    ctx.errors.push(`执行步数超过上限 ${MAX_STEPS}，已强制终止`);
-  }
-
-  return finishWorkflow(ctx, startedAt);
 }

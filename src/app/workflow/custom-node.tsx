@@ -19,6 +19,8 @@ import {
   Layers,
   Clock,
   PauseCircle,
+  SplitSquareHorizontal,
+  Combine,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { NodeData } from '@/lib/types';
@@ -104,6 +106,22 @@ const typeConfig = {
     bg: 'bg-slate-500/10',
     textColor: 'text-slate-400',
   },
+  parallel: {
+    icon: SplitSquareHorizontal,
+    label: '并行',
+    color: 'from-fuchsia-500 to-pink-400',
+    border: 'border-fuchsia-500/50',
+    bg: 'bg-fuchsia-500/10',
+    textColor: 'text-fuchsia-400',
+  },
+  join: {
+    icon: Combine,
+    label: '汇聚',
+    color: 'from-teal-500 to-emerald-400',
+    border: 'border-teal-500/50',
+    bg: 'bg-teal-500/10',
+    textColor: 'text-teal-400',
+  },
 };
 
 const statusConfig = {
@@ -184,6 +202,18 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
             {typeof data._iteration === 'number' && (
               <span className="ml-auto">{data._iteration}/{data.loop_count}</span>
             )}
+          </div>
+        )}
+        {type === 'parallel' && (
+          <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground flex items-center gap-1">
+            <SplitSquareHorizontal className="h-3 w-3 inline" />
+            {data.branches?.length || 0} 分支 · {data.concurrency_policy || 'wait_all'}
+          </div>
+        )}
+        {type === 'join' && (
+          <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground flex items-center gap-1">
+            <Combine className="h-3 w-3 inline" />
+            {data.join_policy || 'wait_all'}
           </div>
         )}
         {type === 'human' && (

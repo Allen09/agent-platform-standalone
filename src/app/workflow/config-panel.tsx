@@ -33,6 +33,26 @@ import { Separator } from '@/components/ui/separator';
 import { useWorkflowStore } from './workflow-store';
 import type { InputVar, SwitchCase, ErrorStrategy } from '@/lib/types';
 
+function safeStringify(v: unknown): string {
+  if (v === undefined || v === null) return '';
+  try {
+    return JSON.stringify(v, null, 2);
+  } catch {
+    return '';
+  }
+}
+
+function safeParseJSON(text: string, fallback: Record<string, unknown>): Record<string, unknown> {
+  const t = text.trim();
+  if (!t) return {};
+  try {
+    const parsed = JSON.parse(t);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 export function ConfigPanel() {
   const {
     selectedNodeId,
@@ -660,28 +680,210 @@ export function ConfigPanel() {
             {nodeType === 'subgraph' && (
               <div className="space-y-4">
                 <div>
-                  <Label className="text-xs font-medium text-slate-300">子图 ID</Label>
+                  <Label className="text-xs font-medium text-slate-300">模式</Label>
+                  <Select
+                    value={data.subgraph_mode === 'inline' ? 'inline' : 'reference'}
+                    onValueChange={(v: 'reference' | 'inline') =>
+                      updateNodeData(node.id, { subgraph_mode: v })
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="reference">引用工作流（reference）</SelectItem>
+                      <SelectItem value="inline">内联子图（inline）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {data.subgraph_mode !== 'inline' ? (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">子工作流 ID</Label>
+                    <Input
+                      value={data.sub_workflow_id || ''}
+                      onChange={(e) =>
+                        updateNodeData(node.id, { sub_workflow_id: e.target.value })
+                      }
+                      className="h-8 text-sm font-mono bg-slate-800 border-slate-700 mt-1.5"
+                      placeholder="wf-xxxxxxxx"
+                    />
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      运行时从 workflows 表解析该工作流；删除被引用工作流会被 RESTRICT 阻止。
+                    </p>
+                  </div>
+                ) : (
+                  <div className="text-xs text-slate-500 bg-slate-800/50 p-2 rounded space-y-1">
+                    <p>内联节点数: {data.subgraph_nodes?.length || 0}</p>
+                    <p>内联边数: {data.subgraph_edges?.length || 0}</p>
+                    <p className="text-slate-400">内联子图编辑能力在当前版本以数据形式保存。</p>
+                  </div>
+                )}
+
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">
+                    输入映射（JSON：子图入参 = {"{{外层表达式}}"}）
+                  </Label>
+                  <textarea
+                    value={safeStringify(data.input_mapping)}
+                    onChange={(e) =>
+                      updateNodeData(node.id, {
+                        input_mapping: safeParseJSON(e.target.value, {}),
+                      })
+                    }
+                    rows={4}
+                    className="w-full mt-1.5 text-[11px] font-mono bg-slate-800 border border-slate-700 rounded p-2 text-slate-200"
+                    spellCheck={false}
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">
+                    输出映射（JSON：本节点字段 = 子图内路径）
+                  </Label>
+                  <textarea
+                    value={safeStringify(data.output_mapping)}
+                    onChange={(e) =>
+                      updateNodeData(node.id, {
+                        output_mapping: safeParseJSON(e.target.value, {}),
+                      })
+                    }
+                    rows={4}
+                    className="w-full mt-1.5 text-[11px] font-mono bg-slate-800 border border-slate-700 rounded p-2 text-slate-200"
+                    spellCheck={false}
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    留空时默认回传 {"{{ output: 子图终态 }}"}。
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* Parallel 并行节点 */}
+            {nodeType === 'parallel' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">并发收敛策略</Label>
+                  <Select
+                    value={data.concurrency_policy || 'wait_all'}
+                    onValueChange={(v: 'wait_all' | 'wait_first' | 'wait_n') =>
+                      updateNodeData(node.id, { concurrency_policy: v })
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="wait_all">等待全部完成（wait_all）</SelectItem>
+                      <SelectItem value="wait_first">等待首个完成（wait_first）</SelectItem>
+                      <SelectItem value="wait_n">等待 N 个完成（wait_n）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                {data.concurrency_policy === 'wait_n' && (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">需要完成的分支数 N</Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      value={data.wait_n_count ?? 1}
+                      onChange={(e) =>
+                        updateNodeData(node.id, { wait_n_count: Number(e.target.value) })
+                      }
+                      className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5"
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-xs font-medium text-slate-300">
+                      分支（{data.branches?.length || 0}）
+                    </Label>
+                  </div>
+                  <p className="text-[10px] text-slate-500">
+                    分支入口节点为 parallel 各出边的目标节点；请在画布上从本节点拖出多条边，并为每条边设置 branch handle。
+                  </p>
+                  {(data.branches || []).map((b, i) => (
+                    <div
+                      key={b.id}
+                      className="flex items-center gap-2 text-[11px] font-mono text-slate-300 bg-slate-800/60 border border-slate-700 rounded px-2 py-1.5"
+                    >
+                      <span className="text-fuchsia-400">#{i + 1}</span>
+                      <span>{b.id}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">绑定 Join 节点 ID（可选）</Label>
                   <Input
-                    value={data.subgraph_id || ''}
-                    onChange={(e) => updateNodeData(node.id, { subgraph_id: e.target.value })}
+                    value={data.join_for || ''}
+                    onChange={(e) => updateNodeData(node.id, { join_for: e.target.value })}
                     className="h-8 text-sm font-mono bg-slate-800 border-slate-700 mt-1.5"
-                    placeholder="subgraph_xxx"
+                    placeholder="留空则自动解析汇聚节点"
                   />
                 </div>
-                <div className="flex items-center justify-between">
-                  <Label className="text-xs font-medium text-slate-300">折叠显示</Label>
-                  <Switch
-                    checked={data.subgraph_collapsed || false}
-                    onCheckedChange={(c) => updateNodeData(node.id, { subgraph_collapsed: c })}
-                    className="scale-90"
-                  />
+              </div>
+            )}
+
+            {/* Join 汇聚节点 */}
+            {nodeType === 'join' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">汇聚等待策略</Label>
+                  <Select
+                    value={data.join_policy || 'wait_all'}
+                    onValueChange={(v: 'wait_all' | 'wait_first' | 'wait_n') =>
+                      updateNodeData(node.id, {
+                        join_policy: v,
+                        wait_type: v === 'wait_all' ? 'wait_all' : 'wait_any',
+                      })
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="wait_all">等待全部分支（wait_all）</SelectItem>
+                      <SelectItem value="wait_first">首个成功即收敛（wait_first）</SelectItem>
+                      <SelectItem value="wait_n">达到 N 个成功即收敛（wait_n）</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
-                <Button variant="outline" size="sm" className="w-full text-xs">
-                  编辑子图内容
-                </Button>
-                <div className="text-xs text-slate-500 bg-slate-800/50 p-2 rounded">
-                  <p>子图节点数: {data.subgraph_nodes?.length || 0}</p>
-                  <p>子图边数: {data.subgraph_edges?.length || 0}</p>
+
+                {data.join_policy === 'wait_n' && (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">最少成功分支数</Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      value={data.min_count ?? 1}
+                      onChange={(e) =>
+                        updateNodeData(node.id, { min_count: Number(e.target.value) })
+                      }
+                      className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">多分支错误处理</Label>
+                  <Select
+                    value={data.on_multiple_errors || 'fail_run'}
+                    onValueChange={(v: 'fail_run' | 'ignore' | 'partial') =>
+                      updateNodeData(node.id, { on_multiple_errors: v })
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="fail_run">任一失败即工作流失败</SelectItem>
+                      <SelectItem value="ignore">忽略失败分支</SelectItem>
+                      <SelectItem value="partial">允许部分成功</SelectItem>
+                    </SelectContent>
+                  </Select>
                 </div>
               </div>
             )}

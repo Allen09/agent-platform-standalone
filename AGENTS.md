@@ -184,12 +184,16 @@ src/
 ### 4. Workflow 编排画布
 - **可视化画布**: 基于 React Flow，节点拖拽、连线、删除
 - **交互**: Ctrl+滚轮缩放、空格+拖拽平移、选中节点可删除
-- **节点类型**: Start（输入变量）、End（输出）、LLM（模型+技能+提示词）、Tool（MCP工具+参数映射）
+- **节点类型**: Start（输入变量）、End（输出）、LLM（模型+技能+提示词）、Tool（MCP工具+参数）、Parallel（并行分支）、Join（汇聚）、Subgraph（子图）
 - **配置面板**: 右侧三 Tab（参数/设置/备注）
 - **节点操作**: 复制/粘贴/删除/禁用/重命名
-- **变量引用**: `{{node_id.field}}`、`{{sys.query}}`、`{{env.VAR}}` 语法
-- **图校验**: 节点ID唯一、恰一个Start、至少一个End、边引用有效
-- **模拟执行**: 按拓扑排序依次执行节点，高亮状态，输出执行日志
+- **变量引用**: `{{node_id.field}}`、`{{sys.query}}`、`{{env.VAR}}`、子图内 `{{parent.x}}` 语法
+- **图校验**: 节点ID唯一、恰一个Start、至少一个End、边引用有效；Parallel 分支入口存在、绑定 Join 合法；Join 至少 2 条入边；Subgraph 引用工作流存在且至多 1 条出边
+- **执行**: frame 化 `runChain` 驱动，普通段线性推进，进入 Parallel 时用 `Promise.all` 真并发执行各分支链
+- **并行/汇聚 (Parallel/Join)**: Parallel 显式 `branches[]`（或由出边推导），绑定 Join（`join_for` / `__join__` handle / 约定命名）；Join 策略 `wait_all`（全部分支成功）/ `wait_first`（首个成功即收敛）/ `wait_n`（达到 N 个成功）；多错误策略 `fail_run` / `ignore` / `partial`；分支输出经 `buildJoinOutput` 汇总
+- **子图 (Subgraph)**: 支持引用其他工作流（`subgraph_mode=workflow_ref` + `sub_workflow_id`）或内联图（`inline`）；独立 lexical 作用域（可读外层、写不泄漏），`input_mapping` / `output_mapping`；嵌套深度上限 + 递归环检测（`subgraphChain`）；每次调用生成 `subgraph_instance_id`（如 sgrun_xxx），子节点以其为 `parent_node_run_id` 支持下钻
+- **可观测**: node_started/completed/failed 事件携带 `scope_path` / `container_id` / `branch_id`；`workflow_branch_runs` 表记录并行分支；节点成功写检查点
+- **Schema 迁移**: `engine.ts` ensureSchema 幂等 ALTER/CREATE，新增 node_runs 列（scope_path/container_id/branch_id/subgraph_depth/subgraph_instance_id/sub_workflow_id/parent_node_run_id）与 runs 列（parallel_count/total_branch_count/subgraph_count/active_branches）
 
 ### 5. 对话界面
 - **流式聊天**: 打字机效果的流式回复（模拟）

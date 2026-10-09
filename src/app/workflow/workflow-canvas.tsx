@@ -156,6 +156,8 @@ const nodeTypes: NodeTypes = {
   human: CustomNode,
   code: CustomNode,
   subgraph: CustomNode,
+  parallel: CustomNode,
+  join: CustomNode,
 };
 
 function WorkflowCanvasInner() {

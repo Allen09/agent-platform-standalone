@@ -32,6 +32,13 @@ export async function GET(
       finished_at: n.finished_at ? new Date(n.finished_at as string).toISOString() : '',
       duration_ms: n.duration_ms,
       iteration: n.iteration,
+      branch_id: n.branch_id ?? null,
+      scope_path: n.scope_path ?? null,
+      parent_node_run_id: n.parent_node_run_id ?? null,
+      child_run_id: n.child_run_id ?? null,
+      subgraph_run_id: n.subgraph_run_id ?? null,
+      subgraph_instance_id: n.subgraph_instance_id ?? null,
+      sub_workflow_id: n.sub_workflow_id ?? null,
     }));
 
     return apiSuccess({

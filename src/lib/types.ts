@@ -179,7 +179,9 @@ export type NodeType =
   | 'loop'
   | 'human'
   | 'code'
-  | 'subgraph';
+  | 'subgraph'
+  | 'parallel'
+  | 'join';
 
 export type ErrorStrategy = 'abort' | 'retry' | 'fallback' | 'fail_branch';
 
@@ -258,9 +260,23 @@ export interface NodeData {
 
   // Subgraph 子图节点
   subgraph_id?: string;
+  sub_workflow_id?: string;
+  subgraph_mode?: 'reference' | 'inline';
   subgraph_nodes?: WorkflowNode[];
   subgraph_edges?: WorkflowEdge[];
   subgraph_collapsed?: boolean;
+  input_mapping?: Record<string, unknown>;
+  output_mapping?: Record<string, unknown>;
+
+  // --- Phase 5 并行 / Join ---
+  concurrency_policy?: 'wait_all' | 'wait_first' | 'wait_n';
+  wait_n_count?: number;
+  branches?: ParallelBranch[];
+  join_for?: string;
+  join_policy?: 'wait_all' | 'wait_first' | 'wait_n';
+  wait_type?: 'wait_all' | 'wait_any' | 'race';
+  min_count?: number;
+  on_multiple_errors?: 'fail_run' | 'ignore' | 'partial';
 
   // 运行时状态
   _status?: 'idle' | 'running' | 'success' | 'error' | 'skipped' | 'pending_human' | 'waiting_human';
@@ -271,11 +287,17 @@ export interface NodeData {
   _iteration?: number; // 循环迭代次数
 }
 
+export interface ParallelBranch {
+  id: string;
+  index?: number;
+  headId: string;
+  endId?: string;
+}
+
 export interface InputVar {
   name: string;
   type: 'string' | 'number' | 'boolean' | 'object';
-  required: boolean;
-  default_value?: string | number | boolean | Record<string, unknown>;
+  required: boolean;  default_value?: string | number | boolean | Record<string, unknown>;
 }
 
 export interface SwitchCase {
