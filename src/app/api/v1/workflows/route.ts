@@ -1,6 +1,7 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { AUDIT, recordAudit } from '@/lib/audit';
+import { validateGraph } from './engine';
 
 function genId(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
@@ -35,6 +36,18 @@ export async function POST(request: Request) {
     const name = body.name || '未命名工作流';
     const description = body.description || '';
     const graphJson = body.graph_json || { nodes: [], edges: [] };
+
+    // 保存前结构校验（非空图才校验，空画布允许创建）
+    if (graphJson && Array.isArray(graphJson.nodes) && graphJson.nodes.length > 0) {
+      const { rows: allWf } = await queryDb('SELECT id FROM workflows');
+      const knownIds = new Set<string>(
+        (allWf as { id: string }[]).map((r) => String(r.id)).filter((x) => x !== id),
+      );
+      const structErrors = validateGraph(graphJson, { currentWorkflowId: id, knownWorkflowIds: knownIds });
+      if (structErrors.length > 0) {
+        return apiError(`工作流结构校验失败：${structErrors.join('；')}`, 1, 400);
+      }
+    }
 
     const { rows } = await queryDb(
       'INSERT INTO workflows (id, name, description, graph_json) VALUES ($1, $2, $3, $4) RETURNING id, name, description, graph_json, created_at, updated_at',

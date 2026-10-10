@@ -1,6 +1,7 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { AUDIT, recordAudit } from '@/lib/audit';
+import { findWorkflowReferences, validateGraph } from '../engine';
 
 export const runtime = 'nodejs';
 
@@ -39,6 +40,25 @@ export async function PUT(
   try {
     const { id } = await params;
     const body = await request.json();
+
+    // 更新前结构校验（非法图不覆盖原有合法图）
+    if (
+      body.graph_json !== undefined &&
+      Array.isArray(body.graph_json?.nodes) &&
+      body.graph_json.nodes.length > 0
+    ) {
+      const { rows: allWf } = await queryDb('SELECT id FROM workflows');
+      const knownIds = new Set<string>(
+        (allWf as { id: string }[]).map((r) => String(r.id)).filter((x) => x !== id),
+      );
+      const structErrors = validateGraph(body.graph_json, {
+        currentWorkflowId: id,
+        knownWorkflowIds: knownIds,
+      });
+      if (structErrors.length > 0) {
+        return apiError(`工作流结构校验失败：${structErrors.join('；')}`, 1, 400);
+      }
+    }
 
     const fields: string[] = [];
     const values: unknown[] = [];
@@ -120,6 +140,17 @@ export async function DELETE(
 ) {
   try {
     const { id } = await params;
+
+    // RESTRICT：若该工作流正被其它工作流的子图节点引用，拒绝删除
+    const referrers = await findWorkflowReferences(id);
+    if (referrers.length > 0) {
+      return apiError(
+        `该工作流正被子工作流节点引用，无法删除。请先删除引用方工作流：${referrers.join(', ')}`,
+        1,
+        409,
+      );
+    }
+
     await queryDb('DELETE FROM workflows WHERE id = $1', [id]);
 
     const actor = await getCurrentUser(request).catch(() => null);
