@@ -680,9 +680,11 @@ export function validateGraph(
         errors.push(`Parallel 节点「${node.data.label || node.id}」绑定的 join 节点 ${joinFor} 不存在或类型错误`);
       }
     } else if (node.type === 'join') {
-      const joinPolicy: string = (node.data.join_policy as string) || 'wait_all';
+      const joinPolicyRaw: string = (node.data.join_policy as string) || (node.data.wait_type as string) || 'wait_all';
+      const joinPolicy =
+        joinPolicyRaw === 'race' ? 'wait_all' : joinPolicyRaw === 'wait_any' ? 'wait_first' : joinPolicyRaw;
       if (!(['wait_all', 'wait_first', 'wait_n'] as string[]).includes(joinPolicy)) {
-        errors.push(`Join 节点「${node.data.label || node.id}」汇聚策略非法：${joinPolicy}`);
+        errors.push(`Join 节点「${node.data.label || node.id}」汇聚策略非法：${joinPolicyRaw}`);
       }
       if ((inCount[node.id] || 0) < 2) {
         errors.push(`Join 节点「${node.data.label || node.id}」至少需要 2 条入边，当前 ${inCount[node.id] || 0} 条`);
@@ -2082,11 +2084,30 @@ async function executeParallelRegion(
     scope_path: ctx.scope ? scopePath(ctx.scope) : null,
   });
 
+  // 汇聚/并发策略：兼容 join_policy / concurrency_policy / wait_type 多套字段，统一归一
+  //  - wait_all / wait_n → 等待全部（wait_n 近似等待全部）
+  //  - wait_first / wait_any → 等待首个【成功】分支
+  //  - race → 等待首个【落定】(成功或失败都算)
+  const rawPolicy: string =
+    (joinNode.data.join_policy as string) ||
+    (joinNode.data.wait_type as string) ||
+    (parallelNode.data.concurrency_policy as string) ||
+    'wait_all';
   const waitType: 'wait_all' | 'wait_any' | 'race' =
-    (joinNode.data.wait_type as 'wait_all' | 'wait_any' | 'race') || 'wait_all';
+    rawPolicy === 'race'
+      ? 'race'
+      : rawPolicy === 'wait_first' || rawPolicy === 'wait_any'
+        ? 'wait_any'
+        : 'wait_all';
   const minCount = Math.max(1, Number(joinNode.data.min_count) || specs.length);
+  // 多分支失败策略：优先读 parallel 的 error_policy，兼容 join 的 on_multiple_errors
+  // 只有 fail_run/fail_fast 才因分支失败使整个 run failed；ignore/partial 继续
+  const rawErr =
+    (parallelNode.data.error_policy as string) ||
+    (joinNode.data.on_multiple_errors as string) ||
+    'fail_run';
   const onMultiErr: 'fail_run' | 'ignore' | 'partial' =
-    (joinNode.data.on_multiple_errors as 'fail_run' | 'ignore' | 'partial') || 'fail_run';
+    rawErr === 'none' || rawErr === 'ignore' || rawErr === 'continue' ? 'ignore' : rawErr === 'partial' ? 'partial' : 'fail_run';
 
   // 每个分支独立 scope（parent = 当前 scope）+ 独立 AbortController
   const branchOutcomes = new Map<
@@ -2230,12 +2251,17 @@ async function executeParallelRegion(
         .filter(([, v]) => v.status === 'success')
         .map(([k]) => k);
       const joinOutput = buildJoinOutput(specs, branchOutcomes, waitType, succeeded, triggerId);
-      const joinFail = kind === 'failure' ? `分支「${triggerId}」最先失败，触发 race 失败` : undefined;
+      const joinFail =
+        kind === 'failure'
+          ? waitType === 'race'
+            ? `分支「${triggerId}」最先失败，触发 race 失败`
+            : `汇聚策略 wait_first/wait_any 下所有分支均失败，首个失败分支「${triggerId}」`
+          : undefined;
 
       await finalizeParallelNodes(ctx, parallelNode, joinNode, pStart, joinOutput, joinFail);
       if (joinFail) {
         ctx.errors.push(joinFail);
-        resolve({ terminal: 'stop' });
+        resolve({ terminal: 'stop', error: joinFail });
         return;
       }
       const nextId = findNextNodeId(ctx, joinNode.id);

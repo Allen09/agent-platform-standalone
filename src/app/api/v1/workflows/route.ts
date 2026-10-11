@@ -69,11 +69,22 @@ export async function POST(request: Request) {
       });
     }
 
+    let outGraphJson: unknown = r.graph_json;
+    const og = outGraphJson as { code?: number; data?: { graph_json?: unknown } } | null;
+    if (
+      og &&
+      typeof og === 'object' &&
+      typeof og.code === 'number' &&
+      og.data &&
+      og.data.graph_json !== undefined
+    ) {
+      outGraphJson = og.data.graph_json;
+    }
     return apiSuccess({
       id: r.id,
       name: r.name,
       description: r.description || '',
-      graph_json: r.graph_json,
+      graph_json: outGraphJson,
       created_at: r.created_at,
       updated_at: r.updated_at,
     }, '创建成功');

@@ -17,11 +17,23 @@ export async function GET(
       return apiError('工作流不存在', 404, 404);
     }
     const wf = result.rows[0] as Record<string, unknown>;
+    // graph_json 必须是图本体 {nodes,edges}；若历史数据被异常封了一层响应信封，做防御性解包
+    let graphJson: unknown = wf.graph_json;
+    const g = graphJson as { code?: number; data?: { graph_json?: unknown } } | null;
+    if (
+      g &&
+      typeof g === 'object' &&
+      typeof g.code === 'number' &&
+      g.data &&
+      g.data.graph_json !== undefined
+    ) {
+      graphJson = g.data.graph_json;
+    }
     return apiSuccess({
       id: wf.id,
       name: wf.name,
       description: wf.description || '',
-      graph_json: wf.graph_json,
+      graph_json: graphJson,
       current_version: wf.current_version ? Number(wf.current_version) : 0,
       created_at: wf.created_at ? new Date(wf.created_at as string).toISOString() : '',
       updated_at: wf.updated_at ? new Date(wf.updated_at as string).toISOString() : '',
