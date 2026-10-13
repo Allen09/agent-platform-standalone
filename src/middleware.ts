@@ -16,9 +16,9 @@ const PUBLIC_APIS = [
 const INTERNAL_AUDIT_PATH = "/api/v1/internal/audit-denied";
 
 // ========== 需要 admin 角色的 API 路径（写操作） ==========
-// users / audit-logs / monitor 所有操作 admin-only；teams 写操作 admin-only，读操作登录即可
+// users / audit-logs / monitor 所有操作 admin-only；teams 多智能体团队写操作 member+（由各路由自行校验），读操作登录即可
 const ADMIN_API_PATHS = ["/api/v1/users", "/api/v1/audit-logs", "/api/v1/monitor"];
-const ADMIN_WRITE_API_PATHS = ["/api/v1/teams"];
+const ADMIN_WRITE_API_PATHS: string[] = [];
 
 // ========== 写操作但仅需登录（不限制角色）的自助接口 ==========
 const LOGIN_ONLY_WRITE_PATHS = ["/api/v1/auth/change-password"];

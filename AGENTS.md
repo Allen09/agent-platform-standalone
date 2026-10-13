@@ -184,7 +184,7 @@ src/
 ### 4. Workflow 编排画布
 - **可视化画布**: 基于 React Flow，节点拖拽、连线、删除
 - **交互**: Ctrl+滚轮缩放、空格+拖拽平移、选中节点可删除
-- **节点类型**: Start（输入变量）、End（输出）、LLM（模型+技能+提示词）、Tool（MCP工具+参数）、Parallel（并行分支）、Join（汇聚）、Subgraph（子图）
+- **节点类型**: Start（输入变量）、End（输出）、LLM（模型+技能+提示词）、Tool（MCP工具+参数）、Parallel（并行分支）、Join（汇聚）、Subgraph（子图）、AgentCall（调用 Agent）、Blackboard（共享黑板读写）
 - **配置面板**: 右侧三 Tab（参数/设置/备注）
 - **节点操作**: 复制/粘贴/删除/禁用/重命名
 - **变量引用**: `{{node_id.field}}`、`{{sys.query}}`、`{{env.VAR}}`、子图内 `{{parent.x}}` 语法
@@ -230,6 +230,26 @@ src/
 - **对外端点** (`/api/v1/external/agents/{id}/invoke`, 公开): 仅用 `Authorization: Bearer sk-agent-xxx` 或 `X-Api-Key` 鉴权，**不信任平台 cookie**；校验 key（enabled+未过期）→ agent 存在且 published → 2MB body 限制 → input_schema 校验 → 执行同步工作流（默认超时 90s）→ 成功后 `call_count+1`/`last_used_at`；失败语义：无/无效/禁用/过期 key→401，agent 缺失或未发布→404，参数错误→400，超时→500；整个调用链路入审计
 - **密钥安全**: 明文仅创建响应返回一次，前端给出立即保存提示；key_hash 用 sha256 存储，索引查询
 - **前端** (`/agents`): 列表（状态筛选/搜索/Key 数）、新建/编辑弹窗（input_schema JSON 编辑）、详情弹窗（发布/下线、调用示例 curl、API Key 创建/启停/吊销、调用次数）
+
+### 9. 多智能体协作运行时 (Teams / Agent Call / Blackboard)
+- **AgentCall 节点** (`type='agent_call'`): 字段 `agent_id` / `input_mapping` / `output_mapping`（被调结果用 `{{__finalOutput__}}`）/ `share_blackboard`（默认 true）/ `error_strategy`（`abort` | `fallback` + `agent_fallback_value`）。运行到该节点时在**同一引擎进程内同步执行**被调 Agent 绑定的工作流（`executeAgentCallNode` 复用 `runChain`，**不走 HTTP/Bearer**），等待结束再继续。作用域隔离：新建独立子作用域，仅经 input/output mapping 进出，外层变量对被调方不可见。
+  - **内部调用 vs 外部调用**：内部 `agent_call` 允许 draft/published/unpublished 任意状态的 Agent，且不需要 API Key；外部 `/api/v1/external/agents/{id}/invoke` 仍要求 published + Bearer/Key 鉴权。二者图解析都遵循「发布锁定版本优先，回退当前图」（`resolveAgentGraph`）。
+  - 被调内部节点在 `workflow_node_runs` 带 `agent_id`/`agent_name`/`agent_instance_id`/`caller_node_run_id` 标记，agent_call 节点本身落一条 caller 记录；SSE `node_started/completed/failed` 同顶层 run 域，可下钻。
+- **Blackboard 节点** (`type='blackboard'`): `blackboard_action` = set/append/merge/remove/get；`blackboard_key`（支持简单模板）、`blackboard_value`、`blackboard_default`（get 缺键兜底）。set/append/merge 返回更新后的当前值，remove 返回被删旧值，get 返回读取值（缺键用 default）。任意节点可用 `{{blackboard.<key>}}` 或 `{{blackboard['key']}}` 读取（黑板 state 挂在根作用域 `vars.blackboard`，经词法链共享同一可变引用）。
+- **黑板隔离与持久化**：一次顶层协作 run 持有一块 `Blackboard`（`runId=rootRunId`），parallel 分支 / subgraph(share) / agent_call(默认) 共用；`share_blackboard=false` 的 agent_call 使用不持久化的独立黑板。每次读写落 `blackboard_ops`（run_id/team_id/op/key/value/by_node/by_agent），run 结束后保留可追溯；`workflow_runs` 详情接口返回 `blackboard_ops`。
+- **Teams 数据模型**: `teams` 增列 `coordinator_workflow_id`（可空）+ `config` jsonb；新表 `team_members(team_id, agent_id, role[coordinator|member], added_at, added_by)`，`(team_id,agent_id)` 唯一。一个 team 0..1 coordinator + ≥1 member（发起运行前置校验）。删除 team 级联 team_members 但保留 Agent。
+- **接口**（浏览登录即可；创建/编辑/成员增删/发起运行需 member+，viewer→403，未登录→401）:
+  | 方法 | 路径 | 说明 |
+  |------|------|------|
+  | GET/POST | `/api/v1/teams` | 列表（含 member_count/coordinator）/ 新建 |
+  | GET/PUT/DELETE | `/api/v1/teams/:id` | 详情（含 members）/ 更新（name/description/coordinator_workflow_id）/ 删除（级联成员） |
+  | GET/POST | `/api/v1/teams/:id/members` | 成员列表 / 添加（body agent_id, role） |
+  | DELETE | `/api/v1/teams/:id/members/:agentId` | 移除成员 |
+  | POST | `/api/v1/teams/:id/runs` | 用 coordinator 工作流发起团队协作 run（异步，返回 run_id），`run_kind='team'` 且带 team_id/root_run_id |
+- **引用保护**: 删除 Agent 前检查 `team_members` 与所有工作流图中的 `agent_call.agent_id`，命中即 409 并给出引用方；保存图时路由收集 `knownAgentIds` 异步校验 agent_call 引用存在，非法返回 400（`validateGraph` 同步校验结构：agent_id/key/action 必填）。
+- **审计**: `team.create/update/delete/member_add/member_remove/run`、`agent.call`（引擎内按调用结果记录）、`blackboard.op`（仅记录 op/key/by_node/by_agent，value 不进审计避免泄露；敏感值由 sanitizeAuditDetail 统一脱敏、大对象截断）。
+- **前端**: 节点库新增「调用 Agent」「黑板」两类，配置面板支持 Agent 下拉（取 `/api/v1/agents`）、mapping JSON、共享黑板、错误策略/fallback 与黑板 action/key/value/default；`/teams` 页面重做：团队 CRUD、成员增删、coordinator 设置、发起运行、运行详情（成员 Agent 节点下钻 + 黑板轨迹表格）。
+- **Schema 迁移**: `engine.ts` ensureSchema 幂等新增 blackboard_ops 表、workflow_runs(team_id/root_run_id/run_kind)、workflow_node_runs(agent_id/agent_name/caller_node_run_id/agent_instance_id) 及索引；`ensureTeamsSchema`（@/lib/agents）幂等建 team_members + teams 新列。
 
 ## API 规范
 
@@ -288,6 +308,11 @@ interface PaginatedResponse<T> {
 | PATCH | `/api/v1/agents/:id/keys/:keyId` | 启用/禁用 Key |
 | DELETE | `/api/v1/agents/:id/keys/:keyId` | 吊销 Key |
 | POST | `/api/v1/external/agents/:agentId/invoke` | 对外调用（API Key 鉴权，公开） |
+| GET/POST | `/api/v1/teams` | 团队列表 / 新建（member+） |
+| GET/PUT/DELETE | `/api/v1/teams/:id` | 团队详情/更新/删除（删除级联成员） |
+| GET/POST | `/api/v1/teams/:id/members` | 成员列表 / 添加成员 |
+| DELETE | `/api/v1/teams/:id/members/:agentId` | 移除成员 |
+| POST | `/api/v1/teams/:id/runs` | 发起团队协作运行（coordinator 工作流） |
 | POST | `/api/v1/marketplace/publish` | 发布到市场（member+） |
 | POST | `/api/v1/marketplace/items/:id/delist` | 撤销发布（发布者/admin） |
 | GET | `/api/v1/marketplace/items` | 市场列表/搜索（登录即可） |

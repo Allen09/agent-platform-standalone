@@ -2,8 +2,114 @@ import { queryDb } from '@/lib/db';
 import { chatCompletion, chatCompletionStream } from '@/lib/litellm';
 import { safeEvalBoolean, safeEvalValue, renderTemplate } from '@/lib/safe-expr';
 import { emitWorkflowEvent } from './workflow-events';
+import { recordAudit, AUDIT } from '@/lib/audit';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ========== Phase 5 批次2: 共享黑板（Blackboard） ==========
+
+type BlackboardOpName = 'set' | 'append' | 'merge' | 'remove' | 'get';
+
+function deepMerge(target: Record<string, unknown>, source: Record<string, unknown>): Record<string, unknown> {
+  for (const [k, sv] of Object.entries(source)) {
+    const tv = target[k];
+    if (
+      sv && typeof sv === 'object' && !Array.isArray(sv) &&
+      tv && typeof tv === 'object' && !Array.isArray(tv)
+    ) {
+      deepMerge(tv as Record<string, unknown>, sv as Record<string, unknown>);
+    } else {
+      target[k] = sv;
+    }
+  }
+  return target;
+}
+
+/**
+ * 一次顶层协作 run 持有一块共享黑板。
+ * - parallel 分支 / subgraph(share_blackboard) / agent_call(share_blackboard 默认 true) 共用同一块。
+ * - 严格按顶层 run 隔离；每次写操作落 blackboard_ops 供追溯。
+ */
+class Blackboard {
+  state: Record<string, unknown> = {};
+  constructor(
+    private runId: string,
+    private teamId: string | null = null,
+    private persist = true,
+    initial: Record<string, unknown> = {},
+  ) {
+    this.state = deepMerge({}, initial);
+  }
+
+  private async log(
+    op: BlackboardOpName,
+    key: string,
+    value: unknown,
+    byNode?: string,
+    byAgent?: string,
+  ): Promise<void> {
+    if (!this.persist) return;
+    try {
+      await queryDb(
+        `INSERT INTO blackboard_ops (id, run_id, team_id, op, key, value, by_node, by_agent)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)`,
+        [genId('bb'), this.runId, this.teamId, op, key, JSON.stringify(value ?? null), byNode ?? null, byAgent ?? null],
+      );
+    } catch (e) {
+      // 黑板追溯失败不阻断主流程
+      console.warn('[blackboard] persist warning:', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async get(key: string, fallback: unknown = null, byNode?: string, byAgent?: string): Promise<unknown> {
+    const exists = Object.prototype.hasOwnProperty.call(this.state, key);
+    const value = exists ? this.state[key] : fallback;
+    if (this.persist) await this.log('get', key, { exists, value }, byNode, byAgent);
+    return value;
+  }
+
+  async set(key: string, value: unknown, byNode?: string, byAgent?: string): Promise<unknown> {
+    this.state[key] = value;
+    await this.log('set', key, value, byNode, byAgent);
+    return value;
+  }
+
+  async append(key: string, value: unknown, byNode?: string, byAgent?: string): Promise<unknown> {
+    const cur = this.state[key];
+    const arr = Array.isArray(cur) ? [...cur] : cur === undefined ? [] : [cur];
+    arr.push(value);
+    this.state[key] = arr;
+    await this.log('append', key, arr, byNode, byAgent);
+    return arr;
+  }
+
+  async merge(key: string, value: unknown, byNode?: string, byAgent?: string): Promise<unknown> {
+    const cur = this.state[key];
+    const base = cur && typeof cur === 'object' && !Array.isArray(cur) ? { ...(cur as Record<string, unknown>) } : {};
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      deepMerge(base, value as Record<string, unknown>);
+    } else {
+      // 非对象 merge 等价于 set
+      base.value = value;
+    }
+    this.state[key] = base;
+    await this.log('merge', key, base, byNode, byAgent);
+    return base;
+  }
+
+  async remove(key: string, byNode?: string, byAgent?: string): Promise<unknown> {
+    const existed = Object.prototype.hasOwnProperty.call(this.state, key);
+    const old = existed ? this.state[key] : null;
+    delete this.state[key];
+    await this.log('remove', key, { existed, old }, byNode, byAgent);
+    return old;
+  }
+
+  snapshot(): Record<string, unknown> {
+    return structuredClone(this.state);
+  }
+}
+
 
 // ========== Schema 保障 ==========
 
@@ -48,6 +154,58 @@ export async function ensureSchema(): Promise<void> {
     );
     await queryDb(
       `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS active_branches JSONB DEFAULT '[]'::jsonb`,
+    );
+    // === Phase 5 批次2: 多智能体 / 黑板 / 团队 ===
+    await queryDb(
+      `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS team_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS root_run_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS run_kind TEXT NOT NULL DEFAULT 'workflow'`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS agent_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS agent_name TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS caller_node_run_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE workflow_node_runs ADD COLUMN IF NOT EXISTS agent_instance_id TEXT`,
+    );
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_node_runs_agent ON workflow_node_runs(agent_id)`,
+    );
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_runs_team ON workflow_runs(team_id)`,
+    );
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_runs_root ON workflow_runs(root_run_id)`,
+    );
+
+    // 黑板操作轨迹（每次读写落库，用于运行结束后还原最终内容与关键写入轨迹）
+    await queryDb(`
+      CREATE TABLE IF NOT EXISTS blackboard_ops (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+        team_id TEXT,
+        op TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value JSONB,
+        by_node TEXT,
+        by_agent TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_blackboard_ops_run ON blackboard_ops(run_id, created_at)`,
+    );
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_blackboard_ops_key ON blackboard_ops(run_id, key, created_at)`,
     );
     // 分支级运行记录（用于并行段下钻 / 审计）
     await queryDb(`
@@ -449,34 +607,48 @@ function resolveVarPath(path: string, context: Record<string, unknown>): unknown
 
 // 从模板表达式（如 "{{start.input}}"）求值为原始值
 // 单变量模板直接返回原值；复杂模板返回字符串
+// 支持点路径与方括号下标：blackboard.k / blackboard['my key'] / arr[0]
 function evaluateExpr(tpl: string, context: Record<string, unknown>): unknown {
   const trimmed = tpl.trim();
-  const m = trimmed.match(/^\{\{\s*([\w.]+)\s*\}\}$/);
+  const m = trimmed.match(/^\{\{\s*([\w.$]+(?:\[(?:'[^']*'|"[^"]*"|\d+)\])*)\s*\}\}$/);
   if (m) {
-    const path = m[1];
-    const parts = path.split('.');
-    let cur: unknown = context;
-    for (const p of parts) {
-      if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
-        cur = (cur as Record<string, unknown>)[p];
-      } else {
-        return undefined;
-      }
-    }
-    return cur;
+    return resolveBracketPath(m[1], context);
   }
   // 多变量或混合字符串：用 renderTemplate 返回字符串
   return renderTemplate(tpl, context);
+}
+
+// 解析 a.b['c'][0] 形式路径
+function resolveBracketPath(path: string, context: Record<string, unknown>): unknown {
+  const segs: Array<string | number> = [];
+  const re = /([\w$]+)|\['([^']*)'\]|\["([^"]*)"\]|\[(\d+)\]/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(path)) !== null) {
+    if (match[1] !== undefined) segs.push(match[1]);
+    else if (match[2] !== undefined) segs.push(match[2]);
+    else if (match[3] !== undefined) segs.push(match[3]);
+    else if (match[4] !== undefined) segs.push(Number(match[4]));
+  }
+  let cur: unknown = context;
+  for (const seg of segs) {
+    if (cur && typeof cur === 'object') {
+      cur = (cur as Record<string | number, unknown>)[seg];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
 }
 
 // ========== 图校验 ==========
 
 export function validateGraph(
   graph: GraphData,
-  opts: { currentWorkflowId?: string; knownWorkflowIds?: Set<string> } = {},
+  opts: { currentWorkflowId?: string; knownWorkflowIds?: Set<string>; knownAgentIds?: Set<string> } = {},
 ): string[] {
   const currentWorkflowId = opts.currentWorkflowId ?? '';
   const knownWorkflowIds = opts.knownWorkflowIds ?? new Set<string>();
+  const knownAgentIds = opts.knownAgentIds ?? new Set<string>();
   const { nodes, edges } = graph;
   const errors: string[] = [];
 
@@ -583,7 +755,7 @@ export function validateGraph(
   // 支持的节点类型
   const supportedTypes = new Set([
     'start', 'end', 'llm', 'tool', 'condition', 'loop', 'code', 'human',
-    'parallel', 'join', 'subgraph', 'skill',
+    'parallel', 'join', 'subgraph', 'skill', 'agent_call', 'blackboard',
   ]);
   for (const node of nodes) {
     if (!supportedTypes.has(node.type)) {
@@ -777,6 +949,33 @@ export function validateGraph(
     }
   }
 
+  // ====== Agent Call / Blackboard 节点结构校验 ======
+  const bbActions = new Set(['set', 'append', 'merge', 'remove', 'get']);
+  for (const node of nodes) {
+    if (node.type === 'agent_call') {
+      const agentId = (node.data.agent_id as string | undefined) || '';
+      if (!agentId.trim()) {
+        errors.push(`Agent Call 节点「${node.data.label || node.id}」未配置 agent_id`);
+      } else if (knownAgentIds.size > 0 && !knownAgentIds.has(agentId)) {
+        errors.push(`Agent Call 节点「${node.data.label || node.id}」引用的 Agent 不存在：${agentId}`);
+      }
+      const es = node.data.error_strategy as string | undefined;
+      if (es !== undefined && es !== 'abort' && es !== 'fallback') {
+        errors.push(`Agent Call 节点「${node.data.label || node.id}」的 error_strategy 仅支持 abort/fallback`);
+      }
+    }
+    if (node.type === 'blackboard') {
+      const action = String(node.data.blackboard_action || 'set');
+      if (!bbActions.has(action)) {
+        errors.push(`Blackboard 节点「${node.data.label || node.id}」action 非法：${action}`);
+      }
+      const key = String(node.data.blackboard_key ?? '').trim();
+      if (!key) {
+        errors.push(`Blackboard 节点「${node.data.label || node.id}」缺少 key`);
+      }
+    }
+  }
+
   return errors;
 }
 
@@ -798,12 +997,23 @@ interface ExecContext {
   abortSignal?: AbortSignal;
   counters?: RunCounters;
   subgraphInstanceId?: string;
+  // === Phase 5 批次2: 黑板 / 多智能体 ===
+  blackboard?: Blackboard;
+  teamId?: string | null;
+  rootRunId?: string; // 顶层协作 run id（被调 Agent 的内部运行复用同一黑板/事件域）
+  currentAgentId?: string | null; // 当前 frame 正在执行的被调 Agent（用于 node_runs 标记）
+  currentAgentName?: string | null;
+  agentInstanceId?: string | null; // 本次 agent_call 的实例标识（下钻）
+  callerNodeRunId?: string | null; // agent_call 节点本身的 node_run id
+  actorUserId?: string | null; // 顶层发起者（审计 actor_id）
 }
 
 interface RunCounters {
   parallel: number;
   branches: number;
   subgraph: number;
+  agentCall: number;
+  blackboardOps: number;
 }
 
 // 找某个节点的下一个节点（单出边场景）
@@ -863,10 +1073,11 @@ async function runAndRecord(
 
   // 落库
   const isInsideSubgraph = (ctx.scope?.kind === 'subgraph') && !!ctx.subgraphInstanceId;
+  const insideAgent = !!ctx.currentAgentId && !!ctx.agentInstanceId;
   await queryDb(
     `INSERT INTO workflow_node_runs
-       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, iteration, scope_path, container_id, branch_id, subgraph_depth, parent_node_run_id, sub_workflow_id)
-     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, iteration, scope_path, container_id, branch_id, subgraph_depth, parent_node_run_id, sub_workflow_id, agent_id, agent_name, caller_node_run_id, agent_instance_id)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
     [
       nodeRunId,
       ctx.runId,
@@ -886,6 +1097,10 @@ async function runAndRecord(
       sgDepth,
       isInsideSubgraph ? ctx.subgraphInstanceId ?? null : null,
       isInsideSubgraph ? ctx.workflowId === '__inline__' ? null : ctx.workflowId : null,
+      insideAgent ? ctx.currentAgentId : null,
+      insideAgent ? ctx.currentAgentName : null,
+      insideAgent ? ctx.callerNodeRunId ?? null : null,
+      insideAgent ? ctx.agentInstanceId : null,
     ],
   );
 
@@ -1298,7 +1513,7 @@ async function executeEndNode(
   const r = await runAndRecord(ctx, node, nodeInput, async () => {
     const expr = node.data.output_expr;
     if (!expr) return { output: ctx.lastOutput };
-    return { output: evaluateExpr(expr, ctx.context) };
+    return { output: evaluateExprOrConst(expr, ctx.context) };
   });
 
   if (r.status === 'failed') {
@@ -1848,6 +2063,14 @@ interface FrameParams {
   containerId?: string;
   branchId?: string;
   subgraphInstanceId?: string;
+  blackboard?: Blackboard;
+  teamId?: string | null;
+  rootRunId?: string;
+  currentAgentId?: string | null;
+  currentAgentName?: string | null;
+  agentInstanceId?: string | null;
+  callerNodeRunId?: string | null;
+  actorUserId?: string | null;
 }
 
 // 构造一个 frame 执行上下文（context 为作用域链视图）
@@ -1868,6 +2091,14 @@ function createFrame(p: FrameParams): ExecContext {
     abortSignal: p.abortSignal,
     counters: p.counters,
     subgraphInstanceId: p.subgraphInstanceId,
+    blackboard: p.blackboard,
+    teamId: p.teamId ?? null,
+    rootRunId: p.rootRunId ?? p.runId,
+    currentAgentId: p.currentAgentId ?? null,
+    currentAgentName: p.currentAgentName ?? null,
+    agentInstanceId: p.agentInstanceId ?? null,
+    callerNodeRunId: p.callerNodeRunId ?? null,
+    actorUserId: p.actorUserId ?? null,
   };
 }
 
@@ -1912,6 +2143,20 @@ async function runChain(
 
     if (node.type === 'subgraph') {
       const sr = await executeSubgraphNode(ctx, node);
+      if (sr === 'stop') return { terminal: 'stop', error: ctx.errors[ctx.errors.length - 1] };
+      currentId = findNextNodeId(ctx, node.id);
+      continue;
+    }
+
+    if (node.type === 'agent_call') {
+      const sr = await executeAgentCallNode(ctx, node);
+      if (sr === 'stop') return { terminal: 'stop', error: ctx.errors[ctx.errors.length - 1] };
+      currentId = findNextNodeId(ctx, node.id);
+      continue;
+    }
+
+    if (node.type === 'blackboard') {
+      const sr = await executeBlackboardNode(ctx, node);
       if (sr === 'stop') return { terminal: 'stop', error: ctx.errors[ctx.errors.length - 1] };
       currentId = findNextNodeId(ctx, node.id);
       continue;
@@ -2152,6 +2397,14 @@ async function executeParallelRegion(
       abortSignal: ac.signal,
       containerId: parallelNode.id,
       branchId: spec.id,
+      blackboard: ctx.blackboard,
+      teamId: ctx.teamId,
+      rootRunId: ctx.rootRunId ?? ctx.runId,
+      currentAgentId: ctx.currentAgentId,
+      currentAgentName: ctx.currentAgentName,
+      agentInstanceId: ctx.agentInstanceId,
+      callerNodeRunId: ctx.callerNodeRunId,
+      actorUserId: ctx.actorUserId ?? null,
     };
 
     const cr = await runChain(frameP, spec.headId);
@@ -2532,6 +2785,14 @@ async function executeSubgraphNode(
     abortSignal: ctx.abortSignal!,
     containerId: node.id,
     subgraphInstanceId,
+    blackboard: ctx.blackboard,
+    teamId: ctx.teamId,
+    rootRunId: ctx.rootRunId ?? ctx.runId,
+    currentAgentId: ctx.currentAgentId,
+    currentAgentName: ctx.currentAgentName,
+    agentInstanceId: ctx.agentInstanceId,
+    callerNodeRunId: ctx.callerNodeRunId,
+    actorUserId: ctx.actorUserId ?? null,
   };
 
   const cr = await runChain(frameP, subStartNode ? subStartNode.id : subGraph.nodes[0].id);
@@ -2585,6 +2846,306 @@ function resolveVarPathInScope(path: string, scope: RuntimeScope): unknown {
     return resolveVarPath(clean.slice('parent.'.length), (scope.parent ? scopeView(scope.parent) : {}));
   }
   return resolveVarPath(clean, scopeView(scope));
+}
+
+// ====== Phase 5 批次2: Blackboard 节点 ======
+
+async function executeBlackboardNode(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
+  const action = String(node.data.blackboard_action || 'set') as BlackboardOpName;
+  const keyTpl = String(node.data.blackboard_key ?? '').trim();
+  if (!keyTpl) {
+    ctx.errors.push(`Blackboard 节点「${node.data.label || node.id}」缺少 key`);
+    return 'stop';
+  }
+  const bb = ctx.blackboard;
+  if (!bb) {
+    ctx.errors.push(`Blackboard 节点「${node.data.label || node.id}」运行时黑板未初始化`);
+    return 'stop';
+  }
+  if (ctx.counters) ctx.counters.blackboardOps += 1;
+
+  const key = String(
+    keyTpl.startsWith('{{') ? renderTemplate(keyTpl, ctx.context) : keyTpl,
+  );
+
+  const nodeInput = {
+    action,
+    key,
+    value: node.data.blackboard_value,
+    default: node.data.blackboard_default,
+  };
+
+  const r = await runAndRecord(ctx, node, nodeInput, async () => {
+    const byNode = node.id;
+    const byAgent = ctx.currentAgentId ?? undefined;
+    let result: unknown;
+    switch (action) {
+      case 'set':
+        result = await bb.set(key, evaluateExprOrConst(node.data.blackboard_value, ctx.context), byNode, byAgent);
+        break;
+      case 'append':
+        result = await bb.append(key, evaluateExprOrConst(node.data.blackboard_value, ctx.context), byNode, byAgent);
+        break;
+      case 'merge':
+        result = await bb.merge(key, evaluateExprOrConst(node.data.blackboard_value, ctx.context), byNode, byAgent);
+        break;
+      case 'remove':
+        result = await bb.remove(key, byNode, byAgent);
+        break;
+      case 'get':
+      default:
+        result = await bb.get(key, evaluateExprOrConst(node.data.blackboard_default ?? null, ctx.context), byNode, byAgent);
+        break;
+    }
+    return { output: { key, action, value: result } };
+  });
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`Blackboard 节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+  const out = r.output as { key: string; value: unknown };
+  setScopeValue(ctx, node.id, out.value);
+  ctx.lastOutput = out.value;
+  await recordAudit({
+      action: AUDIT.BLACKBOARD_OP,
+      actor: ctx.actorUserId ? { id: ctx.actorUserId } : null,
+      resourceType: 'blackboard',
+      resourceId: key,
+      result: 'success',
+      detail: {
+        op: action,
+        key,
+        by_node: node.id,
+        by_agent: ctx.currentAgentId ?? null,
+        team_id: ctx.teamId ?? null,
+        root_run_id: ctx.rootRunId ?? ctx.runId,
+      },
+    }).catch(() => undefined);
+  return 'continue';
+}
+
+// 值表达式：纯 {{x}} 取原值，混合模板渲染字符串，非字符串/无模板原样返回（支持常量对象）
+function evaluateExprOrConst(v: unknown, context: Record<string, unknown>): unknown {
+  if (typeof v !== 'string') return v;
+  const trimmed = v.trim();
+  if (trimmed.startsWith('{{') && trimmed.endsWith('}}') && /^\{\{[\s\S]*\}\}$/.test(trimmed)) {
+    return evaluateExpr(trimmed, context);
+  }
+  if (v.includes('{{')) return renderTemplate(v, context);
+  return v;
+}
+
+// ====== Phase 5 批次2: Agent Call 节点（内部调用另一个 Agent，不走 HTTP/Bearer） ======
+
+async function executeAgentCallNode(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
+  const sStart = Date.now();
+  if (ctx.counters) ctx.counters.agentCall += 1;
+  const agentId = String(node.data.agent_id || '').trim();
+  if (!agentId) {
+    ctx.errors.push(`Agent Call 节点「${node.data.label || node.id}」未配置 agent_id`);
+    return 'stop';
+  }
+
+  emitWorkflowEvent({
+    type: 'node_started',
+    run_id: ctx.runId,
+    node_id: node.id,
+    node_type: 'agent_call',
+    node_label: node.data.label || node.id,
+    scope_path: ctx.scope ? scopePath(ctx.scope) : null,
+  });
+
+  // 解析被调 Agent
+  const agentRes = await queryDb(
+    'SELECT id, name, status, workflow_id, published_version, config FROM public.agents WHERE id = $1',
+    [agentId],
+  );
+  if (agentRes.rows.length === 0) {
+    const msg = `Agent Call 节点「${node.data.label || node.id}」引用的 Agent 不存在：${agentId}`;
+    ctx.errors.push(msg);
+    emitWorkflowEvent({ type: 'node_failed', run_id: ctx.runId, node_id: node.id, node_type: 'agent_call', error: msg });
+    return 'stop';
+  }
+  const agentRow = agentRes.rows[0] as {
+    id: string; name: string; status: string; workflow_id: string;
+    published_version: number | null; config: Record<string, unknown>;
+  };
+  // 内部调用允许 draft/published/unpublished（与外部 Bearer 仅 published 区分）
+  const { graph: agentGraph } = await resolveAgentGraph(agentRow);
+  if (!agentGraph) {
+    const msg = `Agent「${agentRow.name}」绑定的工作流图缺失`;
+    ctx.errors.push(msg);
+    emitWorkflowEvent({ type: 'node_failed', run_id: ctx.runId, node_id: node.id, node_type: 'agent_call', error: msg });
+    return 'stop';
+  }
+
+  // 入参映射（当前上下文 -> 被调 Agent 入参）
+  const inputMapping = (node.data.input_mapping as Record<string, unknown>) || {};
+  const agentInput: Record<string, unknown> = {};
+  for (const [k, tpl] of Object.entries(inputMapping)) {
+    agentInput[k] = evaluateExprOrConst(tpl, ctx.context);
+  }
+
+  // 调用方与被调方作用域隔离：新建独立子作用域（不继承外层 vars，只显式传 parent/blackboard/sys）
+  const shareBb = node.data.share_blackboard !== false;
+  const bb = shareBb ? ctx.blackboard : new Blackboard(genId('run'), ctx.teamId, false);
+  const agentInstanceId = genId('agrun');
+
+  const agentScope: RuntimeScope = {
+    vars: {},
+    parent: null, // 隔离：词法上读不到调用方节点变量
+    kind: 'subgraph',
+    ownerId: node.id,
+    depth: (ctx.scope ? ctx.scope.depth : 0) + 1,
+    path: [...(ctx.scope ? ctx.scope.path : []), `agent:${node.id}/${agentId}`],
+  };
+  // sys.query / 平铺入参
+  agentScope.vars.sys = { query: agentInput.query ?? '', input: agentInput, ...agentInput };
+  for (const [k, v] of Object.entries(agentInput)) {
+    if (k !== 'sys') agentScope.vars[k] = v;
+  }
+
+  // agent_call 节点本身先落一条 node_run，作为内部节点的 caller_node_run_id
+  const callerNodeRunId = genId('nrun');
+  await queryDb(
+    `INSERT INTO workflow_node_runs
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, scope_path, container_id, subgraph_depth, agent_id, agent_name, agent_instance_id)
+     VALUES ($1,$2,$3,'agent_call','running',$4::jsonb,NULL,NULL,$5,$6,$7,$8,$9,$10,$11)`,
+    [
+      callerNodeRunId,
+      ctx.runId,
+      node.id,
+      JSON.stringify({ agent_id: agentId, agent_name: agentRow.name, input: agentInput, share_blackboard: shareBb }),
+      new Date(sStart),
+      ctx.scope ? scopePath(ctx.scope) : null,
+      ctx.containerId ?? null,
+      agentScope.depth,
+      agentId,
+      agentRow.name,
+      agentInstanceId,
+    ],
+  );
+
+  const frameP: FrameParams = {
+    graph: agentGraph,
+    runId: ctx.runId, // 复用同一顶层 run（事件/黑板/node_runs 同域）
+    workflowId: agentRow.workflow_id,
+    scope: agentScope,
+    counters: ctx.counters!,
+    abortSignal: ctx.abortSignal!,
+    containerId: node.id,
+    blackboard: bb,
+    teamId: ctx.teamId,
+    rootRunId: ctx.rootRunId ?? ctx.runId,
+    currentAgentId: agentId,
+    currentAgentName: agentRow.name,
+    agentInstanceId,
+    callerNodeRunId,
+    actorUserId: ctx.actorUserId ?? null,
+  };
+
+  const agentStartNode = agentGraph.nodes.find((n) => n.type === 'start');
+  const cr = await runChain(frameP, agentStartNode ? agentStartNode.id : agentGraph.nodes[0].id);
+  const durationMs = Date.now() - sStart;
+  const finishedAt = new Date();
+
+  const strategy = String(node.data.error_strategy || 'abort') as 'abort' | 'fallback';
+
+  if (cr.error) {
+    await queryDb(
+      `UPDATE workflow_node_runs SET status='failed', error=$1, finished_at=$2, duration_ms=$3 WHERE id=$4`,
+      [`Agent「${agentRow.name}」执行失败：${cr.error}`, finishedAt, durationMs, callerNodeRunId],
+    );
+    emitWorkflowEvent({
+      type: 'node_failed',
+      run_id: ctx.runId,
+      node_id: node.id,
+      node_type: 'agent_call',
+      error: cr.error,
+      duration_ms: durationMs,
+    });
+    if (strategy === 'fallback') {
+      const fb = evaluateExprOrConst(node.data.agent_fallback_value, ctx.context);
+      setScopeValue(ctx, node.id, fb);
+      ctx.lastOutput = fb;
+      return 'continue';
+    }
+    ctx.errors.push(`Agent Call「${node.data.label || node.id}」调用 Agent「${agentRow.name}」失败：${cr.error}`);
+    await recordAudit({
+      action: AUDIT.AGENT_CALL,
+      actor: ctx.actorUserId ? { id: ctx.actorUserId } : null,
+      resourceType: 'agent',
+      resourceId: agentId,
+      result: 'failure',
+      errorMsg: cr.error,
+      detail: { node_id: node.id, agent_name: agentRow.name, team_id: ctx.teamId ?? null, root_run_id: ctx.rootRunId ?? ctx.runId },
+    }).catch(() => undefined);
+    return 'stop';
+  }
+
+  // 被调 Agent 最终输出
+  const agentFinal = agentScope.vars.__finalOutput__ ?? null;
+  agentScope.vars.__finalOutput__ = agentFinal;
+
+  // 输出映射：{{__finalOutput__}} 取被调 Agent 最终输出
+  const outputMapping = (node.data.output_mapping as Record<string, unknown>) || {};
+  const mapped: Record<string, unknown> = {};
+  const mappingView: Record<string, unknown> = { ...scopeView(agentScope), __finalOutput__: agentFinal };
+  if (Object.keys(outputMapping).length > 0) {
+    for (const [k, tpl] of Object.entries(outputMapping)) {
+      mapped[k] = evaluateExprOrConst(tpl, mappingView);
+    }
+  } else {
+    mapped.output = agentFinal;
+  }
+
+  await queryDb(
+    `UPDATE workflow_node_runs SET status='success', output=$1::jsonb, finished_at=$2, duration_ms=$3 WHERE id=$4`,
+    [JSON.stringify({ agent_id: agentId, agent_name: agentRow.name, result: mapped, agent_run_status: 'success' }), finishedAt, durationMs, callerNodeRunId],
+  );
+  emitWorkflowEvent({
+    type: 'node_completed',
+    run_id: ctx.runId,
+    node_id: node.id,
+    node_type: 'agent_call',
+    output: mapped,
+    duration_ms: durationMs,
+  });
+
+  setScopeValue(ctx, node.id, mapped);
+  ctx.lastOutput = mapped;
+  await recordAudit({
+    action: AUDIT.AGENT_CALL,
+    actor: ctx.actorUserId ? { id: ctx.actorUserId } : null,
+    resourceType: 'agent',
+    resourceId: agentId,
+    result: 'success',
+    detail: { node_id: node.id, agent_name: agentRow.name, team_id: ctx.teamId ?? null, root_run_id: ctx.rootRunId ?? ctx.runId, duration_ms: durationMs },
+  }).catch(() => undefined);
+  return 'continue';
+}
+
+// 解析被调 Agent 当前应执行的图：优先发布锁定版本，回退当前工作流图
+async function resolveAgentGraph(agent: {
+  workflow_id: string;
+  published_version: number | null;
+}): Promise<{ graph: GraphData | null }> {
+  // 内部调用同样遵循"发布锁定版本优先"，draft 则用当前图
+  const wfRes = await queryDb('SELECT graph_json FROM workflows WHERE id = $1', [agent.workflow_id]);
+  if (wfRes.rows.length === 0) return { graph: null };
+  const row = wfRes.rows[0] as { graph_json?: GraphData };
+  let graph = (row.graph_json as GraphData) ?? null;
+  if (agent.published_version != null) {
+    const verRes = await queryDb(
+      'SELECT graph_json FROM workflow_versions WHERE workflow_id = $1 AND version = $2 AND NOT is_draft LIMIT 1',
+      [agent.workflow_id, agent.published_version],
+    );
+    if (verRes.rows.length > 0) {
+      graph = (verRes.rows[0] as { graph_json: GraphData }).graph_json;
+    }
+  }
+  return { graph };
 }
 
 async function recordSubgraphRun(
@@ -2651,10 +3212,17 @@ export interface StartRunResult {
  * - 后台异步执行（通过事件总线推送进度）
  * - 立即返回 runId
  */
+export interface RunOptions {
+  teamId?: string | null;
+  runKind?: 'workflow' | 'team' | 'agent';
+  actorUserId?: string | null;
+}
+
 export async function startWorkflowRun(
   workflowId: string,
   graph: GraphData,
   triggerInput: Record<string, unknown> = {},
+  options: RunOptions = {},
 ): Promise<StartRunResult> {
   await ensureSchema();
   const runId = genId('run');
@@ -2683,9 +3251,9 @@ export async function startWorkflowRun(
 
   // 插入运行记录（running）
   await queryDb(
-    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at)
-     VALUES ($1, $2, 'running', $3::jsonb, $4)`,
-    [runId, workflowId, JSON.stringify(triggerInput), startedAt],
+    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at, run_kind, team_id, root_run_id)
+     VALUES ($1, $2, 'running', $3::jsonb, $4, $5, $6, $1)`,
+    [runId, workflowId, JSON.stringify(triggerInput), startedAt, options.runKind || 'workflow', options.teamId ?? null],
   );
 
   // 发射 run_started 事件
@@ -2698,7 +3266,7 @@ export async function startWorkflowRun(
 
   // 后台异步执行（fire-and-forget）
   setImmediate(() => {
-    executeWorkflowMain(runId, workflowId, graph, triggerInput, startedAt).catch((err) => {
+    executeWorkflowMain(runId, workflowId, graph, triggerInput, startedAt, options).catch((err) => {
       console.error('[workflow engine] background execute error:', err);
     });
   });
@@ -2714,6 +3282,7 @@ export async function executeWorkflow(
   workflowId: string,
   graph: GraphData,
   triggerInput: Record<string, unknown> = {},
+  options: RunOptions = {},
 ): Promise<RunResult> {
   await ensureSchema();
   const runId = genId('run');
@@ -2751,9 +3320,9 @@ export async function executeWorkflow(
 
   // 插入运行记录
   await queryDb(
-    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at)
-     VALUES ($1, $2, 'running', $3::jsonb, $4)`,
-    [runId, workflowId, JSON.stringify(triggerInput), startedAt],
+    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at, run_kind, team_id, root_run_id)
+     VALUES ($1, $2, 'running', $3::jsonb, $4, $5, $6, $1)`,
+    [runId, workflowId, JSON.stringify(triggerInput), startedAt, options.runKind || 'workflow', options.teamId ?? null],
   );
 
   emitWorkflowEvent({
@@ -2763,7 +3332,7 @@ export async function executeWorkflow(
     trigger_input: triggerInput,
   });
 
-  return executeWorkflowMain(runId, workflowId, graph, triggerInput, startedAt);
+  return executeWorkflowMain(runId, workflowId, graph, triggerInput, startedAt, options);
 }
 
 // 真正的主执行逻辑（供 startWorkflowRun 和 executeWorkflow 共用）
@@ -2773,6 +3342,7 @@ async function executeWorkflowMain(
   graph: GraphData,
   triggerInput: Record<string, unknown>,
   startedAt: Date,
+  options: RunOptions = {},
 ): Promise<RunResult> {
   // 从 start 节点开始
   const startNode = graph.nodes.find((n) => n.type === 'start');
@@ -2803,8 +3373,12 @@ async function executeWorkflowMain(
   // query 平铺（兼容 {{query}} 老写法）
   if (triggerInput.query !== undefined) rootScope.vars.query = triggerInput.query;
 
-  const counters: RunCounters = { parallel: 0, branches: 0, subgraph: 0 };
+  const counters: RunCounters = { parallel: 0, branches: 0, subgraph: 0, agentCall: 0, blackboardOps: 0 };
   const ac = new AbortController();
+
+  // 顶层协作 run 黑板：随顶层 run 创建，按 rootRunId 严格隔离；parallel/subgraph/agent_call 默认共用
+  const rootBlackboard = new Blackboard(runId, options.teamId ?? null, true);
+  rootScope.vars.blackboard = rootBlackboard.state;
 
   const frameP: FrameParams = {
     graph,
@@ -2813,6 +3387,10 @@ async function executeWorkflowMain(
     scope: rootScope,
     counters,
     abortSignal: ac.signal,
+    blackboard: rootBlackboard,
+    teamId: options.teamId ?? null,
+    rootRunId: runId,
+    actorUserId: options.actorUserId ?? null,
   };
 
   const cr = await runChain(frameP, startNode.id);
@@ -3100,8 +3678,11 @@ export async function resumeFromHuman(
   );
 
   const startedAt = new Date(run.started_at as string);
-  const counters: RunCounters = { parallel: 0, branches: 0, subgraph: 0 };
+  const counters: RunCounters = { parallel: 0, branches: 0, subgraph: 0, agentCall: 0, blackboardOps: 0 };
   const ac = new AbortController();
+  // 恢复执行时重建黑板（按同一顶层 run 归集后续操作）
+  const resumeBb = new Blackboard(runId, (run.team_id as string | null) ?? null, true);
+  rootScope.vars.blackboard = resumeBb.state;
 
   // 后台异步继续执行（不阻塞 approve 接口）
   setImmediate(async () => {
@@ -3113,6 +3694,9 @@ export async function resumeFromHuman(
         scope: rootScope,
         counters,
         abortSignal: ac.signal,
+        blackboard: resumeBb,
+        teamId: (run.team_id as string | null) ?? null,
+        rootRunId: (run.root_run_id as string | null) ?? runId,
       };
       // human 节点已完成，从其各出边继续推进；无后继则正常收尾
       const outEdges = graph.edges.filter((e) => e.source === humanNodeId);

@@ -31,6 +31,7 @@ import { Slider } from '@/components/ui/slider';
 import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { useWorkflowStore } from './workflow-store';
+import { AgentCallConfig, BlackboardConfig } from './node-config-extras';
 import type { InputVar, SwitchCase, ErrorStrategy } from '@/lib/types';
 
 function safeStringify(v: unknown): string {
@@ -886,6 +887,16 @@ export function ConfigPanel() {
                   </Select>
                 </div>
               </div>
+            )}
+
+            {/* Agent 调用节点 */}
+            {nodeType === 'agent_call' && (
+              <AgentCallConfig nodeId={node.id} data={data} updateNodeData={updateNodeData} />
+            )}
+
+            {/* 黑板节点 */}
+            {nodeType === 'blackboard' && (
+              <BlackboardConfig nodeId={node.id} data={data} updateNodeData={updateNodeData} />
             )}
           </TabsContent>
 

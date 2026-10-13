@@ -96,6 +96,106 @@ export async function ensureAgentsSchema(): Promise<void> {
   }
 }
 
+// ============ Teams（多智能体协作）Schema ============
+let teamsSchemaEnsured = false;
+
+export interface TeamMemberRow {
+  team_id: string;
+  agent_id: string;
+  role: "coordinator" | "member";
+  added_at: string;
+  added_by: string | null;
+}
+
+/**
+ * 幂等保障：
+ * - teams 增加 coordinator_workflow_id（可空）/ config（jsonb）
+ * - team_members 表：(team_id, agent_id) 唯一，0..1 coordinator + >=1 member
+ * 不删除/破坏历史 teams 数据。
+ */
+export async function ensureTeamsSchema(): Promise<void> {
+  if (teamsSchemaEnsured) return;
+  await ensureAgentsSchema();
+  try {
+    await queryDb(
+      `ALTER TABLE public.teams ADD COLUMN IF NOT EXISTS coordinator_workflow_id TEXT`,
+    );
+    await queryDb(
+      `ALTER TABLE public.teams ADD COLUMN IF NOT EXISTS config JSONB NOT NULL DEFAULT '{}'::jsonb`,
+    );
+
+    await queryDb(`
+      CREATE TABLE IF NOT EXISTS public.team_members (
+        team_id TEXT NOT NULL REFERENCES public.teams(id) ON DELETE CASCADE,
+        agent_id TEXT NOT NULL REFERENCES public.agents(id) ON DELETE RESTRICT,
+        role TEXT NOT NULL DEFAULT 'member',
+        added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        added_by TEXT,
+        PRIMARY KEY (team_id, agent_id)
+      )
+    `);
+    await queryDb(
+      `CREATE INDEX IF NOT EXISTS idx_team_members_agent ON public.team_members(agent_id)`,
+    );
+    // 每个 team 至多一个 coordinator（部分唯一索引，仅约束 coordinator 行）
+    await queryDb(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_team_members_one_coordinator
+        ON public.team_members(team_id)
+        WHERE role = 'coordinator'
+    `);
+
+    teamsSchemaEnsured = true;
+  } catch (e) {
+    console.warn(
+      "[teams] ensureTeamsSchema warning:",
+      e instanceof Error ? e.message : String(e),
+    );
+  }
+}
+
+/**
+ * 检查 Agent 是否仍被引用：
+ * 1) team_members（作为团队成员/协调者）
+ * 2) 任意工作流图中的 agent_call 节点（agent_id 命中）
+ * 返回引用描述列表；空数组表示可安全删除。
+ */
+export async function findAgentReferences(
+  agentId: string,
+): Promise<Array<{ kind: "team" | "workflow"; id: string; name: string }>> {
+  await ensureTeamsSchema();
+  const refs: Array<{ kind: "team" | "workflow"; id: string; name: string }> = [];
+
+  const teamRes = await queryDb(
+    `SELECT t.id, t.name FROM public.team_members tm
+       JOIN public.teams t ON t.id = tm.team_id
+      WHERE tm.agent_id = $1`,
+    [agentId],
+  );
+  for (const row of teamRes.rows as Array<{ id: string; name: string }>) {
+    refs.push({ kind: "team", id: row.id, name: row.name });
+  }
+
+  // 扫描所有工作流图中的 agent_call 节点
+  const wfRes = await queryDb(
+    `SELECT id, name, graph_json FROM public.workflows`,
+  );
+  for (const row of wfRes.rows as Array<{
+    id: string;
+    name: string;
+    graph_json?: { nodes?: Array<{ type?: string; data?: Record<string, unknown> }> } | null;
+  }>) {
+    const g = row.graph_json;
+    const nodes = g?.nodes;
+    if (!Array.isArray(nodes)) continue;
+    const hit = nodes.some(
+      (n) => n?.type === "agent_call" && n.data?.agent_id === agentId,
+    );
+    if (hit) refs.push({ kind: "workflow", id: row.id, name: row.name });
+  }
+
+  return refs;
+}
+
 // ============ API Key 生成 & 哈希 ============
 
 /** 生成足够随机的对外 API Key（明文仅创建时返回一次） */

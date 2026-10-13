@@ -21,6 +21,8 @@ import {
   PauseCircle,
   SplitSquareHorizontal,
   Combine,
+  MessagesSquare,
+  ClipboardList,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { NodeData } from '@/lib/types';
@@ -122,6 +124,22 @@ const typeConfig = {
     bg: 'bg-teal-500/10',
     textColor: 'text-teal-400',
   },
+  agent_call: {
+    icon: MessagesSquare,
+    label: '调用 Agent',
+    color: 'from-sky-500 to-indigo-500',
+    border: 'border-sky-500/50',
+    bg: 'bg-sky-500/10',
+    textColor: 'text-sky-400',
+  },
+  blackboard: {
+    icon: ClipboardList,
+    label: '黑板',
+    color: 'from-yellow-500 to-amber-500',
+    border: 'border-yellow-500/50',
+    bg: 'bg-yellow-500/10',
+    textColor: 'text-yellow-400',
+  },
 };
 
 const statusConfig = {
@@ -214,6 +232,16 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
           <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground flex items-center gap-1">
             <Combine className="h-3 w-3 inline" />
             {data.join_policy || 'wait_all'}
+          </div>
+        )}
+        {type === 'agent_call' && (
+          <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground truncate">
+            {data.agent_id ? `agent: ${data.agent_id}` : '未选择 Agent'}
+          </div>
+        )}
+        {type === 'blackboard' && (
+          <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground truncate">
+            {data.blackboard_action || 'set'}{data.blackboard_key ? ` · ${data.blackboard_key}` : ''}
           </div>
         )}
         {type === 'human' && (

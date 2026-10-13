@@ -14,6 +14,8 @@ import {
   GripVertical,
   SplitSquareHorizontal,
   Combine,
+  MessagesSquare,
+  ClipboardList,
 } from 'lucide-react';
 import {
   Accordion,
@@ -69,6 +71,8 @@ const categories = [
     items: [
       { type: 'code' as NodeType, icon: Code2, label: '代码执行', color: 'text-indigo-400', bg: 'bg-indigo-500/10' },
       { type: 'subgraph' as NodeType, icon: Layers, label: '子图', color: 'text-slate-400', bg: 'bg-slate-500/10' },
+      { type: 'agent_call' as NodeType, icon: MessagesSquare, label: '调用 Agent', color: 'text-sky-400', bg: 'bg-sky-500/10' },
+      { type: 'blackboard' as NodeType, icon: ClipboardList, label: '共享黑板', color: 'text-yellow-400', bg: 'bg-yellow-500/10' },
     ],
   },
 ];

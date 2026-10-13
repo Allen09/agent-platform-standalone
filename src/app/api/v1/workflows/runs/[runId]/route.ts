@@ -20,6 +20,14 @@ export async function GET(
       [runId],
     );
 
+    // 黑板轨迹（按顶层 root_run_id 归集，便于 agent_call/parallel 下钻还原）
+    const rootRunId = (r.root_run_id as string | null) ?? runId;
+    const bbRes = await queryDb(
+      `SELECT id, run_id, team_id, op, key, value, by_node, by_agent, created_at
+         FROM blackboard_ops WHERE run_id = $1 ORDER BY created_at ASC, id ASC`,
+      [rootRunId],
+    ).catch(() => ({ rows: [] }));
+
     const nodeRuns = (nodesRes.rows as Record<string, unknown>[]).map((n) => ({
       id: n.id,
       node_id: n.node_id,
@@ -39,6 +47,10 @@ export async function GET(
       subgraph_run_id: n.subgraph_run_id ?? null,
       subgraph_instance_id: n.subgraph_instance_id ?? null,
       sub_workflow_id: n.sub_workflow_id ?? null,
+      agent_id: n.agent_id ?? null,
+      agent_name: n.agent_name ?? null,
+      agent_instance_id: n.agent_instance_id ?? null,
+      caller_node_run_id: n.caller_node_run_id ?? null,
     }));
 
     return apiSuccess({
@@ -52,6 +64,10 @@ export async function GET(
       started_at: r.started_at ? new Date(r.started_at as string).toISOString() : '',
       finished_at: r.finished_at ? new Date(r.finished_at as string).toISOString() : null,
       duration_ms: r.duration_ms ?? null,
+      run_kind: r.run_kind ?? 'workflow',
+      team_id: r.team_id ?? null,
+      root_run_id: rootRunId,
+      blackboard_ops: bbRes.rows,
       node_runs: nodeRuns,
     });
   } catch (err) {

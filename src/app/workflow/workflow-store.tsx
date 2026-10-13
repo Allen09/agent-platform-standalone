@@ -311,6 +311,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       subgraph: '子图',
       parallel: '并行分支',
       join: '汇聚 Join',
+      agent_call: '调用 Agent',
+      blackboard: '共享黑板',
     };
 
     const baseData: Partial<NodeData> = {
@@ -386,6 +388,20 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         typeData.wait_type = 'wait_all';
         typeData.min_count = 1;
         typeData.on_multiple_errors = 'fail_run';
+        break;
+      case 'agent_call':
+        typeData.agent_id = '';
+        typeData.input_mapping = {};
+        typeData.output_mapping = {};
+        typeData.share_blackboard = true;
+        typeData.error_strategy = 'abort';
+        typeData.agent_fallback_value = '';
+        break;
+      case 'blackboard':
+        typeData.blackboard_action = 'set';
+        typeData.blackboard_key = '';
+        typeData.blackboard_value = '';
+        typeData.blackboard_default = null;
         break;
     }
 

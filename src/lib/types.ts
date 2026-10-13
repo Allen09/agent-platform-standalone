@@ -181,7 +181,9 @@ export type NodeType =
   | 'code'
   | 'subgraph'
   | 'parallel'
-  | 'join';
+  | 'join'
+  | 'agent_call'
+  | 'blackboard';
 
 export type ErrorStrategy = 'abort' | 'retry' | 'fallback' | 'fail_branch';
 
@@ -277,6 +279,17 @@ export interface NodeData {
   wait_type?: 'wait_all' | 'wait_any' | 'race';
   min_count?: number;
   on_multiple_errors?: 'fail_run' | 'ignore' | 'partial';
+
+  // --- Phase 5 批次2: Agent Call / Blackboard ---
+  // Agent Call 节点
+  agent_id?: string;
+  share_blackboard?: boolean;
+  agent_fallback_value?: unknown;
+  // Blackboard 节点
+  blackboard_action?: 'set' | 'append' | 'merge' | 'remove' | 'get';
+  blackboard_key?: string;
+  blackboard_value?: unknown;
+  blackboard_default?: unknown;
 
   // 运行时状态
   _status?: 'idle' | 'running' | 'success' | 'error' | 'skipped' | 'pending_human' | 'waiting_human';

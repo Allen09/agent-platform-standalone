@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { getCurrentUser, ensureAuthSchema } from "@/lib/auth";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
-import { ensureAgentsSchema, canManageAgent } from "@/lib/agents";
+import { ensureAgentsSchema, canManageAgent, findAgentReferences } from "@/lib/agents";
 
 export const runtime = "nodejs";
 
@@ -152,4 +152,47 @@ export async function PATCH(
 
   const updated = await loadAgent(id);
   return apiSuccess(updated);
+}
+
+// DELETE /api/v1/agents/{id} - 删除 Agent（被团队成员或 agent_call 引用时 409）
+export async function DELETE(
+  req: NextRequest,
+  ctx: { params: Promise<{ id: string }> },
+) {
+  await ensureAuthSchema();
+  const user = await getCurrentUser(req);
+  if (!user) return apiError("未登录", 401, 401);
+  const { id } = await ctx.params;
+
+  const agent = await loadAgent(id);
+  if (!agent) return apiError("Agent 不存在", 404, 404);
+
+  if (!canManageAgent(String(agent.created_by || ""), user.id, user.role)) {
+    return apiError("无权删除该 Agent", 403, 403);
+  }
+
+  // 引用保护：team_members 或任意工作流 agent_call 节点
+  const refs = await findAgentReferences(id);
+  if (refs.length > 0) {
+    const teams = refs.filter((r) => r.kind === "team").map((r) => r.name);
+    const workflows = refs.filter((r) => r.kind === "workflow").map((r) => r.name);
+    return apiError(
+      `Agent 仍被引用，无法删除（团队: ${teams.join("、") || "无"}；工作流: ${workflows.join("、") || "无"}），请先解除引用`,
+      409,
+      409,
+    );
+  }
+
+  await queryDb("DELETE FROM public.agents WHERE id = $1", [id]);
+
+  await recordAudit({
+    action: AUDIT.AGENT_DELETE,
+    actor: { id: user.id, email: user.email, role: user.role },
+    request: req,
+    resourceType: "agent",
+    resourceId: id,
+    result: "success",
+  });
+
+  return apiSuccess({ ok: true });
 }

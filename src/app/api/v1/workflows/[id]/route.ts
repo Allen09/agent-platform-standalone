@@ -63,9 +63,12 @@ export async function PUT(
       const knownIds = new Set<string>(
         (allWf as { id: string }[]).map((r) => String(r.id)).filter((x) => x !== id),
       );
+      const { rows: allAgents } = await queryDb('SELECT id FROM public.agents');
+      const knownAgentIds = new Set<string>((allAgents as { id: string }[]).map((r) => String(r.id)));
       const structErrors = validateGraph(body.graph_json, {
         currentWorkflowId: id,
         knownWorkflowIds: knownIds,
+        knownAgentIds,
       });
       if (structErrors.length > 0) {
         return apiError(`工作流结构校验失败：${structErrors.join('；')}`, 1, 400);
