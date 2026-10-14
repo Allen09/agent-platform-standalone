@@ -398,10 +398,10 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         typeData.agent_fallback_value = '';
         break;
       case 'blackboard':
-        typeData.blackboard_action = 'set';
+        typeData.action = 'set';
         typeData.blackboard_key = '';
-        typeData.blackboard_value = '';
-        typeData.blackboard_default = null;
+        typeData.value_expr = '';
+        typeData.default_value = null;
         break;
     }
 

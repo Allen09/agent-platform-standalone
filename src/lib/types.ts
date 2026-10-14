@@ -286,10 +286,10 @@ export interface NodeData {
   share_blackboard?: boolean;
   agent_fallback_value?: unknown;
   // Blackboard 节点
-  blackboard_action?: 'set' | 'append' | 'merge' | 'remove' | 'get';
+  action?: 'set' | 'append' | 'merge' | 'remove' | 'get';
   blackboard_key?: string;
-  blackboard_value?: unknown;
-  blackboard_default?: unknown;
+  value_expr?: unknown;
+  default_value?: unknown;
 
   // 运行时状态
   _status?: 'idle' | 'running' | 'success' | 'error' | 'skipped' | 'pending_human' | 'waiting_human';

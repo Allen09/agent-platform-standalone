@@ -89,8 +89,8 @@ class Blackboard {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
       deepMerge(base, value as Record<string, unknown>);
     } else {
-      // 非对象 merge 等价于 set
-      base.value = value;
+      // 非对象 merge 明确报错（要求对象深合并）
+      throw new Error(`blackboard.merge 期望对象值，收到 ${value === null ? 'null' : typeof value}`);
     }
     this.state[key] = base;
     await this.log('merge', key, base, byNode, byAgent);
@@ -965,13 +965,19 @@ export function validateGraph(
       }
     }
     if (node.type === 'blackboard') {
-      const action = String(node.data.blackboard_action || 'set');
+      const action = String(node.data.action || '').trim();
       if (!bbActions.has(action)) {
-        errors.push(`Blackboard 节点「${node.data.label || node.id}」action 非法：${action}`);
+        errors.push(`Blackboard 节点「${node.data.label || node.id}」action 非法：${action || '(空)'}（仅支持 set/get/append/merge/remove）`);
+        continue;
       }
       const key = String(node.data.blackboard_key ?? '').trim();
       if (!key) {
-        errors.push(`Blackboard 节点「${node.data.label || node.id}」缺少 key`);
+        errors.push(`Blackboard 节点「${node.data.label || node.id}」缺少 blackboard_key`);
+      }
+      const hasValue =
+        node.data.value_expr !== undefined && node.data.value_expr !== null && String(node.data.value_expr).trim() !== '';
+      if ((action === 'set' || action === 'append' || action === 'merge') && !hasValue) {
+        errors.push(`Blackboard 节点「${node.data.label || node.id}」action=${action} 必须提供 value_expr`);
       }
     }
   }
@@ -2851,7 +2857,7 @@ function resolveVarPathInScope(path: string, scope: RuntimeScope): unknown {
 // ====== Phase 5 批次2: Blackboard 节点 ======
 
 async function executeBlackboardNode(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
-  const action = String(node.data.blackboard_action || 'set') as BlackboardOpName;
+  const action = String(node.data.action || 'set') as BlackboardOpName;
   const keyTpl = String(node.data.blackboard_key ?? '').trim();
   if (!keyTpl) {
     ctx.errors.push(`Blackboard 节点「${node.data.label || node.id}」缺少 key`);
@@ -2871,8 +2877,8 @@ async function executeBlackboardNode(ctx: ExecContext, node: GraphNode): Promise
   const nodeInput = {
     action,
     key,
-    value: node.data.blackboard_value,
-    default: node.data.blackboard_default,
+    value: node.data.value_expr,
+    default: node.data.default_value,
   };
 
   const r = await runAndRecord(ctx, node, nodeInput, async () => {
@@ -2881,20 +2887,20 @@ async function executeBlackboardNode(ctx: ExecContext, node: GraphNode): Promise
     let result: unknown;
     switch (action) {
       case 'set':
-        result = await bb.set(key, evaluateExprOrConst(node.data.blackboard_value, ctx.context), byNode, byAgent);
+        result = await bb.set(key, evaluateExprOrConst(node.data.value_expr, ctx.context), byNode, byAgent);
         break;
       case 'append':
-        result = await bb.append(key, evaluateExprOrConst(node.data.blackboard_value, ctx.context), byNode, byAgent);
+        result = await bb.append(key, evaluateExprOrConst(node.data.value_expr, ctx.context), byNode, byAgent);
         break;
       case 'merge':
-        result = await bb.merge(key, evaluateExprOrConst(node.data.blackboard_value, ctx.context), byNode, byAgent);
+        result = await bb.merge(key, evaluateExprOrConst(node.data.value_expr, ctx.context), byNode, byAgent);
         break;
       case 'remove':
         result = await bb.remove(key, byNode, byAgent);
         break;
       case 'get':
       default:
-        result = await bb.get(key, evaluateExprOrConst(node.data.blackboard_default ?? null, ctx.context), byNode, byAgent);
+        result = await bb.get(key, evaluateExprOrConst(node.data.default_value ?? null, ctx.context), byNode, byAgent);
         break;
     }
     return { output: { key, action, value: result } };
@@ -2933,6 +2939,14 @@ function evaluateExprOrConst(v: unknown, context: Record<string, unknown>): unkn
     return evaluateExpr(trimmed, context);
   }
   if (v.includes('{{')) return renderTemplate(v, context);
+  // 字面量：若为 JSON 对象/数组字面量则解析为结构化值（供 merge/set/append 使用）
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return v;
+    }
+  }
   return v;
 }
 

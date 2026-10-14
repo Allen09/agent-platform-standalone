@@ -1,0 +1,32 @@
+Phase5 批次2 修复单：Blackboard 节点执行器缺陷（独立真跑发现，非自述）
+
+【验证方式】用确定性 start→end 回显工作流绑定 draft Agent，通过已上线 preview 真实运行（非单测）。agent_call / teams / 并行汇聚 / RBAC / 引用保护 / 审计均已验证通过，本次只修 blackboard，不要改动已通过的逻辑。
+
+【缺陷1：blackboard 节点的值字段没有传进执行器，set 永远写入 null】
+- 现象：节点 data 配置 action="set"、blackboard_key="ares"、value_expr="{{acA.reply}}"（也试过 value/expr 等十几种字段名，甚至纯字面量 value_expr="LITERAL_999"），保存成功、运行 success，但 workflow_node_runs 里该节点的 input/output 都只有 {"key":"ares","action":"set"}，blackboard_ops.value 恒为 null。
+- 根因方向：构建节点运行输入时，blackboard 节点的「值/表达式」字段被白名单过滤丢弃了（执行器只收到 key、action）。校验逻辑读的是 blackboard_key，而执行器拿到的 input key 是 key，字段命名/映射不统一。
+- 要求：set/append/merge 的值、get 的默认值必须真正进入执行器并被解析；值表达式支持与 end.output_expr 一致的模板解析（{{start_1.q}}、{{node.field}}、{{blackboard.k}}、含字面量混合 "x{{q}}y"）。请统一字段名（建议 data 顶层统一一套：action / blackboard_key / value_expr / default_value），校验、节点输入构建、执行器三处必须读同一套字段，不要再出现校验名和执行名不一致。
+
+【缺陷2：action 没有生效且被硬编码/默认成 set；get/append/merge/remove 全部失效】
+- 现象：配置 action="get"、blackboard_key="nope"、default_value="FALLBACK_D"，运行后 node_runs 里该节点变成 {"key":"nope","action":"set"}——action 被改成了 set，default 也丢了，最终 {{blackboard.nope}} 为 null 而非 FALLBACK_D。
+- 所有非 set 操作（get/append/merge/remove）执行时 action 都退化成 set，等于黑板只能写死 null，读取/数组追加/对象合并/删除全部不可用。
+- 要求：严格按 data.action 分发五种操作并自测：
+  set=覆盖赋值；append=键不存在时初始化为数组并追加、已为数组时追加；merge=对象深合并（非对象要给明确错误）；remove=删除键（后续 get 命中 default）；get=只读不写轨迹（或按你设计记录读），缺键返回 default_value。
+- get 节点输出结构要稳定可引用（如节点输出即取到的值，{{bbNode.value}} 或直接 {{bbNode}} 任选其一，但要在 AGENTS.md 写清并保证可解析）。
+
+【缺陷3：保存校验对 blackboard 形同虚设】
+- action="zzz" 等非法值保存返回 200 落库（应 400）；value_expr 缺失也未拦截。
+- 要求：保存即校验（与批次1 非法图 400 一致风格）：action 必须属于 set/get/append/merge/remove；set/append/merge 必须有 value_expr；get/remove 必须有 blackboard_key；非法 action/缺字段返回 400 并指出节点 label 与原因。
+
+【硬性验收（请真实运行并贴 run 证据，不要只跑单测；用回显 Agent，不依赖 LLM）】
+1. set 字面量与模板：set k="LIT"、set k="v{{start_1.q}}"，blackboard_ops.value 分别等于 LIT、v<输入>，非 null。
+2. 跨 Agent 共享（流水线，批次2核心场景）：agent_call A→bb set(value_expr={{acA.result...正确路径}})→agent_call B 的 input_mapping 用 {{blackboard.k}} 读到 A 的真实产出，B 最终输出包含该值（端到端非空）。
+3. append：连续两次 append 同键 → 最终为长度2数组且顺序正确。
+4. merge：两次 merge {a:1}、{b:2} → {a:1,b:2}；对非对象 merge 报错且 run failed。
+5. get+default：读取不存在键返回 default_value；remove 后再 get 命中 default。
+6. 非法 action / set 缺 value_expr / 缺 blackboard_key 保存均 400。
+7. 黑板严格按顶层 run 隔离（不同 run 互不可见）；parallel 两分支 + agent_call 默认共享同一块黑板。
+8. 审计 blackboard.op 不记录 value 内容（保持现有脱敏，value 不落审计）。
+9. 不破坏已通过项：agent_call 传值/回传/隔离、teams CRUD+成员+coordinator+POST /teams/:id/runs(run_kind=team)、parallel+join 内多 agent_call 汇聚、删除被引用 Agent 409、保存引用不存在 Agent 400、viewer 403/anon 401、批次1 parallel/join/subgraph 回归。
+
+【收尾】删除本批及修复测试产生的全部 teams/team_members/blackboard_ops 历史/agents/工作流，恢复基线：workflows 仅 wf-default、agents=0、teams 仅 t-default、team_members=0、blackboard_ops=0、mcp_tools=6、skills=6、mcp_connections=5、market=0。AGENTS.md 更新 blackboard 最终字段名与五种操作语义、get 输出引用方式。

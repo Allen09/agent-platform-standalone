@@ -241,7 +241,7 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
         )}
         {type === 'blackboard' && (
           <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground truncate">
-            {data.blackboard_action || 'set'}{data.blackboard_key ? ` · ${data.blackboard_key}` : ''}
+            {data.action || 'set'}{data.blackboard_key ? ` · ${data.blackboard_key}` : ''}
           </div>
         )}
         {type === 'human' && (

@@ -194,7 +194,7 @@ export function AgentCallConfig({ nodeId, data, updateNodeData }: ExtraProps) {
 }
 
 export function BlackboardConfig({ nodeId, data, updateNodeData }: ExtraProps) {
-  const action = data.blackboard_action || 'set';
+  const action = data.action || 'set';
   return (
     <div className="space-y-4">
       <div>
@@ -202,7 +202,7 @@ export function BlackboardConfig({ nodeId, data, updateNodeData }: ExtraProps) {
         <Select
           value={action}
           onValueChange={(v) =>
-            updateNodeData(nodeId, { blackboard_action: v as NodeData['blackboard_action'] })
+            updateNodeData(nodeId, { action: v as NodeData['action'] })
           }
         >
           <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
@@ -238,11 +238,11 @@ export function BlackboardConfig({ nodeId, data, updateNodeData }: ExtraProps) {
           </Label>
           <textarea
             value={
-              typeof data.blackboard_value === 'string'
-                ? data.blackboard_value
-                : safeStringify(data.blackboard_value)
+              typeof data.value_expr === 'string'
+                ? data.value_expr
+                : safeStringify(data.value_expr)
             }
-            onChange={(e) => updateNodeData(nodeId, { blackboard_value: e.target.value })}
+            onChange={(e) => updateNodeData(nodeId, { value_expr: e.target.value })}
             rows={4}
             className="w-full mt-1.5 text-[11px] font-mono bg-slate-800 border border-slate-700 rounded p-2 text-slate-200"
             spellCheck={false}
@@ -256,12 +256,12 @@ export function BlackboardConfig({ nodeId, data, updateNodeData }: ExtraProps) {
           <Label className="text-xs font-medium text-slate-300">缺省值 default（可选）</Label>
           <textarea
             value={
-              typeof data.blackboard_default === 'string'
-                ? data.blackboard_default
-                : safeStringify(data.blackboard_default)
+              typeof data.default_value === 'string'
+                ? data.default_value
+                : safeStringify(data.default_value)
             }
             onChange={(e) =>
-              updateNodeData(nodeId, { blackboard_default: e.target.value })
+              updateNodeData(nodeId, { default_value: e.target.value })
             }
             rows={3}
             className="w-full mt-1.5 text-[11px] font-mono bg-slate-800 border border-slate-700 rounded p-2 text-slate-200"
