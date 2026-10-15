@@ -85,13 +85,21 @@ class Blackboard {
 
   async merge(key: string, value: unknown, byNode?: string, byAgent?: string): Promise<unknown> {
     const cur = this.state[key];
-    const base = cur && typeof cur === 'object' && !Array.isArray(cur) ? { ...(cur as Record<string, unknown>) } : {};
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
-      deepMerge(base, value as Record<string, unknown>);
-    } else {
-      // 非对象 merge 明确报错（要求对象深合并）
-      throw new Error(`blackboard.merge 期望对象值，收到 ${value === null ? 'null' : typeof value}`);
+    // 双方校验：键现有值与传入值都必须允许深合并（普通对象；键不存在/null 视为可初始化）
+    const curPlain = cur === null || cur === undefined || (typeof cur === 'object' && !Array.isArray(cur));
+    if (!curPlain) {
+      const actual = Array.isArray(cur) ? 'array' : typeof cur;
+      throw new Error(`blackboard.merge 要求对象，但当前键 ${key} 的值为 ${actual}`);
     }
+    if (!(value && typeof value === 'object' && !Array.isArray(value))) {
+      // 非对象 merge 明确报错（要求对象深合并）
+      throw new Error(
+        `blackboard.merge 期望对象值，收到 ${value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value}`,
+      );
+    }
+    const base =
+      cur === null || cur === undefined ? {} : { ...(cur as Record<string, unknown>) };
+    deepMerge(base, value as Record<string, unknown>);
     this.state[key] = base;
     await this.log('merge', key, base, byNode, byAgent);
     return base;
