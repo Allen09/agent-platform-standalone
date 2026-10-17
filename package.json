@@ -4,12 +4,15 @@
   "private": true,
   "scripts": {
     "build": "bash ./scripts/build.sh",
+    "build:standalone": "pnpm exec next build --webpack && node ./scripts/postbuild-standalone.mjs",
     "dev": "bash ./scripts/dev.sh",
     "preinstall": "npx only-allow pnpm",
     "lint": "eslint --cache --cache-location node_modules/.cache/eslint/",
     "lint:build": "eslint . --quiet",
     "lint:style": "stylelint \"src/**/*.css\"",
-    "start": "bash ./scripts/start.sh",
+    "start": "node ./scripts/start-standalone.mjs",
+    "start:legacy": "bash ./scripts/start.sh",
+    "db:init": "node ./scripts/db-init.mjs",
     "ts-check": "tsc -p tsconfig.json",
     "validate": "pnpm dlx concurrently --group --names lint-tsc,lint-build,lint-style \"pnpm ts-check\" \"pnpm lint:build\" \"pnpm lint:style\""
   },

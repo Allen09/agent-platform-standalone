@@ -333,6 +333,8 @@ interface PaginatedResponse<T> {
 
 ## 构建与运行
 
+### Coze 云端预览（开发）
+
 ```bash
 # 安装依赖
 pnpm install
@@ -340,12 +342,27 @@ pnpm install
 # 开发模式
 pnpm run dev
 
-# 生产构建
+# 云端生产构建（自定义 server，tsup 打包 dist/server.js）
 pnpm run build
 
-# 生产启动
-pnpm run start
+# 云端生产启动（dist/server.js）
+pnpm run start:legacy
 ```
+
+### 单机自托管（standalone，Windows / macOS / Linux 通用）
+
+```bash
+pnpm install
+pnpm run db:init              # 幂等初始化基础表（migrations/*.sql）
+pnpm run build:standalone     # next build（output:standalone）+ 复制 static/public
+pnpm run start                # 启动 .next/standalone/server.js，默认 0.0.0.0:3000
+```
+
+- 配置全部 env 化，复制 `.env.example` 为 `.env`：必需 `DATABASE_URL`（普通本地 PostgreSQL，`sslmode=disable`）、`AUTH_SECRET`（>=32 位，缺失/过短启动器直接中文报错退出）；可选 `LITELLM_BASE_URL`/`LITELLM_MASTER_KEY`/`PORT`/`HOSTNAME`。运行期只用 pg 直连，不依赖 Supabase 专属能力。
+- 建表：`pnpm run db:init` 建基础表；users/teams/audit/agents/marketplace/工作流扩展列等由应用 `ensureSchema()` 在首次启动/登录时幂等补齐。
+- 播种：仅自动播种管理员 `admin@platform.local / Admin@2026` 与默认团队 `t-default`（`ensureAuthSchema()`，首次登录触发）、`app_settings` 默认行（惰性）；models/model_aliases/wf-default 不自动播种，需界面新增或外部灌 SQL。
+- Windows 一键脚本与详细说明见 `deploy/windows/`（start.bat / stop.bat / restart.bat / README_Windows部署.md）。
+- 部署相关脚本：`scripts/postbuild-standalone.mjs`（补齐 standalone 产物）、`scripts/start-standalone.mjs`（加载 .env + 启动前校验 + 启动）、`scripts/db-init.mjs`（执行 migrations）。
 
 ## 开发规范
 

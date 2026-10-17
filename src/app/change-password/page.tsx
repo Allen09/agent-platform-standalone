@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,6 +8,14 @@ import { Label } from "@/components/ui/label";
 import { Shield, KeyRound, AlertCircle, CheckCircle2 } from "lucide-react";
 
 export default function ChangePasswordPage() {
+  return (
+    <Suspense fallback={null}>
+      <ChangePasswordPageInner />
+    </Suspense>
+  );
+}
+
+function ChangePasswordPageInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const isFirst = searchParams.get("first") === "1";
