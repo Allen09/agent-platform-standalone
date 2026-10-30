@@ -1,0 +1,42 @@
+Phase 5 批次1 第二张缺陷修复单（基于独立真实验证）
+
+【已通过、保持不动】
+wait_all 真并发（两分支 tool ms400 引擎≈407ms、节点启动间隔个位数毫秒）；join 聚合对象正确（成功分支为真实工具结果对象 ok/tag/echoed/executed_at，失败分支 output=null+error+status=failed，保留 leaf_node_id/status/duration_ms/success_count）；subgraph 父子输入透传与结果回传正确（父取到子真实最终输出）；删除被引用子工作流返回 409 并附引用方；保存校验拦截悬空分支/不存在子图/自引用（400）；viewer 403、未登录 401；SSE 并发分支事件带 scope_path/branch_id、检查点两分支均落。这些不要再改。
+
+本次只修下面 3 个仍存在的问题。用内置 builtin 延迟工具(ms/tag)与一个不存在的工具 id(tool-NOPE 触发确定性失败)验证，不依赖真实 LLM 网关。
+
+────────────────────────
+【缺陷A：error_policy = ignore / partial 完全不生效】
+现象：parallel 节点 data.error_policy 设为 "ignore" 或 "partial"，分支 b2 用不存在的工具(tool-NOPE)失败时，整个 workflow_run 仍被判 failed，错误信息"分支「b2」失败"；parallel/join 节点状态也是 failed。
+实测：
+- error_policy=fail_run → run failed（这是对的）。
+- error_policy=ignore → 仍 failed（错）。
+- error_policy=partial → 仍 failed（错）。
+修复要求（语义按第一批需求第二节/验收第3条）：
+1. ignore（等价 continue）：wait_all 下某分支失败时，该分支在聚合里 status=failed、output=null、error 保留，但 parallel/join 节点与整个 run 不失败，流程继续，成功分支真实结果保留，下游可正常引用成功分支。
+2. partial：同样不因部分分支失败而使整个 run failed；聚合对象保留成功分支结果、失败分支标 failed，流程继续。
+3. 只有 fail_run（fail_fast）才因分支失败使整个 run failed。
+4. 请核对 error_policy 的取值是否被执行引擎真正读取并分支处理（目前疑似只识别 fail_run，其它值落入同一失败分支）。
+
+【缺陷B：wait_first / wait_any 把"最先失败"当成了结束】
+现象：join data.join_policy="wait_first"，分支 b2 是失败分支但很快(ms≈10 失败)，分支 b1 是成功分支但较慢(ms≈250)；实际 b2 一失败整个 run 立即 failed。
+期望语义（第一批需求第二节 wait_any / wait_first）：wait_first/wait_any 应等待"最先【成功】结束"的分支并继续；快速失败的分支不应触发完成，应继续等待其它分支成功。若所有分支都失败，才判失败。
+修复要求：
+1. wait_first/wait_any：忽略失败分支、以首个成功分支为 trigger_branch 继续，聚合中 trigger_branch 指向该成功分支且其 output 为真实工具结果。
+2. race 模式才是"最先结束(成功或失败都算)"——请确保 race 与 wait_first 区分开：race 取最先结束(含失败)，wait_first/wait_any 只取最先成功。
+3. 全部分支失败时，wait_first/wait_any 判 failed（给出明确错误）。
+
+【缺陷C：GET 工作流详情 graph_json 被双层信封包裹】
+现象：GET /api/v1/workflows/{id} 返回中，data.graph_json 不是图本身，而是整个响应信封 {"code":0,"msg":"success","data":{...,"graph_json":{真正的图}}}；真正的图在 data.graph_json.data.graph_json。
+修复后要求：data.graph_json 直接就是 {"nodes":[...],"edges":[...]}，不要再嵌套一层 {code,msg,data}。注意不要因此破坏 run 的返回和保存逻辑；前端画布读取该接口要能直接拿到图。
+
+────────────────────────
+【验收（逐条自测给证据）】
+1. wait_all + 一好(ms80 tag GOOD)一坏(tool-NOPE)：error_policy=ignore 与 partial 时 run=success，{{j.branches.b1.output.tag}}="GOOD"，坏分支 status=failed/output=null/error 有值；fail_run 时 run=failed。
+2. wait_first + 坏分支快(ms10)/好分支慢(ms250 tag GOOD)：run=success、trigger_branch 指向好分支、其 output.tag="GOOD"；构造两分支都失败时 run=failed。
+3. race + 坏分支快/好分支慢：取最先结束即坏分支（status=failed 的分支作为 trigger），与 wait_first 行为可区分。
+4. GET 详情 data.graph_json 直接为 {nodes,edges}，无双层信封；画布加载、PUT 保存、run 均正常。
+5. 第一批已通过项回归不破坏（真并发、subgraph、409、保存校验 400、SSE、检查点、viewer 403/401、wf-default 完好）。
+
+【收尾清理（前两轮都没清干净，这次务必清干净，我会再独立核对）】
+删除所有非 wf-default 的测试工作流（名称 P5-、mine_、retest_、save_、x_、errpol、ssechk、p 开头的测试图，以及本单自测新增；因被引用子图受 409 保护，请先删父/引用方再删子）；删除全部 builtin 测试延迟工具（id 含 tool-ppvr3ir1ao/tool-tuqh7su6m6/tool-zve6ahxg3f/tool-c98wdy9xab 及本单新建同类）。最终确认 workflows 仅剩 wf-default、mcp_tools 恢复为原始 6 个。更新 AGENTS.md 中 error_policy/聚合/详情字段的正确语义。

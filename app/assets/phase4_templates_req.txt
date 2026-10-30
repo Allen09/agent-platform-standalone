@@ -1,0 +1,53 @@
+进入 Phase 4 第2批（本批收官 Phase 4）：Workflow 模板库 + 市场首页统一。TypeScript/Next.js，统一 PostgreSQL。
+
+复用本批已上线的市场体系：marketplace_items(kind 已预留 'workflow_template'，含 source_id/payload_snapshot/install_count/status)、marketplace_installs；workflows(graph_json/current_version)、工作流版本 workflow_versions；鉴权 admin/member/viewer(401/403)、审计、统一 {code,msg,data}。请沿用 marketplace.ts 现有实现扩展，不要另起一套表。
+
+目标：把编排好的工作流发布成"模板"，其他用户在市场一键"使用模板"，在自己空间生成一份可编辑的独立工作流实例；并把技能、工具、工作流模板三类资产统一呈现在市场首页。形成完整闭环：发布模板→发现→使用(实例化)→编辑运行→删除实例。
+
+## 一、发布 / 撤销 Workflow 模板
+- 扩展 POST /api/v1/marketplace/publish 支持 kind='workflow_template'，source_id=workflows.id。
+  - 校验 workflow 存在、graph_json 有效（start 节点、节点连线完整，可用现有 validateGraph）。
+  - payload_snapshot 存发布时的图快照（graph_json 全部 nodes/edges、相关 input_vars、description）以及发布时的版本标识（current_version / 版本号），保证实例化不依赖源工作流后续被改动。
+  - 快照只含图结构与配置；LLM 节点引用的是 model_alias（字符串）而非 api_key，任何密钥/master key 不进快照；若节点引用了私有资源，按"引用别名、安装者自行配置"处理。
+  - 重复发布同一 workflow：复用/更新同源 listed 条目（同源同时仅一条在架，沿用现有唯一约束）。
+- delist 复用现有 /marketplace/items/{id}/delist（仅发布者或 admin）；已实例化的用户工作流不受影响。
+- 权限：发布/delist 需 member+，viewer 403，未登录 401。
+
+## 二、使用模板（实例化）/ 删除实例
+- 扩展 POST /api/v1/marketplace/items/{id}/install：kind=workflow_template 时，为当前用户在 workflows 表创建一份独立工作流：
+  - 新 id；名称默认"模板名 的副本"（或沿用模板名，可在响应/前端让用户改名）；graph_json 从 payload_snapshot 完整复制；owner_id=当前用户；新工作流是草稿状态、独立版本线，与源工作流无外键级联关系（源被删/改不影响实例）。
+  - 同一用户对同一模板重复实例化：与技能不同——允许"一个模板生成多个工作流实例"（用户可能要多份），请按此实现，不要用"已安装"幂等拦截；每次实例化都生成新 workflow。marketplace_installs 记录每次实例化（installed_resource_id=新 workflow id）；install_count+1。
+  - 响应返回新 workflow id、goto=/workflows（或跳到该工作流画布）。
+- 实例的删除：直接走现有 workflow 删除（DELETE /api/v1/workflows/{id}，会级联 runs）。删除实例不应强减市场 install_count（install_count 表示累计使用次数）；如你选择同步维护 installs 状态，请说明，但累计计数不应因删除自己的实例而降低。
+- viewer 使用模板(实例化) → 403；未登录 401。
+
+## 三、浏览 / 搜索 / 详情
+- 现有 GET /api/v1/marketplace/items 的 kind 过滤新增 workflow_template；列表/详情复用现有字段。
+  - 列表项对 workflow_template：展示名称、简介、分类、标签、发布者、版本、install_count(使用次数)、节点数量（可从快照统计，作为亮点），不返回全量图。
+  - 详情：可展示模板包含的节点类型概览（如 start/llm/condition 等）、输入变量、版本与发布时间；按钮"使用此模板"。
+  - 对 workflow_template，"installed"语义改为"是否已使用过"(used:boolean)，但不影响可再次使用；请明确字段含义，避免前端误置灰。
+- 统一返回口径与现有技能/工具一致。
+
+## 四、前端：市场首页统一 + 模板能力
+1. /marketplace 升级为统一市场首页：
+   - 顶部类型筛选：全部 / 技能 / 工具 / 工作流模板（tab 或分段控件）；保留分类、标签、关键词搜索、排序(最热/最新)、分页。
+   - "全部"视图三类资产混排，卡片带类型徽标与不同配色/图标。
+   - 工作流模板卡片：名称、简介、节点数、使用次数；主按钮"使用模板"；点击后实例化并跳到工作流画布，可立即编辑/运行。
+   - 技能/工具卡片保持现有"安装/已安装/卸载"行为；工作流模板按钮始终可点（允许多次使用），"已使用过"仅作小标记不置灰。
+   - 详情弹层/页：工作流模板展示节点类型、输入变量、版本、发布者、使用次数与"使用此模板"。
+2. 发布入口：在 /workflows（或工作流详情/画布）提供"发布为模板"；也可在市场页"发布"里选择"工作流模板"并从我的工作流列表选择。viewer 隐藏写操作，与后端 403 一致。
+3. dark 主题，风格与现有 /marketplace /agents 一致；侧边栏沿用「市场」入口，无需新增。
+
+## 五、硬性验收（逐项真实自测并贴结果，未测不得写通过）
+1. admin 把现有默认工作流(或新建一个含 start→llm→end 的工作流)发布为模板；市场"全部/工作流模板"可见，搜索(名称/分类)命中，节点数、使用次数正确。
+2. member 连续两次"使用模板"→ workflows 中生成两份不同 id 的独立副本，graph 与模板快照一致，owner=member；两份副本互不影响，编辑/运行其中一份不影响另一份和源工作流/模板。
+3. 修改源工作流或源图后，已实例化副本及后续再次使用模板（若模板未更新）行为符合"发布时快照锁定"；重新发布模板后，新实例使用更新后的快照。
+4. 删除某个实例工作流后，模板仍在、累计使用次数不被错误清零，其他实例正常。
+5. 权限：viewer 浏览/详情 OK，但发布模板/使用模板 403；未登录 401；非发布者不能 delist，admin 可以。
+6. delist 模板后列表不可见、不能再使用；已实例化的工作流仍可正常编辑/运行。
+7. 敏感检查：模板列表/详情/快照/审计中不出现 api_key、master key、AUTH_SECRET、任何连接密钥；LLM 节点仅以 model_alias 形式存在。
+8. 不破坏批次1的技能/工具市场与平台既有功能；迁移与发布逻辑幂等，重复执行不报错。
+
+由于真实 LiteLLM 网关可能离线：工作流模板"实例化生成独立副本、图一致、可编辑"的闭环必须真实验证；实例的"运行成功"若依赖离线 LLM，可用不经过 LLM 的图（如 start→end、或纯表达式节点）验证一次真实运行，并对依赖 LLM 的部分明确标注未测原因。
+
+完成后说明：模板发布/快照锁定、实例化(允许多实例)、删除实例与计数、统一市场首页的最终方案；新增/修改文件与路由；以及上述验收的实测情况。

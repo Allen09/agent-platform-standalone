@@ -1,0 +1,22 @@
+Phase5 批次2 收尾小修：Blackboard merge 对「已存在的非对象值」缺少校验（独立真跑发现）
+
+【已通过，勿动】set/get/append/remove/模板解析、append 数组、get+default、保存非法 action/缺字段 400、跨 Agent 流水线、parallel 分支共享黑板、顶层 run 隔离、审计不记 value，均已真实验证通过。本次只补 merge 一个边界。
+
+【唯一缺陷：merge 只校验了传入值，没校验黑板里已存在的值】
+真跑证据（节点都带 error_strategy="abort"）：
+- 已存在值是对象 {"a":1}，merge 传入字符串 "plainstr" → run failed（正确，传值非对象被拦）。
+- 已存在值是字符串 "hello"，merge 传入对象 {"x":1} → 实际 run success，键被静默覆盖成 {"x":1}（错误，应 failed）。
+- 已存在值是数组 [1,2]，merge 传入对象 {"x":1} → 实际 run success，数组被静默覆盖成 {"x":1}（错误，应 failed）。
+即 merge 要求「双方都是普通对象」才能深合并；当前只判断了 incoming value，漏判 existing value。
+
+【要求】
+1. 执行 merge 前同时校验：传入值是普通对象（非数组、非 null、非原始值）且该键现有值要么不存在/null、要么也是普通对象。任一方是字符串/数字/数组等非对象 → 节点抛错，按 error_strategy 处理（abort 时该节点 status=failed、run failed，并给出明确错误，如"merge 要求对象，但当前键 k 的值为 string"）。
+2. 已存在对象 + 传入对象 → 正常深合并（保持现状）；键不存在时 merge 一个对象 → 以该对象初始化（保持现状）。
+3. 只改 executeBlackboardNode 的 merge 分支与其校验，不要动其它四种 action、agent_call、teams、parallel/join/subgraph。
+
+【验收（真实运行，回显即可，不依赖 LLM）】
+- 已存在 string / array，merge 对象 → 节点 failed、run failed、错误信息指出实际类型。
+- 已存在对象 merge 字符串 → 仍 failed（回归）。
+- 已存在对象 merge 对象 → success 深合并；键不存在 merge 对象 → success。
+- 其它 action 与已通过项回归正常；lint/ts-check 绿。
+- 收尾清理全部测试数据，恢复基线（workflows 仅 wf-default、agents=0、teams 仅 t-default、team_members=0、blackboard_ops=0、mcp_tools=6、skills=6、mcp_connections=5、market=0）。

@@ -1,0 +1,63 @@
+# 需求：Workflow 基础执行能力（Phase 1：Start → LLM/Tool → End 线性链路）
+
+## 背景
+- 项目为 Next.js App Router + TypeScript + PostgreSQL（统一 PG，不引入 MySQL/Redis）。
+- Workflow 画布（/workflow，React Flow）已能拖拽节点、连线、配置并把图保存到 workflows.graph_json（JSON）。
+- 现有可用后端能力：
+  - `src/lib/litellm.ts`：已封装网关调用 chatCompletion（OpenAI 兼容），对话页 /api/v1/chat/chat 已在用（stream:true 走 SSE）。凭证从服务端环境变量 LITELLM_BASE_URL / LITELLM_MASTER_KEY 读取。
+  - 工具管理 /api/v1/mcp/tools 能列出工具，但**工具执行接口当前 404，未真正实现，需要本次补齐**。
+- 本次只做线性顺序执行，不引入 LangGraph、条件分支、循环、子图、人工节点、WebSocket。
+
+## 画布节点数据契约（以实际 graph_json 为准）
+节点 data 结构：`{ type, label, typeData: {...}, error_strategy }`，新建节点默认 `error_strategy:'abort'`。
+本次支持 4 类节点：
+- start：`typeData.input_vars = [{name:'input', type:'string', required:true, default_value:''}]`
+- llm：`typeData = { model_alias:'default-model', prompt:'你是一个有用的助手。', temperature:0.7 }`
+- tool：`typeData = { tool_id:'', param_mapping:{} }`
+- end：`typeData = { output_expr:'' }`
+连线为 React Flow edges（source/sourceHandle → target/targetHandle）。
+
+## 一、数据库（表已由 DBA 建好，勿重复建，仅做读写）
+- `workflow_runs`：id, workflow_id, status(running/success/failed), trigger_input(jsonb), final_output(jsonb), error_message, started_at, finished_at, duration_ms
+- `workflow_node_runs`：id, run_id(外键级删), node_id, node_type, status(pending/running/success/failed), input(jsonb), output(jsonb), error, started_at, finished_at, duration_ms
+- id 生成沿用项目现有风格（如 `run-xxxxxxxx`，可用 nanoid/crypto.randomUUID 替换，保持与其它表一致）。
+
+## 二、后端接口（/api/v1/workflows/...）
+1. **执行**：`POST /api/v1/workflows/{id}/run`
+   - 入体可选：`{ input?: object }`（运行时入参，按 start.input_vars 接收；缺省用 default_value）。
+   - 执行前校验：恰有 1 个 start；至少 1 个 end；图为可执行的线性结构（每个节点下游不超过 1 条边；遇到分叉/不支持的节点类型返回 400 可读错误，不要静默）。
+   - 顺序执行：从 start 出发沿 edges 拓扑执行直到 end。
+   - **变量替换**：所有字符串字段支持模板 `{{node_id.field}}` 和 `{{input.xxx}}`：
+     - 取值上下文 = 运行入参 + 各已执行节点的输出。
+     - LLM 节点输出至少暴露 `{ output: <文本> }`（即 `{{llm节点id.output}}`）。
+     - Tool 节点输出为工具返回对象，按其字段引用。
+   - 节点执行细则：
+     - start：输出 = 校验/合并后的 trigger_input（含默认值）。
+     - llm：以 typeData.prompt（做变量替换后）为用户消息，按 model_alias 选模型；model_alias 为 `default-model` 或空时，默认用网关模型列表第一个（当前为 deepseek-chat）。非流式调用即可（无需 SSE）。temperature 透传。记录 usage。
+     - tool：根据 typeData.tool_id 找到工具，按 typeData.param_mapping 组装入参（映射值支持变量替换），调用工具执行（见第三节）。
+     - end：若 output_expr 非空，做变量替换（若形如单个 `{{...}}` 则返回对应原始值，否则做字符串拼接）；为空时默认输出上一个节点的 output。最终结果写入 workflow_runs.final_output。
+   - 错误处理：默认 error_strategy='abort'，某节点失败则该节点与整次运行标记 failed、记录 error_message、停止后续；返回 200 + 失败详情（或 422），前端可读展示，不要 500 白屏。
+   - 每次执行落库：创建 workflow_runs；每个节点一条 workflow_node_runs（含状态、入参、输出、耗时）；结束回写 status/final_output/finished_at/duration_ms。
+2. **运行历史**：
+   - `GET /api/v1/workflows/{id}/runs`：列出该工作流最近运行（时间倒序，limit 可参）。
+   - `GET /api/v1/workflows/runs/{runId}`：单次运行详情，含各节点 workflow_node_runs（节点级状态/输入/输出/耗时/错误）。
+
+## 三、补齐工具执行：POST /api/v1/mcp/tools/{toolId}/execute
+- 入体：`{ input_args?: object }`（或 `{ arguments?: object }`，二选一兼容）。
+- 依据工具所属 mcp_connection 调用真实工具；若该连接当前不可达/未启用/工具未配置真实端点，返回**结构统一的可读错误**（中文 message，说明连接未就绪），不要返回 404 或 500，也不要伪造成功数据。
+- 成功返回标准化结构：`{ data: { output: <工具结果>, raw?: <原始返回> } }`。
+- 该接口同时被 Workflow 的 tool 节点复用（不要写两套调用逻辑）。
+
+## 四、前端（/workflow）
+- 工具栏新增【运行】按钮（与保存并列）：点击弹出运行入参框（依据 start.input_vars 动态生成；无必填则可直接运行），提交调用 run 接口。
+- 运行结果反馈：
+  - 运行期间/结束后，按返回的节点状态给画布节点描边高亮：成功=绿色、失败=红色、运行中=蓝色（依据 workflow_node_runs 的 node_id 对应画布节点）。
+  - 新增"运行结果"面板（可在右侧或底部抽屉）：展示整体状态/总耗时/final_output，并可逐节点查看输出、耗时、错误。
+  - 提供"最近运行"入口查看历史列表，点击可回看某次运行的节点高亮与结果。
+- 不得破坏现有画布的编辑/连线/保存功能；删除全部 mock/假数据；加载与失败都有空状态和错误提示，不白屏。
+
+## 五、约束与验收
+- 凭证只在服务端读 env，不硬编码、不进前端 bundle；不造测试数据。
+- 完成后执行 `next build`（或项目既有构建自检命令）必须通过。
+- 交付时说明：新增/修改了哪些接口与文件、如何用一条 Start→LLM→End 链路手工验证、Tool 节点在连接未就绪时的表现。
+- 端到端自测一条 Start → LLM(deepseek-chat) → End 的工作流应真实返回模型文本，节点级状态/耗时与 final_output 正确落库。

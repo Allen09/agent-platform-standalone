@@ -1,0 +1,13 @@
+我需要用 API 直接创建含 parallel+join 的工作流，但构造的 graph_json 一直报："Parallel 节点「P」分支 b1 的入口节点 undefined 不存在"。
+
+请只做一件事：根据当前代码里【工作流保存校验 + parallel 执行器】的真实实现，原样给出一份【可通过 POST /api/v1/workflows 校验的最小合法 graph_json】，结构为 start → parallel(2 分支 b1/b2) → 每分支一个节点 → join(wait_all) → end。
+
+要求：
+1. 严格按代码真实读取的字段名给，重点说清楚：
+   - parallel 节点 data 的完整字段（branches 数组每个元素的键）；
+   - 从 parallel 出来、以及分支汇入 join 的【边 edge】到底把 branch_id 放在哪里（edge 顶层？data 里？key 名叫什么？入口节点是靠 edge.target 还是单独字段？）；
+   - join 节点 data 的完整字段（parallel_id/mode/result_map 的表达式形态）；
+   - 分支内节点是否需要在 data 上标记 branch。
+2. 直接给可直接 POST 的 JSON（edges/nodes 完整），不要改任何业务代码，不要新增数据。
+3. 再给一个 result_map 里引用"某分支末端 agent_call 节点输出 result.reply"时的正确表达式写法。
+只输出 JSON 和必要的字段说明即可。

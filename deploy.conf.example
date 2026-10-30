@@ -1,0 +1,37 @@
+# =====================================================================
+# Agent Platform - central deployment config (remote PostgreSQL)
+# Copy to deploy.conf and fill in. Run ./1_init_database.sh once; it
+# creates the platform database AND renders platform .env from these
+# values, so you normally do not edit .env by hand.
+# =====================================================================
+
+# ---- Remote PostgreSQL connection ----
+# Host/port of the database server (reachable from THIS app host).
+DB_HOST=10.0.0.10
+DB_PORT=5432
+
+# Admin role used once by 1_init_database.sh to CREATE DATABASE and import.
+# Must be a superuser (or a role with CREATEDB + full rights on the DB).
+DB_ADMIN_USER=postgres
+# Leave DB_ADMIN_PASSWORD empty to be prompted without echoing.
+DB_ADMIN_PASSWORD=
+
+# Application role used at runtime by the platform.
+# 1_init_database.sh grants it full rights on the database.
+# (Keeping one role is simplest for a small deployment; use the admin role
+#  at runtime if you prefer by setting DB_APP_USER=postgres.)
+DB_APP_USER=agent_app
+# Leave DB_APP_PASSWORD empty -> a random 32-char password is generated and
+# written into .env automatically.
+DB_APP_PASSWORD=
+
+# Platform database on the remote server.
+DB_NAME_PLATFORM=agent_platform
+
+# SSL mode for connections. Use require/verify-full if the link is not fully
+# trusted; disable only inside a trusted private network.
+DB_SSLMODE=disable
+
+# ---- Platform web listen address on this host ----
+PLATFORM_HOST=0.0.0.0
+PLATFORM_PORT=3000

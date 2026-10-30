@@ -1,0 +1,58 @@
+进入 Phase 3 第2批：审计日志。TypeScript/Next.js，统一 PostgreSQL，复用批次1已实现的鉴权（getCurrentUser / 中间件 / 角色 admin·member·viewer）。
+
+## 一、数据表 audit_logs（public，幂等创建，走现有 ensureSchema 风格）
+建议列：
+- id text PRIMARY KEY（项目现有 id 生成风格）
+- actor_id text        （操作人 user id；系统/未登录可为空或 'system'/'anonymous'）
+- actor_email text     （冗余，方便审计展示，用户删除后仍可读）
+- actor_role text
+- action text NOT NULL         （动作标识，如 workflow.create / user.delete / auth.login_fail）
+- resource_type text           （workflow/user/team/model/skill/setting/auth 等）
+- resource_id text             （被操作对象 id，可空）
+- method text                  （HTTP 方法）
+- path text                    （请求路径）
+- status_code integer          （响应状态/业务结果，如 200/400/403/500）
+- result text                  （success / failure / denied 等）
+- detail jsonb                 （变更摘要/关键参数；禁止记录密码、密钥、token 等敏感值）
+- ip text                      （来源 IP，取 x-forwarded-for 等）
+- user_agent text
+- created_at timestamptz NOT NULL DEFAULT now()
+索引：(created_at DESC)、(actor_id, created_at)、(resource_type, resource_id)、(action)。
+不要在 detail 里记录明文密码/password_hash/任何 Key/Authorization/Cookie。
+
+## 二、记录方式（尽量横切、低侵入）
+1. 提供统一的审计辅助（如 src/lib/audit.ts）：recordAudit({action,resourceType,resourceId,result,statusCode,detail,...})，从当前请求与登录用户自动补 actor/ip/userAgent/path/method；写库失败不能影响主业务（catch 住、只记录错误日志，不阻断请求）。
+2. 至少覆盖以下关键事件（含成功与失败/被拒绝）：
+   - 认证：auth.login_success、auth.login_fail、auth.logout、auth.change_password（不记新旧密码）
+   - 用户/团队（仅 admin 操作）：user.create、user.update、user.delete、team.create、team.update
+   - 工作流：workflow.create、workflow.update、workflow.delete、workflow.run、workflow.approve
+   - 模型/技能/设置：model.*、skill.*、setting.update（setting 更新里若含密钥，detail 必须脱敏或省略）
+   - 权限拒绝事件：把 403（无权限）也作为一条 audit 记录（result=denied），便于安全审计；401 未登录可选记录（建议记录 auth 相关即可，避免噪音过大）。
+3. 允许在关键路由显式调用 recordAudit（带准确 action/resource/detail），不必强求纯自动推断；但写操作、删除、审批、登录类必须有记录。读操作默认不记录（避免量过大）。
+4. 为便于排查，detail 记录"改了什么"的精简摘要（如修改前后角色、工作流名称、run 的最终状态），不要整包存大图/大输出，注意体积。
+
+## 三、查询接口（/api/v1/audit-logs）
+- GET 列表：仅 admin 可访问（member/viewer → 403；未登录 401）。
+  查询参数：page/page_size、actor_id、action、resource_type、resource_id、result、start_time、end_time、keyword（可对 actor_email/resource_id/path 简单模糊）。
+  返回 {code,msg,data:{list,total,page,page_size}}，按 created_at DESC。
+- GET /api/v1/audit-logs/export（可选，admin）：按同样筛选导出（CSV 或 JSON 均可，二选一即可），保持幂等无副作用。若实现请说明。
+- 可提供聚合概览 GET /api/v1/audit-logs/summary（admin）：给定时间范围按 action/result 计数（用于页面顶部统计），可选但建议。
+
+## 四、前端
+1. 新增 /audit 页面（仅 admin 可见/可进；其他角色入口隐藏且后端403）：
+   - 顶部统计（总事件数、失败/被拒绝数、登录失败数等，时间范围选择，可接 summary 接口）
+   - 筛选栏：操作人、动作、资源类型、结果、时间范围、关键词
+   - 表格：时间、操作人(email/role)、动作、资源、结果、状态码、IP；点击行可展开 detail（JSON 只读、格式化展示）
+   - 分页；如做了 export，提供导出按钮
+2. 导航中加入"审计日志"入口，仅 admin 可见。
+3. 页面风格与现有 /users /workflow 一致（dark 主题）。
+
+## 五、硬性验收（请逐项自测并贴实测结果）
+1. 执行一次登录（成功）、一次错误密码登录、一次创建工作流、一次删除工作流、一次 403 越权操作后，audit-logs 中都有对应记录，字段（actor/action/resource_type/resource_id/result/status_code/ip/time）正确。
+2. detail 中不包含密码/密钥/token；登录失败记录不含输入密码。
+3. GET /audit-logs：admin 可查；member/viewer 403；未登录 401；筛选（action、resource_type、时间范围、分页）生效。
+4. /audit 页面 admin 可打开并展示数据、可筛选分页；非 admin 无入口/进入受限。
+5. 审计写库若失败，不影响被审计的业务接口成功返回（可说明如何验证）。
+6. 迁移幂等：重复执行不报错。
+
+完成后说明：新增/修改文件、记录了哪些 action、横切实现方式、敏感信息如何脱敏、以及上面 6 项实测结果。

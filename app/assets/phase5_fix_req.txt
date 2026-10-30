@@ -1,0 +1,48 @@
+Phase 5 批次1 缺陷修复单（基于独立真实验证，不重写已通过部分）
+
+【总原则】
+Parallel 真并发、分支作用域隔离、自引用环检测、viewer 403、节点落库 这些已验证通过，保持不动。本次只修复下面 4 个被独立测试确认为缺陷的问题。用内置 builtin 延迟工具(ms/tag)做确定性验证即可，不依赖真实 LLM 网关。
+
+────────────────────────
+【缺陷1（最关键）：Join/Parallel 聚合丢弃分支真实结果】
+现象：tool 节点真实输出在 workflow_node_runs 中是完整的（如 {"ok":true,"tag":"A","echoed":{"ms":300,"tag":"A"},"executed_at":...}），但 parallel 节点与 join 节点的聚合对象里 branches.b1.output 被错误地写成 {"leaf_node_id":"a"}，真正结果全部丢失。下游任何引用：
+  {{j}}、{{j.branches}} 能拿到聚合壳；
+  {{j.branches.b1.output.tag}}、{{a.tag}}、{{p.branches.b1.output.tag}} 全部解析失败、回退成触发输入 query。
+根因方向：构建聚合结果（buildJoinOutput / 分支汇总）时，取了分支末端节点的"节点 id"而不是该末端节点的"输出对象"。
+修复要求：
+1. branches.<bid>.output 必须是该分支末端（汇入 join 前最后一个）节点的真实输出对象本身，即应为 {"ok":true,"tag":"A",...}，而不是 {"leaf_node_id":"..."}。leaf_node_id 可作为附加字段保留，但 output 必须是真实结果。
+2. 修复后必须满足验收：end 节点 output_expr = {{j.branches.b1.output.tag}} 得到 "A"，{{j.branches.b2.output.tag}} 得到 "B"；{{j.branches.b1.output}} 得到完整工具结果对象。
+3. 保留 status(success/failed/skipped)、duration_ms、success_count、branch_count、wait_type、trigger_branch 等已有字段。
+
+【缺陷2：Subgraph 子工作流结果不回传父节点】
+现象：父工作流 subgraph 节点配置 output_mapping={"result":"{{__finalOutput__}}"，子工作流 end 正常输出（子 tool 返回 tag:"sub"），但父流程中该 subgraph 节点 output 为空对象 {}，{{p_sg.result}} 解析为空，父 end 最终回退成原始触发输入。
+修复要求：
+1. 子工作流执行结束后，其最终输出（end 节点结果）必须能被 subgraph 节点通过 {{__finalOutput__}} 正确取到，并按 output_mapping 映射成 subgraph 节点输出。
+2. 修复后：父 end output_expr={{p_sg.result}} 必须得到子工作流的真实最终输出（如 tag "sub" 对应的结果），而不是父触发输入。
+3. input_mapping 传入子工作流必须正常（核对子 start 收到父传入值）；父子变量仍须隔离。
+
+【缺陷3：删除被子工作流引用的 workflow 没有 RESTRICT】
+现象：subgraph 节点引用 wf-7d0gx6kx 时，DELETE /api/v1/workflows/wf-7d0gx6kx 仍返回 200 删除成功，导致父工作流 subgraph 节点悬空引用、再运行才报错。
+修复要求：
+1. 删除工作流前必须检查它是否被任何其它工作流的 subgraph 节点(workflow_ref / sub_workflow_id)引用；被引用时拒绝删除，返回明确错误（如 code≠0，"该工作流正被子工作流节点引用，无法删除"），HTTP 状态可用 409 或统一业务错误。
+2. 检查要覆盖所有现存工作流图（解析其 graph_json 中的 subgraph 节点），不要只查当前图。
+
+【缺陷4：保存时不校验非法并行/子图结构】
+现象：含悬空分支入口（branches[].headId 指向不存在的节点）的图，POST 创建/PUT 更新都返回 200 并落库，直到运行时才暴露 "分支入口节点不存在"。
+修复要求：在创建/更新工作流接口保存图之前做结构校验，至少拦截：
+1. parallel 的 branches[].headId / branch 出边目标节点不存在；分支未汇入其 join_for 指定的 join；join 找不到对应 parallel；join 入边少于 2。
+2. subgraph 引用的 sub_workflow_id 不存在，或引用了工作流自身（直接自引用）。
+非法结构返回明确错误、不写库（或不覆盖原有合法图）。运行时的兜底报错保留。
+
+────────────────────────
+【验收（请逐条自测并给证据；建议用 builtin delay 工具构造确定性图）】
+1. 两分支 tool(ms 各 300) wait_all：引擎总耗时显著小于 600ms（证明仍并行），且 {{j.branches.b1.output.tag}}="A"、b2="B"，{{j.branches.b1.output}} 为完整对象。
+2. wait_any/wait_first：分支 b1(ms300)、b2(ms100)，聚合后最先成功者为 b2，trigger_branch 指向 b2，且能取到 b2 工具真实结果 tag="B"（不是 leaf_node_id）。
+3. 错误策略：构造一分支失败，fail_run/fail_fast 下整个 parallel 失败；continue/ignore/partial 下失败分支 status=failed、output=null，成功分支真实结果保留、流程继续。
+4. subgraph：父 input_mapping 传值→子 start 收到；子 end 输出→父 {{__finalOutput__}}→output_mapping→父 end 得到子真实结果。多层嵌套(≥2)结果逐层正确回传。
+5. 删除被引用子工作流被拒绝；自引用/超过深度 8 仍被拦截。
+6. 保存非法并行图、引用不存在/自身的 subgraph 均在保存时被拒绝、不落库。
+7. viewer 仍 403、未登录 401；原有 wf-default 与历史数据完好、旧图回归通过。
+
+【收尾清理（上次测试数据未清干净，这次务必清干净，我会再独立核对）】
+删除全部 P5 验收测试工作流（名称以 P5-、mine_、save_ 开头的，以及所有非 wf-default 的测试图，含本单自测新增）；删除三个 builtin 测试延迟工具 tool-ppvr3ir1ao、tool-tuqh7su6m6、tool-zve6ahxg3f 及本单新建的同类工具；确认 workflows 仅剩 wf-default。注意：因缺陷3修复后被引用工作流不能直接删，请按"先删父流程/引用方、再删子流程"顺序清理。更新 AGENTS.md 修正后的聚合与子图回传语义。

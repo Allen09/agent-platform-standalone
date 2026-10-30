@@ -1,0 +1,82 @@
+// Database initialization entry point (cross-platform: Windows / macOS / Linux).
+// Usage: pnpm run db:init
+//   - Reads DATABASE_URL from the project-root .env / .env.local;
+//   - Executes *.sql files under migrations/ in filename order (idempotent, repeatable);
+//   - Application modules only do a read-only existence check at runtime;
+//     all DDL lives in these migration files.
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Client } from 'pg';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+// --- Minimal .env parser, same as start-standalone.mjs ---
+function loadEnvFile(file) {
+  if (!existsSync(file)) return;
+  const text = readFileSync(file, 'utf8');
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const m = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!m) continue;
+    const key = m[1];
+    let value = m[2].trim();
+    if (!/^['"]/.test(value)) value = value.replace(/\s+#.*$/, '');
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+}
+loadEnvFile(resolve(root, '.env'));
+loadEnvFile(resolve(root, '.env.local'));
+
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) {
+  console.error('[db:init] DATABASE_URL is missing. First copy .env.example to .env and fill in the connection string.');
+  process.exit(1);
+}
+
+const migrationsDir = resolve(root, 'migrations');
+const files = existsSync(migrationsDir)
+  ? readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort()
+  : [];
+
+if (files.length === 0) {
+  console.error(`[db:init] No .sql files found in the migrations directory: ${migrationsDir}`);
+  process.exit(1);
+}
+
+const client = new Client({ connectionString });
+
+// Simple multi-statement splitter: split on semicolons (the migration SQL contains
+// no function bodies / dollar-quoting, so a simple split is sufficient).
+function splitStatements(sql) {
+  return sql
+    .replace(/--[^\n]*/g, '') // strip line comments
+    .split(/;\s*(?:\r?\n|$)/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+(async () => {
+  console.log(`[db:init] Connecting to the database ...`);
+  await client.connect();
+  for (const file of files) {
+    const sql = readFileSync(resolve(migrationsDir, file), 'utf8');
+    const statements = splitStatements(sql);
+    console.log(`[db:init] Executing ${file} (${statements.length} statements)`);
+    for (const stmt of statements) {
+      await client.query(stmt);
+    }
+  }
+  const r = await client.query(`SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema='public'`);
+  console.log(`[db:init] Done. The public schema now has ${r.rows[0].n} tables.`);
+  console.log('[db:init] All application tables (users/teams/agents/audit_logs/workflows/...) are created by these migrations.');
+  await client.end();
+})().catch(async (e) => {
+  console.error('[db:init] Failed:', e.message);
+  try { await client.end(); } catch { /* ignore */ }
+  process.exit(1);
+});

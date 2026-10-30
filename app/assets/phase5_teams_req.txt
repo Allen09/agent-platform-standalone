@@ -1,0 +1,73 @@
+Phase 5 批次2 需求：多智能体协作运行时 —— Agent Call 节点 + 共享黑板(Blackboard) + Teams 编排
+
+【背景与硬约束】
+- 平台已有：agents 表（Agent 绑定一个 workflow，status draft/published/unpublished，config jsonb）；teams 表目前是空壳（仅 id/name/description/时间戳，无成员关联）；批次1 已实现 parallel/join/subgraph 与 frame 化执行引擎、RuntimeScope 作用域、workflow_branch_runs 等；Agent 对外有 Bearer invoke（HTTP），内部也需要"在工作流里像调用节点一样调用另一个 Agent"。
+- 保持 Next.js + TypeScript 全栈 + 统一 PostgreSQL，不引入 Python、Redis、MQ。
+- 复用批次1 的执行/作用域/落库/SSE/检查点框架，不要另起一套引擎。
+- 必须能用"纯回显/确定性工作流（start→end，不依赖 LLM 网关）"绑定的 Agent 完成端到端验证（当前真实 LLM 网关离线）。
+- 本批不要再改批次1 已通过的 parallel/join/subgraph 语义。
+
+【一、新增节点：agent_call（调用另一个 Agent）】
+1. 节点 type="agent_call"，配置字段（data 顶层）：
+   - label: string
+   - agent_id: string（引用 agents(id)；删除/下线被引用 Agent 的处理见第三节）
+   - input_mapping: 对象，键为目标 Agent 工作流入参名，值为当前上下文表达式（{{query}}、{{node_x.field}}、{{blackboard.k}}）
+   - output_mapping: 对象，把被调 Agent 的最终输出映射为本节点输出字段；被调 Agent 结果通过 {{__finalOutput__}} 取（与 subgraph 一致）。
+   - share_blackboard: boolean（默认 true，见第二节）
+   - error_strategy: "abort" | "fallback"（fallback_value）
+2. 执行语义：同步执行——运行到该节点时，以被调 Agent 当前绑定的 workflow 发起一次内部运行（复用引擎，不经过 HTTP/Bearer），等待其结束再继续。被调 Agent 的运行与调用方作用域隔离（只通过 input_mapping 传、output_mapping 回），但默认共享同一块黑板。
+3. 状态可见性：被调 Agent 内部节点要能在 workflow_node_runs 中区分（新增 caller_node/agent_id 或复用 subgraph_instance_id 类字段），SSE/画布可下钻看到"是哪个 Agent 的执行"；节点显示被调 Agent 名与状态。
+4. 权限：保存含 agent_call 的图时校验 agent_id 存在；不允许引用一个不存在的 Agent。是否要求 Agent 必须 published：建议 draft/published 都可被内部调用（与外部 Bearer 仅 published 区分），但下线/删除处理见第三节。
+
+【二、共享黑板 Blackboard】
+1. 概念：一次多 Agent 协作运行持有一块共享 KV 空间，参与的多个 Agent / agent_call 节点都能读同一数据、可向其写入，用于解耦的信息共享（区别于彼此隔离的节点局部变量）。
+2. 新增节点 type="blackboard"，配置字段：
+   - label
+   - action: "set" | "append" | "merge" | "remove" | "get"
+   - key: string（必填；支持简单表达式生成键名）
+   - value: 表达式/常量（set/merge 用；merge 为对象深合并、append 向数组追加）
+   - default: get 时键不存在的兜底值
+   节点输出为该操作后的值（get 返回读取值，set/append/merge 返回更新后的当前值）。
+3. 引用语法：任意节点可用 {{blackboard.<key>}}（或 {{blackboard['key']}}）读取黑板内容；黑板作用域为当前顶层协作 run（parallel 分支、subgraph、agent_call 内默认都能读同一块；subgraph 是否共享由其 share_blackboard 控制，agent_call 默认共享）。
+4. 黑板生命周期：随一次顶层运行创建、运行结束可保留快照用于追溯（见第四节表）；不依赖外部存储。
+5. 安全：黑板键值写入/读取要经过与现有变量一致的解析；不允许借黑板读取其它运行/其它团队的数据（黑板严格按 run（及可复用的 team session）隔离）。
+
+【三、Teams 多智能体编排】
+1. 扩展 teams：增加成员关联（新建 team_members 表：team_id、agent_id、role(coordinator/member)、added_at、added_by；(team_id,agent_id) 唯一），teams 可增加 config jsonb（如默认协调策略/黑板初始化）。一个 team 至少 1 个 coordinator（可为 0..1）+ ≥1 member。
+2. 编排方式：一个 team 绑定一个"协调工作流"(coordinator workflow)，其中用 agent_call 节点按顺序/经 parallel 并发调用各成员 Agent，成员间通过共享黑板传递信息。支持两种协作范式都要能跑：
+   - 流水线：agent_call A → blackboard.set → agent_call B（B 从黑板读 A 产出）。
+   - 汇聚：parallel 内两个 agent_call(A/B) 并发 → join → 汇总。
+3. 接口（/api/v1/teams 下，命名可按现有规范）：
+   - teams CRUD（创建/更新/查询/列表）；成员 add/remove/list；设置 coordinator 工作流。
+   - POST /api/v1/teams/{id}/runs：发起一次团队协作运行（body input 同 workflow run，{"input":{...}}），返回 run_id；运行详情复用/扩展 workflow run 查询，能看到各成员 Agent 的执行与黑板读写。
+4. 生命周期与引用保护：
+   - 删除仍被 team_members 引用、或被 agent_call 节点引用的 Agent 时要拦截或给出明确处理（建议返回 409，提示先从团队/图中移除；与批次1 删除被引用 workflow 的 409 风格一致）。
+   - 下线(unpublished)一个正被内部 agent_call 引用的 Agent：内部调用是否允许继续（draft/unpublished 可内部用），请在 AGENTS.md 明确规则并保证行为一致；外部 Bearer 仍仅 published。
+   - 删除 team：级联 team_members，但不删除 Agent 本身。
+5. RBAC：teams 管理（创建/改成员/发起运行）需要 member+；viewer 可查看但不能改/不能发起（403）；未登录 401。审计记录 team.create/update/member_add/member_remove/run、agent.call、blackboard 操作（黑板值是否落审计要注意敏感值脱敏，大对象可截断）。
+
+【四、表结构与迁移（幂等，不破坏现有数据）】
+1. 新增 team_members（如上）；teams 增加可空 coordinator_workflow_id、config jsonb。
+2. 黑板持久化：新增表 blackboard_ops（run_id、scope/team_id、op、key、value、by_node、by_agent、created_at）用于追溯每次读写；或新增 blackboard_snapshot（run_id、state_json）。至少要能在运行结束后还原黑板最终内容与关键写入轨迹。
+3. workflow_node_runs / runs：按需增加 agent_id、caller_node_run_id、team_id、blackboard 标识等可空字段（能区分"被调 Agent 的节点"和"团队运行"即可）；加必要索引（run_id、team_id）。
+4. 所有迁移走 ensureXxxSchema 幂等模式；现有 workflows/agents/teams/历史数据保留、旧流程回归通过。
+
+【五、前端】
+1. 节点库新增 调用 Agent、黑板 两类节点；agent_call 配置可下拉选择 Agent、配 input/output_mapping；blackboard 配置 action/key/value。
+2. 新增 /teams 页面：团队列表、创建团队、成员管理（添加/移除 Agent、设 coordinator）、绑定协调工作流、发起运行、查看运行（各 Agent 执行 + 黑板内容轨迹）；侧边栏加「团队」入口。
+3. 运行视图：agent_call 节点可下钻被调 Agent；blackboard 节点显示读写值；SSE 实时反映多 Agent 执行。
+
+【六、硬性验收（逐条自测并给证据；用纯回显/确定性 workflow 绑定的 Agent）】
+准备：用 start→end 回显工作流分别建 Agent（如 A 产出固定/透传值、B 读取并加工），不依赖 LLM。
+1. agent_call：协调流调用 Agent A，input_mapping 传值→A 收到；A 输出经 {{__finalOutput__}}→output_mapping→协调流拿到 A 真实结果；调用方与 A 局部变量隔离。
+2. 黑板：blackboard set(k,v) 后，另一个 agent_call/节点用 {{blackboard.k}} 读到同一值；append 形成数组、merge 对象合并、remove 生效、get+default 在缺键时兜底。
+3. 流水线范式：A 写黑板 → B 从黑板读 A 产出并产出新值 → 协调流最终输出为 B 的结果。
+4. 汇聚范式：parallel 两个 agent_call 并发调用 A/B（时间戳证明并发）→ join 正确聚合两 Agent 真实输出。
+5. teams：建团队、加 ≥2 成员、设 coordinator；POST /teams/{id}/runs 真实跑通上述范式；运行详情能区分各 Agent 执行并看到黑板轨迹；blackboard 表可还原最终内容。
+6. 引用保护：删除被 team/agent_call 引用的 Agent 返回 409；删除 team 级联成员但保留 Agent；保存引用不存在 Agent 的图被 400 拦截。
+7. RBAC：viewer 查看 200、改团队/发起运行/加成员 403；member 可操作；未登录 401。审计齐全且黑板/值敏感信息脱敏。
+8. 迁移后 wf-default、历史 agents/teams/市场数据完好，旧工作流回归通过；SSE/检查点对 agent_call/blackboard 正常。
+
+【七、收尾（前几轮多次没清干净，这次务必清干净，我会独立核对）】
+- 删除本批全部测试产物：测试 teams、team_members、blackboard_* 记录、为测试建的 Agents（按引用关系先解除 team/节点引用再删）、测试协调/回显工作流；恢复基线：workflows 仅 wf-default、agents=0、teams 表恢复到原状（空壳/原有1条）、market 两表 0、skills6/mcp_tools6/conns5。
+- 更新 AGENTS.md 记录 agent_call/blackboard/teams 的字段与语义（含内部调用 vs 外部 published 的区别）。
