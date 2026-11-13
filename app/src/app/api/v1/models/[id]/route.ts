@@ -1,6 +1,12 @@
 import { queryDb, apiError, apiSuccess, fixNumericFields } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
+import { requireResourceWrite } from '@/lib/access';
 import { AUDIT, recordAudit } from '@/lib/audit';
+import {
+  findLlmModelFreeTextReferences,
+  findLlmModelReferences,
+  strictFreeTextRefsEnabled,
+} from '@/lib/llm-references';
 import type { ModelConfig } from '@/lib/types';
 
 function maskKey(key: string): string {
@@ -39,6 +45,7 @@ function rowToModel(row: Record<string, unknown>): ModelConfig {
     enabled: r.enabled as boolean,
     today_calls: (r.today_calls as number) || 0,
     today_cost: (r.today_cost as number) || 0,
+    owner_id: (r.owner_id as string | null) ?? null,
     created_at: r.created_at ? new Date(r.created_at as string).toISOString() : '',
     updated_at: r.updated_at ? new Date(r.updated_at as string).toISOString() : '',
   };
@@ -70,6 +77,11 @@ export async function PUT(
 ) {
   try {
     const { id } = await params;
+    const accessActor = await getCurrentUser(request);
+    if (!accessActor) return apiError('未登录', 401, 401);
+    const denied = await requireResourceWrite(accessActor, 'models', id);
+    if (denied) return denied;
+
     const body = await request.json();
 
     const existing = await queryDb('SELECT id FROM models WHERE id = $1', [id]);
@@ -139,9 +151,55 @@ export async function DELETE(
 ) {
   try {
     const { id } = await params;
-    const existing = await queryDb('SELECT id FROM models WHERE id = $1', [id]);
+    const accessActor = await getCurrentUser(request);
+    if (!accessActor) return apiError('未登录', 401, 401);
+    const denied = await requireResourceWrite(accessActor, 'models', id);
+    if (denied) return denied;
+
+    const existing = await queryDb('SELECT id, name FROM models WHERE id = $1', [id]);
     if (existing.rows.length === 0) {
       return apiError('模型不存在', 404, 404);
+    }
+    const modelName = String((existing.rows[0] as Record<string, unknown>).name ?? '');
+
+    // 引用保护：工作流仍通过别名/模型引用时禁止删除（无引用时行为保持不变）
+    const references = await findLlmModelReferences(id, modelName);
+    // 严格模式（LLM_DELETE_STRICT_REFS=1）：额外扫描提示词等自由文本，命中即拦截
+    const strictMode = strictFreeTextRefsEnabled();
+    const freeTextReferences = strictMode ? await findLlmModelFreeTextReferences(id, modelName) : [];
+    if (references.length > 0 || freeTextReferences.length > 0) {
+      const actor = await getCurrentUser(request).catch(() => null);
+      if (actor) {
+        await recordAudit({
+          action: AUDIT.MODEL_DELETE_BLOCKED,
+          actor: { id: actor.id, email: actor.email, role: actor.role },
+          request,
+          resourceType: 'model',
+          resourceId: id,
+          result: 'failure',
+          detail: {
+            references: references.slice(0, 10),
+            free_text_references: freeTextReferences.slice(0, 10),
+            strict_mode: strictMode,
+          },
+        });
+      }
+      const total = references.length + freeTextReferences.length;
+      return Response.json(
+        {
+          code: 1,
+          msg:
+            freeTextReferences.length > 0
+              ? `该模型仍被 ${references.length} 个结构化引用和 ${freeTextReferences.length} 处自由文本引用（提示词/别名），请先解除引用后再删除`
+              : `该模型仍被 ${total} 个工作流节点引用，请先解除引用后再删除`,
+          data: {
+            references,
+            free_text_references: freeTextReferences,
+            strict_mode: strictMode,
+          },
+        },
+        { status: 409 },
+      );
     }
 
     await queryDb('DELETE FROM models WHERE id = $1', [id]);

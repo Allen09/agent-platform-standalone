@@ -7,13 +7,17 @@ import type {
   Role,
   ScenarioManifest,
   ScenarioPack,
+  ToolValueSchema,
 } from '../contracts';
 import { KernelError } from '../errors';
 import { createAuditApi } from '../audit';
 import { arbitratePolicy, loadPolicyFromDb } from '../policy';
 import { findAdmittedPack } from '../registry';
+import { resolveScenarioVersion } from '../scenario/versions';
 import { createKernelContext, startScenario } from '../runtime';
 import { newId, sha256, stableStringify } from '../util';
+import { validateProposalInput, collectSchemaErrors } from '../scenario/input-contract';
+import { mergeProposalContract } from './contract';
 
 /** 提议状态机（文档要求的 8 个状态） */
 export type ProposalStatus =
@@ -30,7 +34,7 @@ const TRANSITIONS: Record<ProposalStatus, ProposalStatus[]> = {
   draft: ['submitted'],
   submitted: ['arbitrated', 'approved', 'rejected'],
   arbitrated: ['approved', 'rejected'],
-  approved: ['executing', 'reverted'],
+  approved: ['executing', 'reverted', 'rejected'],
   executing: ['executed', 'reverted'],
   executed: ['reverted'],
   rejected: [],
@@ -55,6 +59,8 @@ export interface ProposalRecord {
   parentId: string | null;
   policyKey: string | null;
   policyVersion: number | null;
+  /** 仲裁时策略正文的内容摘要（执行前比对，防止拿旧结论直接跑） */
+  policyDigest: string | null;
   policyDecision: string | null;
   arbitration: PolicyArbitration | null;
   instanceId: string | null;
@@ -86,6 +92,7 @@ interface ProposalRow {
   parent_id: string | null;
   policy_key: string | null;
   policy_version: number | null;
+  policy_digest: string | null;
   policy_decision: string | null;
   arbitration: PolicyArbitration | null;
   instance_id: string | null;
@@ -101,7 +108,7 @@ interface ProposalRow {
 
 const COLUMNS = `id, tenant_id, scenario_key, scenario_version, actor_id, actor_role, intent, tool,
   params, content, reasoning, digest, status, revision, parent_id, policy_key, policy_version,
-  policy_decision, arbitration, instance_id, approval_id, last_error,
+  policy_digest, policy_decision, arbitration, instance_id, approval_id, last_error,
   submitted_at, arbitrated_at, executed_at, reverted_at, created_at, updated_at`;
 
 function iso(value: Date | string | null): string | null {
@@ -127,6 +134,7 @@ function mapProposal(row: ProposalRow): ProposalRecord {
     parentId: row.parent_id,
     policyKey: row.policy_key,
     policyVersion: row.policy_version,
+    policyDigest: row.policy_digest,
     policyDecision: row.policy_decision,
     arbitration: row.arbitration ?? null,
     instanceId: row.instance_id,
@@ -143,6 +151,28 @@ function mapProposal(row: ProposalRow): ProposalRecord {
 
 function tenantOfActor(actor: KernelActor): string {
   return actor.tenantId ?? actor.teamId ?? 't-default';
+}
+
+/** 低于该置信度的提议不允许直接放行，强制转人工确认 */
+function confidenceThreshold(): number {
+  const raw = Number(process.env.PROPOSAL_CONFIDENCE_THRESHOLD ?? 0.6);
+  return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : 0.6;
+}
+
+/** 策略正文摘要：执行前比对，内容被改过或灰度切了版本就不能沿用旧仲裁结论 */
+export function policyDigestOf(policy: ManifestPolicy): string {
+  return sha256(
+    stableStringify({
+      key: policy.key,
+      version: policy.version,
+      default: policy.default ?? null,
+      applies_when: policy.applies_when ?? null,
+      condition: policy.condition ?? null,
+      rules: policy.rules ?? [],
+      safety_level: policy.safety_level ?? null,
+      approver_role: policy.approver_role ?? null,
+    }),
+  );
 }
 
 function assertTransition(from: ProposalStatus, to: ProposalStatus): void {
@@ -185,11 +215,11 @@ async function loadProposal(tenantId: string, id: string): Promise<ProposalRecor
   return rows[0] ? mapProposal(rows[0]) : null;
 }
 
-function requirePack(scenarioKey: string): ScenarioPack {
-  const pack = findAdmittedPack(scenarioKey);
+function requirePack(scenarioKey: string, version?: string | null): ScenarioPack {
+  const pack = findAdmittedPack(scenarioKey, version);
   if (!pack) {
     throw new KernelError('PROPOSAL_SCENARIO_UNKNOWN', `场景未准入：${scenarioKey}`, {
-      details: { scenarioKey },
+      details: { scenarioKey, version: version ?? null },
     });
   }
   return pack;
@@ -233,6 +263,14 @@ export async function createProposal(input: CreateProposalInput): Promise<Propos
   }
   const tool = input.tool ? String(input.tool) : null;
   if (tool) toolOf(manifest, tool);
+
+  // 入参契约：指定工具按该工具 schema；未指定按所有写工具并集校验，创建期就拒绝
+  const inputErrors = validateProposalInput(manifest, tool, params);
+  if (inputErrors.length > 0) {
+    throw new KernelError('PROPOSAL_INVALID', `提议入参不符合场景契约：${inputErrors[0]}`, {
+      details: { scenarioKey: input.scenarioKey, tool, errors: inputErrors },
+    });
+  }
 
   let revision = 0;
   const parentId = input.parentId ? String(input.parentId) : null;
@@ -378,7 +416,7 @@ export async function arbitrateProposal(
   const manifest = pack.manifest;
   const policy = await selectPolicy(manifest, proposal.tool, tenantId);
 
-  const arbitration = await arbitratePolicy(policy, {
+  let arbitration = await arbitratePolicy(policy, {
     ...proposal.params,
     actor_id: actor.id,
     actor_role: actor.role,
@@ -390,6 +428,23 @@ export async function arbitrateProposal(
     scenarioKey: proposal.scenarioKey,
     instanceId: null,
   });
+
+  // 置信度参与判定：低于阈值不允许直接放行（只对模型抽取的提议生效）
+  const confidenceRaw = proposal.content?.confidence;
+  const confidence =
+    typeof confidenceRaw === 'number' && Number.isFinite(confidenceRaw) ? confidenceRaw : null;
+  const threshold = confidenceThreshold();
+  if (arbitration.decision === 'allow' && confidence !== null && confidence < threshold) {
+    arbitration = {
+      ...arbitration,
+      decision: 'require_approval',
+      approvalRequiredBy: arbitration.approvalRequiredBy ?? policy.approver_role ?? 'admin',
+      softBlocked: true,
+      constraintNote: `模型置信度 ${confidence.toFixed(2)} 低于阈值 ${threshold.toFixed(2)}，转人工确认`,
+    };
+  }
+
+  const policyDigest = policyDigestOf(policy);
 
   const nextStatus: ProposalStatus =
     arbitration.decision === 'reject'
@@ -445,9 +500,9 @@ export async function arbitrateProposal(
 
   const { rows } = await queryDb<ProposalRow>(
     `UPDATE kernel_proposals
-     SET status = $3, policy_key = $4, policy_version = $5, policy_decision = $6,
-         arbitration = $7::jsonb, instance_id = COALESCE($8, instance_id),
-         approval_id = COALESCE($9, approval_id), arbitrated_at = NOW(), updated_at = NOW()
+     SET status = $3, policy_key = $4, policy_version = $5, policy_digest = $6,
+         policy_decision = $7, arbitration = $8::jsonb, instance_id = COALESCE($9, instance_id),
+         approval_id = COALESCE($10, approval_id), arbitrated_at = NOW(), updated_at = NOW()
      WHERE id = $1 AND tenant_id = $2 AND status = 'submitted'
      RETURNING ${COLUMNS}`,
     [
@@ -456,6 +511,7 @@ export async function arbitrateProposal(
       nextStatus,
       policy.key,
       policy.version,
+      policyDigest,
       arbitration.decision,
       JSON.stringify(arbitration),
       instanceId,
@@ -477,6 +533,7 @@ export async function arbitrateProposal(
       decision: arbitration.decision,
       policy_key: policy.key,
       policy_version: policy.version,
+      policy_digest: policyDigest,
       constraint_note: arbitration.constraintNote,
       approval_required_by: arbitration.approvalRequiredBy,
       safety_level: arbitration.safetyLevel,
@@ -507,6 +564,7 @@ export async function arbitrateProposal(
       decision: arbitration.decision,
       policy_key: policy.key,
       policy_version: policy.version,
+      policy_digest: policyDigest,
       safety_level: arbitration.safetyLevel,
       constraint_note: arbitration.constraintNote,
       approval_id: approvalId,
@@ -585,6 +643,63 @@ export async function executeProposal(
     throw new KernelError('PROPOSAL_STATE_INVALID', `只有已批准的提议可以执行（当前 ${proposal.status}）`);
   }
   const pack = requirePack(proposal.scenarioKey);
+  const manifest = pack.manifest;
+
+  // 仲裁结论锁定：策略正文/灰度修订在仲裁后被改过，就不能沿用旧结论执行
+  if (proposal.policyDigest) {
+    const currentPolicy = await selectPolicy(manifest, proposal.tool, tenantId);
+    const currentDigest = policyDigestOf(currentPolicy);
+    if (currentDigest !== proposal.policyDigest) {
+      await queryDb(
+        `UPDATE kernel_proposals
+            SET status = 'rejected', last_error = 'policy_changed', updated_at = NOW()
+          WHERE id = $1 AND tenant_id = $2 AND status = 'approved'`,
+        [proposalId, tenantId],
+      );
+      await appendEvent({
+        tenantId,
+        proposalId,
+        revision: proposal.revision,
+        type: 'proposal.policy_changed',
+        actor: { id: actor.id, role: actor.role },
+        payload: {
+          expected_digest: proposal.policyDigest,
+          current_digest: currentDigest,
+          policy_key: currentPolicy.key,
+          policy_version: currentPolicy.version,
+        },
+      });
+      await createAuditApi({ scenarioKey: proposal.scenarioKey, tenantId }).append({
+        category: 'denied',
+        action: 'proposal.policy_changed',
+        actor: { id: actor.id, role: actor.role },
+        resourceType: 'kernel_proposal',
+        resourceId: proposalId,
+        instanceId: proposal.instanceId,
+        result: 'denied',
+        payload: {
+          proposal_id: proposalId,
+          expected_digest: proposal.policyDigest,
+          current_digest: currentDigest,
+          policy_key: currentPolicy.key,
+          policy_version: currentPolicy.version,
+        },
+      });
+      throw new KernelError(
+        'PROPOSAL_POLICY_CHANGED',
+        '策略正文在仲裁后已变化，旧结论失效；请重新仲裁/报批后再执行',
+        {
+          details: {
+            proposal_id: proposalId,
+            expected_policy_digest: proposal.policyDigest,
+            current_policy_digest: currentDigest,
+            policy_key: currentPolicy.key,
+            policy_version: currentPolicy.version,
+          },
+        },
+      );
+    }
+  }
 
   const claimed = await queryDb<ProposalRow>(
     `UPDATE kernel_proposals
@@ -829,14 +944,76 @@ function parseJsonObject(content: string): Record<string, unknown> | null {
   }
 }
 
+const PROPOSAL_ALLOWED_FIELDS = new Set([
+  'intent',
+  'tool',
+  'params',
+  'reasoning',
+  'confidence',
+]);
+
+/**
+ * 模型输出的结构校验（JSON Schema 之外再在调用层兜底，错误信息用于重试提示）。
+ * extra：场景契约新增的字段（允许出现 + 按其 schema 校验 + 追加必填）。
+ */
+export interface ProposalExtraFields {
+  fields: string[];
+  required: string[];
+  properties: Record<string, ToolValueSchema>;
+}
+
+export function validateProposalShape(
+  value: Record<string, unknown>,
+  extra?: ProposalExtraFields,
+): string[] {
+  const allowedExtra = new Set(extra?.fields ?? []);
+  const errors: string[] = [];
+  for (const key of Object.keys(value)) {
+    if (!PROPOSAL_ALLOWED_FIELDS.has(key) && !allowedExtra.has(key)) errors.push(`不允许的字段：${key}`);
+  }
+  if (typeof value.intent !== 'string' || value.intent.trim() === '') {
+    errors.push('intent 必须是字符串且非空');
+  }
+  if (!(value.tool === null || typeof value.tool === 'string')) {
+    errors.push('tool 必须是字符串或 null');
+  }
+  if (!value.params || typeof value.params !== 'object' || Array.isArray(value.params)) {
+    errors.push('params 必须是 JSON 对象');
+  }
+  if (!(value.reasoning === null || typeof value.reasoning === 'string')) {
+    errors.push('reasoning 必须是字符串或 null');
+  }
+  if (
+    typeof value.confidence !== 'number' ||
+    !Number.isFinite(value.confidence) ||
+    value.confidence < 0 ||
+    value.confidence > 1
+  ) {
+    errors.push('confidence 必须是 0~1 之间的数字');
+  }
+
+  if (extra) {
+    for (const field of extra.fields) {
+      const declared = extra.properties[field];
+      const present = Object.prototype.hasOwnProperty.call(value, field) && value[field] !== undefined;
+      if (!present) {
+        if (extra.required.includes(field)) errors.push(`${field} 缺失（场景契约必填）`);
+        continue;
+      }
+      if (declared) collectSchemaErrors(value[field], declared, `$.${field}`, errors);
+    }
+  }
+  return errors;
+}
+
 export type ProposalCompleter = typeof chatCompletion;
 
 /**
  * 自然语言 → 结构化提议。
  *
- * 内核只依赖 manifest 的工具清单与 schema，不出现任何行业词。
- * 解析失败明确报错，不猜测、不编造参数。
- * completer 仅用于测试注入（默认走模型网关），生产不传。
+ * 约束在调用层：请求携带 JSON Schema（json_schema, strict），返回后再做同构校验。
+ * 不符合约束时带上具体错误重试 1 次（固定 2 次调用，逐次审计）；仍失败明确报错，
+ * 不创建提议。completer 仅用于测试注入。
  */
 export async function extractProposal(input: {
   actor: KernelActor;
@@ -848,7 +1025,26 @@ export async function extractProposal(input: {
   parentId?: string | null;
   completer?: ProposalCompleter;
 }): Promise<ProposalRecord> {
-  const pack = requirePack(input.scenarioKey);
+  // 与运行时同一套版本解析：租户级钉选 > 灰度 > 当前稳定版本。
+  // 这样灰度中的新版本（可能带新的模型输出契约）能真正作用到提议抽取。
+  const routeTenantId = tenantOfActor(input.actor);
+  const resolved = await resolveScenarioVersion(input.scenarioKey, routeTenantId).catch(() => null);
+  const pack = requirePack(input.scenarioKey, resolved?.version ?? null);
+  // 场景版本契约（未配置时回退平台全局契约）：合并后的 schema 与来源摘要
+  const contract = mergeProposalContract(pack.manifest);
+  if (contract.errors.length > 0) {
+    throw new KernelError('MANIFEST_INVALID', `模型输出契约不合法：${contract.errors[0]}`, {
+      details: { scenarioKey: input.scenarioKey, errors: contract.errors },
+    });
+  }
+  const mergedProperties = (contract.schema.properties ?? {}) as Record<string, ToolValueSchema>;
+  const extra: ProposalExtraFields = {
+    fields: contract.extraFields,
+    required: ((contract.schema.required ?? []) as string[]).filter(
+      (field) => !PROPOSAL_ALLOWED_FIELDS.has(field),
+    ),
+    properties: Object.fromEntries(contract.extraFields.map((field) => [field, mergedProperties[field]])),
+  };
   const tools = (pack.manifest.tools ?? []).map((tool) => ({
     name: tool.name,
     description: tool.description ?? null,
@@ -859,45 +1055,105 @@ export async function extractProposal(input: {
 
   const system = [
     '你是行动提议抽取器。把用户的一句话转换为一个结构化提议。',
-    '只输出一个 JSON 对象，不要输出解释或 Markdown。',
-    'JSON 字段：intent(一句话说明要做什么)、tool(从给定工具清单中选择，无法确定则为 null)、',
-    'params(工具入参对象，必须符合该工具的 input_schema；缺参数就用 null 占位并降低 confidence)、',
-    'reasoning(你为什么这样选择)、confidence(0~1 的小数)。',
-    '不得编造工具清单之外的工具，不得编造用户没有提供的业务事实。',
+    '必须严格符合调用方提供的 JSON Schema：intent / tool / params / reasoning / confidence 全部必填。',
+    'tool 只能从给定工具清单中选择，无法确定则为 null；params 必须符合该工具的 input_schema，',
+    '缺少的业务事实用 null 占位并降低 confidence，不得编造。',
     `工具清单：${JSON.stringify(tools)}`,
+    ...(contract.extraFields.length > 0
+      ? [
+          `本场景额外要求输出字段：${contract.extraFields.join(', ')}（按调用方 JSON Schema 的类型/枚举输出，缺少必填字段会被拒绝）。`,
+        ]
+      : []),
   ].join('\n');
 
   const complete = input.completer ?? chatCompletion;
-  const result = await complete(
-    input.model ?? 'deepseek-chat',
-    [
-      { role: 'system', content: system },
-      { role: 'user', content: input.message },
-    ],
-    { source: 'other', userId: input.actor.id, teamId: input.actor.teamId ?? undefined },
-  );
-  if (!result.success || !result.data) {
-    throw new KernelError(
-      'PROPOSAL_EXTRACTION_FAILED',
-      `提议抽取失败：${result.error?.message ?? '模型不可用'}`,
-      { details: { error_type: result.error?.type ?? null } },
-    );
-  }
-  const parsed = parseJsonObject(result.data.content);
-  if (!parsed) {
-    throw new KernelError('PROPOSAL_EXTRACTION_INVALID', '模型输出不是合法 JSON 提议', {
-      details: { content: result.data.content.slice(0, 500) },
+  const tenantId = input.actor.tenantId ?? input.actor.teamId ?? 't-default';
+  const audit = createAuditApi({ scenarioKey: input.scenarioKey, tenantId });
+  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+    { role: 'system', content: system },
+    { role: 'user', content: input.message },
+  ];
+
+  const MAX_ATTEMPTS = 2;
+  let parsed: Record<string, unknown> | null = null;
+  let lastErrors: string[] = [];
+  let lastModel: string | null = null;
+  let lastStructured: 'backend_enforced' | 'local_validation' | 'not_requested' = 'not_requested';
+  let lastDegradedReason: string | null = null;
+
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    const result = await complete(input.model ?? 'default-model', messages, {
+      source: 'other',
+      userId: input.actor.id,
+      teamId: input.actor.teamId ?? undefined,
+      response_format: contract.responseFormat,
+    });
+    if (!result.success || !result.data) {
+      throw new KernelError(
+        'PROPOSAL_EXTRACTION_FAILED',
+        `提议抽取失败：${result.error?.message ?? '模型不可用'}`,
+        { details: { error_type: result.error?.type ?? null, attempts: attempt } },
+      );
+    }
+    lastModel = result.data.model;
+    lastStructured = result.structured_output ?? 'not_requested';
+    lastDegradedReason = result.degraded_reason ?? null;
+    const content = result.data.content;
+    const candidate = parseJsonObject(content);
+    const errors = candidate
+      ? validateProposalShape(candidate, extra)
+      : ['输出不是单个 JSON 对象'];
+    await audit.append({
+      category: 'decision',
+      action: 'proposal.extraction_attempt',
+      actor: { id: input.actor.id, role: input.actor.role },
+      resourceType: 'kernel_proposal',
+      payload: {
+        attempt,
+        max_attempts: MAX_ATTEMPTS,
+        ok: errors.length === 0,
+        errors,
+        model: lastModel,
+        output_digest: sha256(content),
+        structured_output: lastStructured,
+        backend_enforced: lastStructured === 'backend_enforced',
+        degraded_reason: lastDegradedReason,
+        contract_source: contract.source,
+        contract_digest: contract.digest,
+        contract_fields: contract.extraFields,
+        scenario_version: pack.manifest.version,
+      },
+    });
+    if (errors.length === 0 && candidate) {
+      parsed = candidate;
+      break;
+    }
+    lastErrors = errors;
+    messages.push({ role: 'assistant', content: content.slice(0, 4000) });
+    messages.push({
+      role: 'user',
+      content: `上次输出不符合结构约束：${errors.join('；')}。请修正后只输出符合 JSON Schema 的单个对象，不要输出解释。`,
     });
   }
-  const intent = String(parsed.intent ?? '').trim();
-  if (!intent) {
-    throw new KernelError('PROPOSAL_INVALID', '模型输出缺少 intent');
+
+  if (!parsed) {
+    throw new KernelError(
+      'PROPOSAL_EXTRACTION_INVALID',
+      `模型输出连续 ${MAX_ATTEMPTS} 次不符合结构约束：${lastErrors.join('；')}`,
+      { details: { attempts: MAX_ATTEMPTS, errors: lastErrors } },
+    );
   }
-  const params =
-    parsed.params && typeof parsed.params === 'object' && !Array.isArray(parsed.params)
-      ? (parsed.params as Record<string, unknown>)
-      : {};
+
+  const intent = String(parsed.intent ?? '').trim();
+  const params = parsed.params as Record<string, unknown>;
   const tool = input.tool ?? (typeof parsed.tool === 'string' ? parsed.tool : null);
+  const confidence = parsed.confidence as number;
+  // 场景契约新增字段：只留痕，不并入 params（params 仍以工具 input_schema 为准）
+  const contractFields = Object.fromEntries(
+    contract.extraFields
+      .filter((field) => Object.prototype.hasOwnProperty.call(parsed!, field))
+      .map((field) => [field, parsed![field]]),
+  );
 
   const created = await createProposal({
     actor: input.actor,
@@ -907,9 +1163,16 @@ export async function extractProposal(input: {
     params,
     content: {
       message: input.message,
-      model: result.data.model,
-      confidence: parsed.confidence ?? null,
-      raw: result.data.content.slice(0, 4000),
+      model: lastModel,
+      confidence,
+      raw_digest: sha256(JSON.stringify(parsed)),
+      structured_output: lastStructured,
+      backend_enforced: lastStructured === 'backend_enforced',
+      degraded_reason: lastDegradedReason,
+      contract_source: contract.source,
+      contract_digest: contract.digest,
+      contract_fields: contractFields,
+      scenario_version: pack.manifest.version,
     },
     reasoning: typeof parsed.reasoning === 'string' ? parsed.reasoning : null,
     parentId: input.parentId ?? null,

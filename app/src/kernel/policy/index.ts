@@ -20,6 +20,7 @@ import {
   collectAggregateDetails,
   collectConditionHits,
   evaluatePolicyCondition,
+  evaluateRuleState,
   flattenConditionLeaves,
   ruleViolated,
   validatePolicyCondition,
@@ -27,6 +28,11 @@ import {
   type ConditionEvaluation,
   type PolicyCondition,
 } from './conditions';
+import {
+  inputFieldsForPolicy,
+  OPTIONAL_RUNTIME_FIELDS,
+  scenarioInputContract,
+} from '../scenario/input-contract';
 
 export type { PolicyDecision };
 export {
@@ -80,21 +86,36 @@ export async function arbitratePolicy(
     safetyLevel,
   };
 
-  if (policy.applies_when && !ruleViolated(policy.applies_when, input)) {
-    return {
-      ...base,
-      decision: 'allow',
-      hits: [],
-      constraintNote: null,
-      approvalRequiredBy: null,
-      softBlocked: false,
-      applicable: false,
-    };
-  }
-
   const hits: PolicyHit[] = [];
   let evaluation: ConditionEvaluation | undefined;
   let evaluationMatched: boolean | undefined;
+
+  if (policy.applies_when) {
+    const appliesState = evaluateRuleState(policy.applies_when, input);
+    if (appliesState === 'violation') {
+      return {
+        ...base,
+        decision: 'allow',
+        hits: [],
+        constraintNote: null,
+        approvalRequiredBy: null,
+        softBlocked: false,
+        applicable: false,
+      };
+    }
+    if (appliesState === 'missing' && !OPTIONAL_RUNTIME_FIELDS.has(policy.applies_when.field)) {
+      // 缺字段不能判定“不适用”，按 fail-closed 记录一条硬命中
+      hits.push({
+        ruleIndex: -1,
+        field: policy.applies_when.field,
+        op: policy.applies_when.op,
+        expected: policy.applies_when.value,
+        actual: undefined,
+        message: `策略 ${policy.key} 的适用条件字段缺失：${policy.applies_when.field}，按 fail-closed 拒绝`,
+        severity: 'hard',
+      });
+    }
+  }
 
   if (policy.condition) {
     const issues = validatePolicyCondition(policy.condition);
@@ -121,13 +142,19 @@ export async function arbitratePolicy(
     for (let index = 0; index < policy.rules.length; index += 1) {
       const rule = policy.rules[index];
       if (!ruleViolated(rule, input)) continue;
+      const actual = pickField(input, rule.field);
+      const missing = actual === undefined || actual === null;
       hits.push({
         ruleIndex: index,
         field: rule.field,
         op: rule.op,
         expected: rule.value,
-        actual: pickField(input, rule.field),
-        message: rule.message,
+        actual,
+        message:
+          rule.message ??
+          (missing && rule.op !== 'absent'
+            ? `字段 ${rule.field} 缺失，按 fail-closed 判定命中`
+            : undefined),
         severity: rule.severity ?? 'hard',
         approver_role: rule.approver_role,
       });
@@ -173,6 +200,9 @@ export async function arbitratePolicy(
 
 function hitMessageFromHit(hit: PolicyHit): string {
   if (hit.message) return hit.message;
+  if (hit.actual === undefined && hit.op !== 'absent' && hit.op !== 'exists') {
+    return `字段 ${hit.field} 缺失，按 fail-closed 判定命中`;
+  }
   const expected = hit.expected === undefined ? '' : ` ${stableStringify(hit.expected)}`;
   const where = hit.path ? `（路径 ${hit.path}）` : '';
   return `${hit.field} 不满足 ${hit.op}${expected}${where}`;
@@ -419,6 +449,85 @@ export async function loadManifestKnownPolicies(manifest: ScenarioManifest): Pro
   return loadKnownPolicyRefs(referencedPolicyKeys(manifest));
 }
 
+function hydratePolicyDef(
+  def: PolicyDefRow,
+  rules: PolicyRuleRow[],
+): ManifestPolicy {
+  return {
+    key: def.key,
+    version: Number(def.version),
+    default: def.default_decision,
+    applies_when: def.applies_when ?? undefined,
+    condition: def.condition ?? undefined,
+    safety_level: def.safety_level ?? undefined,
+    approver_role: def.approver_role ?? undefined,
+    rules: rules.map((row) => ({
+      field: row.field,
+      op: row.op,
+      value: row.value,
+      severity: row.severity ?? 'hard',
+      approver_role: row.approver_role ?? undefined,
+      message: row.message ?? undefined,
+    })),
+  };
+}
+
+/**
+ * 准入期取策略正文：manifest 内联优先；只引用不内联时从库里取任意作用域的 active 定义。
+ * 只用于「字段是否存在于入参契约」的静态检查，不参与运行期求值。
+ */
+export async function loadManifestPolicyBodies(
+  manifest: ScenarioManifest,
+): Promise<Map<string, ManifestPolicy>> {
+  const bodies = new Map<string, ManifestPolicy>(
+    (manifest.policies ?? []).map((policy) => [`${policy.key}@${policy.version}`, policy]),
+  );
+  for (const tool of manifest.tools ?? []) {
+    if (!tool.policy) continue;
+    const ref = `${tool.policy.key}@${tool.policy.version}`;
+    if (bodies.has(ref)) continue;
+    const { rows } = await queryDb<PolicyDefRow>(
+      `SELECT id, key, version, default_decision, applies_when, condition, safety_level, approver_role
+         FROM policy_defs
+        WHERE key = $1 AND version = $2 AND status = 'active'
+        ORDER BY CASE scope_type WHEN 'global' THEN 0 ELSE 1 END, id
+        LIMIT 1`,
+      [tool.policy.key, tool.policy.version],
+    );
+    const def = rows[0];
+    if (!def) continue;
+    const ruleRows = await queryDb<PolicyRuleRow>(
+      `SELECT field, op, value, severity, approver_role, message
+         FROM policy_rules WHERE policy_id = $1 ORDER BY ordinal ASC`,
+      [def.id],
+    );
+    bodies.set(ref, hydratePolicyDef(def, ruleRows.rows));
+  }
+  if (manifest.gate) {
+    const ref = `${manifest.gate.policy}@${manifest.gate.version}`;
+    if (!bodies.has(ref)) {
+      const { rows } = await queryDb<PolicyDefRow>(
+        `SELECT id, key, version, default_decision, applies_when, condition, safety_level, approver_role
+           FROM policy_defs
+          WHERE key = $1 AND version = $2 AND status = 'active'
+          ORDER BY CASE scope_type WHEN 'global' THEN 0 ELSE 1 END, id
+          LIMIT 1`,
+        [manifest.gate.policy, manifest.gate.version],
+      );
+      const def = rows[0];
+      if (def) {
+        const ruleRows = await queryDb<PolicyRuleRow>(
+          `SELECT field, op, value, severity, approver_role, message
+             FROM policy_rules WHERE policy_id = $1 ORDER BY ordinal ASC`,
+          [def.id],
+        );
+        bodies.set(ref, hydratePolicyDef(def, ruleRows.rows));
+      }
+    }
+  }
+  return bodies;
+}
+
 /**
  * 策略求值（manifest 固定 key@version）。
  *
@@ -491,9 +600,29 @@ export interface PolicyBindingIssue {
     | 'POLICY_BINDING_MISSING'
     | 'POLICY_NOT_DECLARED'
     | 'POLICY_SIDE_EFFECT_INVALID'
-    | 'POLICY_CONDITION_INVALID';
+    | 'POLICY_CONDITION_INVALID'
+    | 'POLICY_FIELD_UNKNOWN';
   message: string;
   tool?: string;
+}
+
+function conditionInputFields(node: PolicyCondition): string[] {
+  if (node.type === 'rule') return [node.field];
+  if (node.type === 'aggregate') {
+    return (node.filter ?? [])
+      .filter((filter) => filter.from_input)
+      .map((filter) => filter.from_input as string);
+  }
+  if (node.type === 'not') return conditionInputFields(node.of);
+  return node.of.flatMap(conditionInputFields);
+}
+
+function policyInputFields(policy: ManifestPolicy): string[] {
+  const fields: string[] = [];
+  if (policy.applies_when?.field) fields.push(policy.applies_when.field);
+  for (const rule of policy.rules ?? []) fields.push(rule.field);
+  if (policy.condition) fields.push(...conditionInputFields(policy.condition));
+  return Array.from(new Set(fields.filter(Boolean)));
 }
 
 function effectiveSideEffect(tool: { mode?: 'read' | 'write'; side_effect?: 'read' | 'write' | 'destructive' }) {
@@ -512,6 +641,7 @@ function effectiveSideEffect(tool: { mode?: 'read' | 'write'; side_effect?: 'rea
 export function validateManifestPolicyBindings(
   manifest: ScenarioManifest,
   knownRefs: Set<string> = new Set(),
+  bodies: Map<string, ManifestPolicy> = new Map(),
 ): PolicyBindingIssue[] {
   const issues: PolicyBindingIssue[] = [];
   const policies = new Map((manifest.policies ?? []).map((p) => [`${p.key}@${p.version}`, p]));
@@ -581,6 +711,36 @@ export function validateManifestPolicyBindings(
         message: `工具 ${tool.name} 绑定的策略未声明：${tool.policy.key}@${tool.policy.version}`,
         tool: tool.name,
       });
+    }
+  }
+
+  // 策略字段必须来自对应工具 input_schema 或场景入参契约：
+  // 字段名拼错在准入期就拒绝，避免运行期表现为“莫名拒绝/静默放行”。
+  const contract = scenarioInputContract(manifest);
+  const hasContract =
+    Object.keys(contract.properties).length > 0 ||
+    (manifest.tools ?? []).some((tool) => tool.input_schema !== undefined);
+  if (hasContract) {
+    for (const [ref, body] of bodies) {
+      const boundTool = (manifest.tools ?? []).find(
+        (tool) => tool.policy && `${tool.policy.key}@${tool.policy.version}` === ref,
+      );
+      const gateBound =
+        manifest.gate && `${manifest.gate.policy}@${manifest.gate.version}` === ref;
+      if (!boundTool && !gateBound) continue;
+
+      const allowed = inputFieldsForPolicy(manifest, boundTool?.name ?? null);
+      for (const field of policyInputFields(body)) {
+        const root = field.split('.')[0];
+        if (OPTIONAL_RUNTIME_FIELDS.has(root) || allowed.has(root)) continue;
+        issues.push({
+          code: 'POLICY_FIELD_UNKNOWN',
+          message: `策略 ${ref}${boundTool ? `（工具 ${boundTool.name}）` : '（启动闸门）'} 引用的字段 ${field} 不在${
+            boundTool ? '该工具 input_schema' : '场景入参契约'
+          }中`,
+          tool: boundTool?.name,
+        });
+      }
     }
   }
 

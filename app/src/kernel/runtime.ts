@@ -23,6 +23,7 @@ import { createQuotaApi } from './quota';
 import { createSandboxApi } from './sandbox';
 import { createCheckpointApi } from './checkpoints';
 import { createToolsApi } from './tools';
+import { pickField } from './util';
 import { createMeterApi } from './metering';
 import { isScenarioEnabledForTenant, resolveScenarioVersion } from './scenario/versions';
 import { findAdmittedPack } from './registry';
@@ -362,16 +363,53 @@ async function evaluateStartGate(input: {
   });
   const policy = dbPolicy ?? declaredPolicy;
 
-  const arbitration = await arbitratePolicy(policy, {
+  const baseInput = {
     ...input.payload,
     actor_id: input.actor.id,
     actor_role: input.actor.role,
     tenant_id: input.tenantId,
-  }, {
+  };
+  const context = {
     tenantId: input.tenantId,
     scenarioKey: input.manifest.key,
     instanceId: null,
-  });
+  };
+
+  // 批量/事件形态的闸门输入是外层包装（items/events），业务字段在每个条目的 input/payload 里。
+  // 当策略字段在外层缺失时，按条目逐个求值并取最严结论，避免把“外层没有字段”误判成整批拒绝。
+  const appliesField = policy.applies_when?.field;
+  const outerMissing = appliesField ? pickField(baseInput, appliesField) === undefined : false;
+  let unitInputs: Record<string, unknown>[] | null = null;
+  if (outerMissing) {
+    if (Array.isArray(input.payload.items)) {
+      unitInputs = input.payload.items.map((item) =>
+        item && typeof item === 'object' && 'input' in item
+          ? ((item as { input?: Record<string, unknown> }).input ?? {})
+          : (item as Record<string, unknown>),
+      );
+    } else if (Array.isArray(input.payload.events)) {
+      unitInputs = input.payload.events.map((event) =>
+        event && typeof event === 'object' && 'payload' in event
+          ? ((event as { payload?: Record<string, unknown> }).payload ?? {})
+          : (event as Record<string, unknown>),
+      );
+    }
+  }
+
+  const rank = { allow: 0, require_approval: 1, reject: 2 } as const;
+  let arbitration: PolicyArbitration;
+  if (unitInputs && unitInputs.length > 0) {
+    const unitArbitrations = await Promise.all(
+      unitInputs.map((unit) =>
+        arbitratePolicy(policy, { ...unit, ...baseInput }, context),
+      ),
+    );
+    arbitration = unitArbitrations.reduce((worst, current) =>
+      rank[current.decision] > rank[worst.decision] ? current : worst,
+    );
+  } else {
+    arbitration = await arbitratePolicy(policy, baseInput, context);
+  }
 
   try {
     const audit = createAuditApi({ scenarioKey: input.manifest.key, tenantId: input.tenantId });

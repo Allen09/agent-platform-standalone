@@ -131,8 +131,8 @@ export function apiSuccess<T>(data: T, msg = 'success') {
   return Response.json({ code: 0, msg, data });
 }
 
-export function apiError(msg: string, code = 1, status = 400) {
-  return Response.json({ code, msg, data: null }, { status });
+export function apiError(msg: string, code = 1, status = 400, data: unknown = null) {
+  return Response.json({ code, msg, data }, { status });
 }
 
 export function paginatedResponse<T>(

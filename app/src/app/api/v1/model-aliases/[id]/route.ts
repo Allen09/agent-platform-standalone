@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { queryDb, apiError, apiSuccess } from '@/lib/db';
+import { getCurrentUser, requireRole } from '@/lib/auth';
 import type { ModelAlias } from '@/lib/types';
 
 function rowToAlias(row: Record<string, unknown>): ModelAlias {
@@ -45,6 +46,10 @@ export async function PUT(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  const user = await getCurrentUser(request);
+  if (!user) return apiError('未登录', 401, 401);
+  const denied = requireRole(user, 'admin');
+  if (denied) return denied;
   try {
     const { id } = await params;
     const body = await request.json();
@@ -95,9 +100,13 @@ export async function PUT(
 
 // DELETE /api/v1/model-aliases/:id - 删除别名
 export async function DELETE(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  const user = await getCurrentUser(request);
+  if (!user) return apiError('未登录', 401, 401);
+  const denied = requireRole(user, 'admin');
+  if (denied) return denied;
   try {
     const { id } = await params;
     const result = await queryDb('DELETE FROM model_aliases WHERE id = $1 RETURNING id', [id]);

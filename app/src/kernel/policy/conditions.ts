@@ -1,5 +1,6 @@
 import type { PolicyHit, PolicyOperator, Role } from '../contracts';
 import { pickField, stableStringify } from '../util';
+import { OPTIONAL_RUNTIME_FIELDS } from '../scenario/input-contract';
 import { queryDb } from '@/lib/db';
 
 /**
@@ -380,6 +381,8 @@ export interface ConditionEvaluation {
   op?: string;
   expected?: unknown;
   actual?: unknown;
+  /** 字段缺失/无法判定（按 fail-closed 命中处理） */
+  missing?: boolean;
   children?: ConditionEvaluation[];
   aggregate?: AggregateDetail;
 }
@@ -407,48 +410,74 @@ function equals(a: unknown, b: unknown): boolean {
   return stableStringify(a) === stableStringify(b);
 }
 
-/** 与线上扁平平规则完全一致的违反判定（true = 命中/违反） */
+export type RuleState = 'pass' | 'violation' | 'missing';
+
+/**
+ * 规则三态求值（与 guard 同构，不再各自取反）：
+ *   pass      约束成立；
+ *   violation 约束被违反（命中）；
+ *   missing   字段缺失/为 null，无法判定。
+ *
+ * 策略侧把 missing 一律按命中（fail-closed）处理；`exists` 缺字段记为 missing，
+ * `absent` 缺字段记为 pass，与 guardPasses 的语义一致。
+ */
+export function evaluateRuleState(rule: {
+  field: string;
+  op: PolicyOperator;
+  value?: unknown;
+}, input: Record<string, unknown>): RuleState {
+  const actual = pickField(input, rule.field);
+  const expected = rule.value;
+  const isMissing = actual === undefined || actual === null;
+  switch (rule.op) {
+    case 'exists':
+      return isMissing ? 'missing' : 'pass';
+    case 'absent':
+      return isMissing ? 'pass' : 'violation';
+    case 'eq':
+      return isMissing ? 'missing' : equals(actual, expected) ? 'pass' : 'violation';
+    case 'neq':
+      return isMissing ? 'missing' : equals(actual, expected) ? 'violation' : 'pass';
+    case 'gt':
+    case 'gte':
+    case 'lt':
+    case 'lte': {
+      if (isMissing) return 'missing';
+      const a = asNumber(actual);
+      const b = asNumber(expected);
+      if (a === null || b === null) return 'violation';
+      if (rule.op === 'gt') return a > b ? 'pass' : 'violation';
+      if (rule.op === 'gte') return a >= b ? 'pass' : 'violation';
+      if (rule.op === 'lt') return a < b ? 'pass' : 'violation';
+      return a <= b ? 'pass' : 'violation';
+    }
+    case 'in':
+      if (isMissing) return 'missing';
+      return Array.isArray(expected) && expected.some((v) => equals(actual, v)) ? 'pass' : 'violation';
+    case 'not_in':
+      if (isMissing) return 'missing';
+      return Array.isArray(expected) && expected.some((v) => equals(actual, v)) ? 'violation' : 'pass';
+    case 'contains':
+      if (isMissing) return 'missing';
+      if (typeof actual === 'string') {
+        return String(expected ?? '').length > 0 && actual.includes(String(expected))
+          ? 'pass'
+          : 'violation';
+      }
+      if (Array.isArray(actual)) return actual.some((v) => equals(v, expected)) ? 'pass' : 'violation';
+      return 'violation';
+    default:
+      return 'violation';
+  }
+}
+
+/** 兼容既有调用方：缺失/违反都算命中（fail-closed） */
 export function ruleViolated(rule: {
   field: string;
   op: PolicyOperator;
   value?: unknown;
 }, input: Record<string, unknown>): boolean {
-  const actual = pickField(input, rule.field);
-  const expected = rule.value;
-  switch (rule.op) {
-    case 'exists':
-      return actual !== undefined && actual !== null;
-    case 'absent':
-      return actual === undefined || actual === null;
-    case 'eq':
-      return !equals(actual, expected);
-    case 'neq':
-      return equals(actual, expected);
-    case 'gt':
-    case 'gte':
-    case 'lt':
-    case 'lte': {
-      const a = asNumber(actual);
-      const b = asNumber(expected);
-      if (a === null || b === null) return true;
-      if (rule.op === 'gt') return !(a > b);
-      if (rule.op === 'gte') return !(a >= b);
-      if (rule.op === 'lt') return !(a < b);
-      return !(a <= b);
-    }
-    case 'in':
-      return !Array.isArray(expected) || !expected.some((v) => equals(actual, v));
-    case 'not_in':
-      return Array.isArray(expected) && expected.some((v) => equals(actual, v));
-    case 'contains':
-      if (typeof actual === 'string') {
-        return !String(expected ?? '').length || !actual.includes(String(expected));
-      }
-      if (Array.isArray(actual)) return !actual.some((v) => equals(v, expected));
-      return true;
-    default:
-      return true;
-  }
+  return evaluateRuleState(rule, input) !== 'pass';
 }
 
 function compare(actual: number | null, op: CompareOperator, expected: number): boolean {
@@ -600,7 +629,13 @@ async function evaluateAggregate(
     : rawValue === null || rawValue === undefined
       ? null
       : Number(rawValue);
-  const matched = compare(value, node.op, Number(node.value));
+  const missingInputs = (node.filter ?? [])
+    .filter((filter) => filter.from_input)
+    .map((filter) => filter.from_input as string)
+    .filter((field) => !OPTIONAL_RUNTIME_FIELDS.has(field))
+    .filter((field) => pickField(ctx.input, field) === undefined || pickField(ctx.input, field) === null);
+  const failClosed = missingInputs.length > 0;
+  const matched = failClosed ? true : compare(value, node.op, Number(node.value));
   const scope = node.scope ?? 'scenario';
   const windowText =
     node.window_seconds % 3600 === 0
@@ -615,13 +650,15 @@ async function evaluateAggregate(
     (filterTexts.length ? `，按 ${filterTexts.join(' 且 ')} 过滤` : '') +
     (node.exclude_current_instance !== false && ctx.instanceId ? '，排除当前实例' : '') +
     ` 计算 ${node.metric}${node.value_field ? `(${node.value_field})` : '(*)'} = ${value === null ? 'null' : value}` +
-    `（命中 ${rowCount} 行），判定 ${node.metric} ${node.op} ${node.value} → ${matched ? '命中' : '未命中'}`;
+    `（命中 ${rowCount} 行），判定 ${node.metric} ${node.op} ${node.value} → ${matched ? '命中' : '未命中'}` +
+    (failClosed ? `；输入字段缺失（${missingInputs.join(', ')}），按 fail-closed 判定命中` : '');
 
   return {
     path,
     type: 'aggregate',
     matched,
     detail: explain,
+    missing: failClosed,
     severity: node.severity ?? 'hard',
     approver_role: node.approver_role,
     field: node.value_field ?? node.metric,
@@ -659,13 +696,18 @@ async function evaluateNode(
   ctx: ConditionEvalContext,
 ): Promise<ConditionEvaluation> {
   if (node.type === 'rule') {
-    const matched = ruleViolated(node, ctx.input);
+    const state = evaluateRuleState(node, ctx.input);
+    const matched = state !== 'pass';
     const actual = pickField(ctx.input, node.field);
     return {
       path,
       type: 'rule',
       matched,
-      detail: `${node.field} ${node.op} ${formatValue(node.value)} → 实际 ${formatValue(actual)} → ${matched ? '命中' : '未命中'}`,
+      detail:
+        state === 'missing'
+          ? `${node.field} ${node.op} ${formatValue(node.value)} → 字段缺失，按 fail-closed 判定命中`
+          : `${node.field} ${node.op} ${formatValue(node.value)} → 实际 ${formatValue(actual)} → ${matched ? '命中' : '未命中'}`,
+      missing: state === 'missing',
       severity: node.severity ?? 'hard',
       approver_role: node.approver_role,
       field: node.field,

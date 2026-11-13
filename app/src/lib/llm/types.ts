@@ -1,9 +1,14 @@
 // LLM 直连适配层的内部类型
 // 仅服务端使用，不要在前端组件中导入
 
+/** 多模态内容分片（OpenAI 兼容格式） */
+export type LlmContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string;
+  content: string | LlmContentPart[];
   name?: string;
 }
 
@@ -45,6 +50,8 @@ export interface NormalizedRequest {
   top_p?: number;
   stream: boolean;
   timeout: number;
+  /** 结构化输出约束（OpenAI 兼容的 response_format，原样透传） */
+  response_format?: Record<string, unknown>;
 }
 
 export interface NormalizedResult {
@@ -56,7 +63,7 @@ export interface NormalizedResult {
 
 export interface ProviderAdapter {
   readonly name: string;
-  /** false 表示该 provider 暂不支持直连，只能走网关 */
+  /** false 表示该 provider 暂不支持直连，只能交给兼容中转服务 */
   readonly supported: boolean;
   buildUrl(cfg: ProviderConfig, stream: boolean): string;
   buildHeaders(cfg: ProviderConfig): Record<string, string>;

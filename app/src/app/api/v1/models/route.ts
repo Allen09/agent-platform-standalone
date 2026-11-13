@@ -39,6 +39,7 @@ function rowToModel(row: Record<string, unknown>): ModelConfig {
     enabled: r.enabled as boolean,
     today_calls: (r.today_calls as number) || 0,
     today_cost: (r.today_cost as number) || 0,
+    owner_id: (r.owner_id as string | null) ?? null,
     created_at: r.created_at ? new Date(r.created_at as string).toISOString() : '',
     updated_at: r.updated_at ? new Date(r.updated_at as string).toISOString() : '',
   };
@@ -117,12 +118,14 @@ export async function POST(request: Request) {
     // 生成 ID
     const newId = 'model-' + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
 
+    const creator = await getCurrentUser(request).catch(() => null);
+
     const result = await queryDb(
       `INSERT INTO models (
         id, name, provider, model_name, api_base, api_key,
         connect_timeout, read_timeout, max_retries, retry_interval,
-        backoff_algorithm, input_price_per_million, output_price_per_million, enabled
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        backoff_algorithm, input_price_per_million, output_price_per_million, enabled, owner_id
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
       RETURNING *`,
       [
         newId,
@@ -139,6 +142,7 @@ export async function POST(request: Request) {
         body.input_price_per_million ?? 0,
         body.output_price_per_million ?? 0,
         body.enabled ?? true,
+        creator?.id ?? null,
       ],
     );
 

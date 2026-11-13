@@ -20,6 +20,9 @@ export interface UsageRecordInput {
   teamId?: string;
   agentId?: string;
   runId?: string;
+  /** 租户与场景实例：LLM 成本按实例归集 */
+  tenantId?: string;
+  instanceId?: string;
 }
 
 // llm_usage_logs 表由 migrations/002_llm_usage_logs.sql 在部署期创建。
@@ -58,8 +61,9 @@ export async function recordUsage(input: UsageRecordInput): Promise<void> {
       `INSERT INTO llm_usage_logs
         (id, model_name, model_alias, provider, source, stream,
          prompt_tokens, completion_tokens, reasoning_tokens, total_tokens,
-         cost, latency_ms, status, error_type, user_id, team_id, agent_id, run_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+         cost, latency_ms, status, error_type, user_id, team_id, agent_id, run_id,
+         tenant_id, instance_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
       [
         randomUUID(),
         input.config.modelName,
@@ -79,6 +83,8 @@ export async function recordUsage(input: UsageRecordInput): Promise<void> {
         input.teamId || null,
         input.agentId || null,
         input.runId || null,
+        input.tenantId || 't-default',
+        input.instanceId || null,
       ],
     );
   } catch (e) {

@@ -1,4 +1,4 @@
-import type { CapabilityName, ScenarioManifest, ToolAdapterSpec } from '../contracts';
+import type { CapabilityName, ScenarioManifest, ScenarioOutputContract, ToolAdapterSpec } from '../contracts';
 import { KernelError } from '../errors';
 
 /**
@@ -601,6 +601,27 @@ function eventManifest(params: Record<string, unknown>, key: string, version: st
 }
 
 /**
+ * 解析参数里的模型输出契约（可选）。
+ * 支持对象或 JSON 字符串；结构合法性由准入（admitScenario）统一校验。
+ */
+function modelOutputOf(params: Record<string, unknown>): ScenarioOutputContract | undefined {
+  const raw = params.model_output;
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      throw new KernelError('TEMPLATE_PARAM_INVALID', 'model_output 不是合法 JSON');
+    }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new KernelError('TEMPLATE_PARAM_INVALID', 'model_output 必须是 JSON 对象');
+  }
+  return value as ScenarioOutputContract;
+}
+
+/**
  * 从模板生成 manifest 与建表语句。只做生成，不做准入；
  * 调用方必须先跑 `admitScenario`，再登记草稿。
  */
@@ -620,24 +641,27 @@ export function buildScenarioFromTemplate(
   if (!SEMVER.test(version)) {
     throw new KernelError('TEMPLATE_PARAM_INVALID', `版本必须是语义化版本：${version}`);
   }
+  const modelOutput = modelOutputOf(params);
+  const withContract = (manifest: ScenarioManifest): ScenarioManifest =>
+    modelOutput === undefined ? manifest : { ...manifest, model_output: modelOutput };
   const tables = tableNames(key);
   if (template.key === 'approval') {
     return {
       template: template.key,
-      manifest: approvalManifest(params, key, version),
+      manifest: withContract(approvalManifest(params, key, version)),
       tablesDdl: itemsDdl(tables.items, 'awaiting_approval'),
     };
   }
   if (template.key === 'long_transaction') {
     return {
       template: template.key,
-      manifest: longTransactionManifest(params, key, version),
+      manifest: withContract(longTransactionManifest(params, key, version)),
       tablesDdl: itemsDdl(tables.items, 'running'),
     };
   }
   return {
     template: template.key,
-    manifest: eventManifest(params, key, version),
+    manifest: withContract(eventManifest(params, key, version)),
     tablesDdl: eventsDdl(tables.events),
   };
 }

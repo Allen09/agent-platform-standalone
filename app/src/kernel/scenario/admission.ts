@@ -13,9 +13,10 @@ import {
   type ScenarioPack,
 } from '../contracts';
 import { KernelError } from '../errors';
-import { loadManifestKnownPolicies, validateManifestPolicyBindings } from '../policy';
+import { loadManifestKnownPolicies, loadManifestPolicyBodies, validateManifestPolicyBindings } from '../policy';
 import { validateFlowComposition } from '../flow';
 import { validateToolAdapter } from '../adapters/tool-adapter';
+import { validateScenarioOutputContract } from '../proposal/contract';
 import { ensureQuotaPolicies } from '../quota';
 import { satisfiesKernelApi } from '../util';
 
@@ -342,6 +343,14 @@ export async function admitScenario(
     if (!satisfiesKernelApi(manifest.kernel_api, KERNEL_API_VERSION)) {
       fail('MANIFEST_INVALID', `kernel_api 区间不满足当前内核：${manifest.kernel_api} vs ${KERNEL_API_VERSION}`);
     }
+    // 场景级模型输出契约：只能收窄全局契约；与工具 input_schema 不得同名冲突
+    const contractErrors = validateScenarioOutputContract(manifest);
+    if (contractErrors.length > 0) {
+      fail('MANIFEST_INVALID', `模型输出契约不合法：${contractErrors[0]}`, {
+        scenarioKey: manifest.key,
+        errors: contractErrors,
+      });
+    }
     if (!manifest.states?.length || !manifest.states.includes(manifest.initial_state)) {
       fail('MANIFEST_INVALID', 'states 为空或 initial_state 不在 states 内');
     }
@@ -550,7 +559,8 @@ export async function admitScenario(
       // 策略库表化后：manifest 可以只引用 policyKey@version，定义在库里。
       // 库里查不到的部分再回落到内联声明（保证旧场景不需要改包）。
       const knownRefs = await loadManifestKnownPolicies(manifest);
-      const issues = validateManifestPolicyBindings(manifest, knownRefs);
+      const policyBodies = await loadManifestPolicyBodies(manifest);
+      const issues = validateManifestPolicyBindings(manifest, knownRefs, policyBodies);
       if (issues.length > 0) {
         const first = issues[0];
         fail(

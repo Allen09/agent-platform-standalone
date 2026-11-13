@@ -3,7 +3,7 @@ import { chatCompletion } from '@/lib/litellm';
 
 export const runtime = 'nodejs';
 
-// POST /api/v1/models/:id/test - 测试连接（通过 LiteLLM 网关）
+// POST /api/v1/models/:id/test - 测试连接（直连模型服务）
 export async function POST(
   _request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -24,7 +24,7 @@ export async function POST(
       );
     }
 
-    // 真实调用网关：发一条最小 chat 请求
+    // 真实调用模型服务：发一条最小 chat 请求
     const res = await chatCompletion(
       modelName,
       [{ role: 'user', content: 'hi' }],

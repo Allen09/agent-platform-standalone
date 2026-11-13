@@ -668,6 +668,14 @@ export interface ToolValueSchema {
   /** type=array 时的条目结构 */
   items?: ToolValueSchema;
   enum?: unknown[];
+  /** 数值下界（收窄用；工具出/入参校验不强制） */
+  minimum?: number;
+  /** 数值上界（收窄用） */
+  maximum?: number;
+  /** 字符串最短长度（收窄用） */
+  minLength?: number;
+  /** 字符串最长长度（收窄用） */
+  maxLength?: number;
   description?: string;
 }
 
@@ -1150,6 +1158,14 @@ export interface ScenarioManifest {
   /** 形态 B：可调用的工具白名单（声明 capability=tools 时生效） */
   tools?: ManifestTool[];
   /**
+   * 场景级模型输出契约（可选）。
+   *
+   * 只约束「提议抽取」这类结构化模型输出：在平台全局契约基础上追加字段或收窄约束。
+   * 不参与工具入参校验（params 内部仍以各工具 input_schema 为准）。
+   * 合并/校验规则见 `kernel/proposal/contract.ts`：只能收窄，不能放宽。
+   */
+  model_output?: ScenarioOutputContract;
+  /**
    * 安全回退：流程失败（抛错或终态 failed/rejected）时把状态回到场景声明的安全值。
    *
    * 内核只负责「按声明调用处理器 + 落库 + 审计」，安全值本身由场景定义
@@ -1161,8 +1177,7 @@ export interface ScenarioManifest {
   revert_to_safe?: SafeRevertDeclaration;
 }
 
-export interface SafeRevertDeclaration {
-  /** 场景注册的安全回退处理器名（必须存在，准入期校验） */
+export interface SafeRevertDeclaration {  /** 场景注册的安全回退处理器名（必须存在，准入期校验） */
   handler: string;
   /** 需要回到安全值的目标清单（仅用于留痕与处理器入参） */
   targets?: string[];
@@ -1179,6 +1194,25 @@ export interface SafeRevertDeclaration {
     roles?: Role[];
     /** 指定用户 id（必须在同一租户内） */
     users?: string[];
+  };
+}
+
+/**
+ * 场景级模型输出契约（可选）。
+ *
+ * 只允许「新增字段」或「收窄已有字段」（类型子集、枚举子集、更紧的边界）；
+ * 五个全局字段与 params 内部结构锁定，strict / additionalProperties 不可放宽。
+ */
+export interface ScenarioOutputContract {
+  proposal?: {
+    /** 新增字段，或对全局字段做收窄（不可删除/放宽） */
+    properties?: Record<string, ToolValueSchema>;
+    /** 追加必填（与全局必填取并集，不可删减） */
+    required?: string[];
+    /** 只允许 false */
+    additionalProperties?: false;
+    /** 只允许 true */
+    strict?: true;
   };
 }
 

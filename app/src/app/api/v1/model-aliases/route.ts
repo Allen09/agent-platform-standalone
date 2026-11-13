@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { queryDb, apiError, apiSuccess } from '@/lib/db';
+import { getCurrentUser, requireRole } from '@/lib/auth';
 import type { ModelAlias } from '@/lib/types';
 
 function rowToAlias(row: Record<string, unknown>): ModelAlias {
@@ -47,6 +48,10 @@ export async function GET(request: Request) {
 
 // POST /api/v1/model-aliases - 新增别名
 export async function POST(request: Request) {
+  const user = await getCurrentUser(request);
+  if (!user) return apiError('未登录', 401, 401);
+  const denied = requireRole(user, 'admin');
+  if (denied) return denied;
   try {
     const body = await request.json();
 

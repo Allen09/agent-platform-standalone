@@ -1,19 +1,26 @@
-// LiteLLM 网关封装 + 直连适配层
+// 模型调用封装（文件名保留历史命名；直连已是默认且唯一的生产路径）
 // 服务端专用，不要在前端组件中直接导入
 //
-// 两种执行模式（由 LLM_MODE 控制）：
-//   gateway（默认）——所有请求经 LiteLLM 网关转发
-//   local         ——按 models 表的 provider/api_base/api_key 直连厂商
-//   auto          ——model 配置齐全（api_base + api_key）时直连，否则回退网关
-// 上层调用方（chat / workflow / models 测试）完全不需要感知模式差异。
+// 执行模式（由 LLM_MODE 控制）：
+//   auto（默认）——models 表配置齐全时直连厂商；找不到可用模型直接报清晰错误
+//   local        ——只直连厂商
+//   gateway      ——历史兼容：经 LiteLLM 转发，仅在显式设置时启用
 import { queryDb, assertTablesExist } from "./db";
 import { getAdapter } from "./llm/provider";
 import { recordUsage, type UsageSource } from "./llm/usage";
 import type { LlmUsage, ProviderConfig } from "./llm/types";
 
+/**
+ * 多模态消息内容分片（OpenAI 兼容格式）。
+ * 纯文本仍可用 string 形式，带图片时改用分片数组。
+ */
+export type ChatContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string;
+  content: string | ChatContentPart[];
   name?: string;
 }
 
@@ -23,6 +30,8 @@ export interface ChatCompletionOptions {
   top_p?: number;
   stream?: boolean;
   timeout?: number;
+  /** 结构化输出约束（透传模型服务；OpenAI 兼容的 json_schema / json_object） */
+  response_format?: Record<string, unknown>;
   /** 记账用：调用来源 */
   source?: UsageSource;
   /** 记账用：调用人 / 团队 / Agent / 运行实例 */
@@ -30,6 +39,26 @@ export interface ChatCompletionOptions {
   teamId?: string;
   agentId?: string;
   runId?: string;
+  /** 记账用：租户与场景实例（LLM 成本按实例归集） */
+  tenantId?: string;
+  instanceId?: string;
+}
+
+/** 本次调用是否真正获得了后端强约束 */
+export type StructuredOutputMode = 'backend_enforced' | 'local_validation' | 'not_requested';
+
+export interface ChatCompletionResult {
+  success: boolean;
+  data?: {
+    id?: string;
+    model: string;
+    content: string;
+    usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+    latency_ms: number;
+  };
+  error?: GatewayError;
+  structured_output?: StructuredOutputMode;
+  degraded_reason?: string;
 }
 
 export interface GatewayError {
@@ -103,17 +132,17 @@ function getMasterKey(): string {
 
 /**
  * 把上游错误归一化为可读错误。
- * label 用于区分错误来源：网关调用传 "网关"（默认），直连厂商传 provider 名。
+ * label 用于区分错误来源：模型服务调用传 "模型服务"（默认），直连厂商传 provider 名。
  */
-function normalizeError(status: number, body: any, label = "网关"): GatewayError {
+function normalizeError(status: number, body: any, label = "模型服务"): GatewayError {
   const msg = body?.error?.message || body?.message || "未知错误";
 
   if (status === 401 || status === 403) {
     return {
       code: status,
       message:
-        label === "网关"
-          ? "网关鉴权失败：Master Key 无效或已过期"
+        label === "模型服务"
+          ? "模型服务鉴权失败：Master Key 无效或已过期"
           : `${label} 鉴权失败：API Key 无效或无权限`,
       type: "auth",
     };
@@ -122,8 +151,8 @@ function normalizeError(status: number, body: any, label = "网关"): GatewayErr
     return {
       code: status,
       message:
-        label === "网关"
-          ? "模型不存在：该模型未在网关注册"
+        label === "模型服务"
+          ? "模型不存在：该模型未在模型服务注册"
           : `${label} 返回模型不存在，请检查 model_name 是否正确`,
       type: "model_not_found",
     };
@@ -138,8 +167,8 @@ function normalizeError(status: number, body: any, label = "网关"): GatewayErr
       return {
         code: status,
         message:
-          label === "网关"
-            ? "模型不存在：该模型未在网关注册，请检查 model_name 是否正确"
+          label === "模型服务"
+            ? "模型不存在：该模型未在模型服务注册，请检查 model_name 是否正确"
             : `${label} 返回模型不存在，请检查 model_name 是否正确`,
         type: "model_not_found",
       };
@@ -165,8 +194,8 @@ function normalizeError(status: number, body: any, label = "网关"): GatewayErr
       return {
         code: status,
         message:
-          label === "网关"
-            ? "网关已连通，但该模型供应商 Key 未配置或鉴权失败"
+          label === "模型服务"
+            ? "模型服务已连通，但该模型供应商 Key 未配置或鉴权失败"
             : `${label} 鉴权失败：API Key 未配置或无效`,
         type: "provider_key_missing",
       };
@@ -180,7 +209,7 @@ function normalizeError(status: number, body: any, label = "网关"): GatewayErr
 }
 
 /**
- * 校验响应是否为 JSON，否则返回明确错误（防止网关地址失效时返回 HTML 导致 JSON parse 报错）
+ * 校验响应是否为 JSON，否则返回明确错误（防止模型服务地址失效时返回 HTML 导致 JSON parse 报错）
  */
 function checkJsonResponse(res: Response, baseUrl: string): GatewayError | null {
   if (res.ok) return null;
@@ -190,18 +219,18 @@ function checkJsonResponse(res: Response, baseUrl: string): GatewayError | null 
     try { host = new URL(baseUrl).hostname; } catch { /* ignore */ }
     return {
       code: res.status,
-      message: `网关地址返回了非 JSON（可能地址失效或隧道未启动）：${host} HTTP ${res.status}`,
+      message: `模型服务地址返回了非 JSON（可能地址失效或隧道未启动）：${host} HTTP ${res.status}`,
       type: "network",
     };
   }
   return null;
 }
 
-/** 执行模式：gateway（默认）/ local（直连）/ auto（配置齐全则直连） */
+/** 执行模式：auto（默认，直连）/ local（直连）/ gateway（历史兼容） */
 function getLlmMode(): "gateway" | "local" | "auto" {
   const raw = (process.env.LLM_MODE || "").trim().toLowerCase();
-  if (raw === "local" || raw === "auto") return raw;
-  return "gateway";
+  if (raw === "gateway" || raw === "local") return raw;
+  return "auto";
 }
 
 const MODEL_CONFIG_COLUMNS = `id, name, model_name, provider, api_base, api_key,
@@ -233,14 +262,27 @@ function rowToProviderConfig(
  * 三条路径：
  *   1) 物理模型名（models.name / models.model_name）→ 校验 enabled，取该行全部连接字段
  *   2) 别名（model_aliases.alias）→ 校验别名 enabled，按 priority/weight 挑第一个
- *      启用的物理模型，取其连接字段（别名只是平台侧语义名，不能直接发给网关/厂商）
- *   3) 都查不到（网关直配、非平台管理）→ 返回仅有 modelName 的空配置，交给网关分支处理
+ *      启用的物理模型，取其连接字段（别名只是平台侧语义名，不能直接发给模型服务/厂商）
+ *   3) 都查不到（模型服务直配、非平台管理）→ 返回仅有 modelName 的空配置，交给模型服务分支处理
  *
  * 数据库异常时同样降级为空配置，避免把调用链打挂。
  */
 async function resolveModelConfig(
   modelRef: string,
 ): Promise<{ config?: ProviderConfig; error?: GatewayError }> {
+  if (!modelRef || modelRef === "default-model") {
+    const resolved = await resolveDefaultModelName();
+    if (!resolved.model) {
+      return {
+        error: {
+          code: 503,
+          message: `未配置可用模型：${resolved.reason}`,
+          type: "model_not_found",
+        },
+      };
+    }
+    modelRef = resolved.model;
+  }
   if (!modelRef) return { config: undefined };
   try {
     // 路径 1：直接匹配物理模型
@@ -361,7 +403,7 @@ async function resolveModelConfig(
       };
     }
   } catch (e) {
-    // 数据库异常不阻断调用，避免把网关打挂
+    // 数据库异常不阻断调用，避免把模型服务打挂
     console.warn(
       "[llm] resolveModelConfig skipped:",
       e instanceof Error ? e.message : String(e),
@@ -393,6 +435,63 @@ function shouldUseLocal(config: ProviderConfig | undefined): boolean {
   return getAdapter(config.provider).supported;
 }
 
+/**
+ * 默认模型解析：不再写死模型名。
+ *   - 优先 `LLM_DEFAULT_MODEL`（必须能在 models 表命中、启用且连接信息齐全）；
+ *   - 否则取 models 表中第一个启用且配置了 api_base/api_key 的记录。
+ */
+export async function resolveDefaultModelName(): Promise<{ model?: string; reason?: string }> {
+  try {
+    const configured = (process.env.LLM_DEFAULT_MODEL || "").trim();
+    if (configured) {
+      const found = await queryDb<{ name: string }>(
+        `SELECT name FROM models
+          WHERE (name = $1 OR model_name = $1) AND enabled = true
+            AND api_base <> '' AND api_key <> ''
+          LIMIT 1`,
+        [configured],
+      );
+      if (found.rows.length > 0) return { model: String(found.rows[0].name) };
+      return {
+        reason: `默认模型 "${configured}" 在 models 表中不存在、未启用或缺少 api_base/api_key`,
+      };
+    }
+    const first = await queryDb<{ name: string }>(
+      `SELECT name FROM models
+        WHERE enabled = true AND api_base <> '' AND api_key <> ''
+        ORDER BY name LIMIT 1`,
+    );
+    if (first.rows.length > 0) return { model: String(first.rows[0].name) };
+    return {
+      reason: "models 表中没有已启用且配置了 api_base/api_key 的模型，请先添加模型或设置 LLM_DEFAULT_MODEL",
+    };
+  } catch (e) {
+    return {
+      reason: `读取 models 表失败：${e instanceof Error ? e.message : String(e)}`,
+    };
+  }
+}
+
+/** 直连错误的统一标签：中性表述「模型服务」，附 provider 便于定位 */
+function modelServiceLabel(config: ProviderConfig): string {
+  return config.provider ? `模型服务(${config.provider})` : "模型服务";
+}
+
+/**
+ * 只有明确的“参数不支持”才允许降级；其它 4xx 按原错误上报。
+ * 依据：状态码 400/422 且错误体明确提到 response_format / json_schema，并带不支持类关键词。
+ */
+export function isResponseFormatUnsupported(status: number, body: unknown): boolean {
+  if (status !== 400 && status !== 422) return false;
+  const text = JSON.stringify(body ?? {}).toLowerCase();
+  if (!text.includes("response_format") && !text.includes("json_schema") && !text.includes("json schema")) {
+    return false;
+  }
+  return /unsupported|not\s+supported|unrecognized|unknown|invalid|not\s+allowed|不支持|无法识别|未知|非法/.test(
+    text,
+  );
+}
+
 /** 指数/线性退避等待 */
 function backoffDelay(
   algorithm: string,
@@ -409,23 +508,16 @@ async function localChatCompletion(
   config: ProviderConfig,
   messages: ChatMessage[],
   options: ChatCompletionOptions,
-): Promise<{
-  success: boolean;
-  data?: {
-    id?: string;
-    model: string;
-    content: string;
-    usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
-    latency_ms: number;
-  };
-  error?: GatewayError;
-}> {
+): Promise<ChatCompletionResult> {
   const adapter = getAdapter(config.provider);
   const startTime = Date.now();
   const timeout = options.timeout || config.readTimeout || DEFAULT_READ_TIMEOUT;
   const attempts = Math.min(Math.max(config.maxRetries, 1), 3);
 
   let lastError: GatewayError | undefined;
+  let sendFormat = Boolean(options.response_format);
+  let degradedReason: string | undefined;
+  let degradeAttempted = false;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     if (attempt > 1) {
@@ -448,6 +540,7 @@ async function localChatCompletion(
             top_p: options.top_p,
             stream: false,
             timeout,
+            response_format: sendFormat ? options.response_format : undefined,
           }),
         ),
         signal: controller.signal,
@@ -458,9 +551,28 @@ async function localChatCompletion(
       const body = await res.json().catch(() => ({}));
 
       if (!res.ok) {
-        lastError = normalizeError(res.status, body, config.provider || "厂商");
+        // 只有明确“不支持 response_format”才降级；该次探测不占用业务重试次数
+        if (sendFormat && !degradeAttempted && isResponseFormatUnsupported(res.status, body)) {
+          degradeAttempted = true;
+          sendFormat = false;
+          degradedReason = `模型服务不支持 response_format（HTTP ${res.status}），本次改为本地严格校验`;
+          attempt -= 1;
+          continue;
+        }
+        lastError = normalizeError(res.status, body, modelServiceLabel(config));
         // 4xx 不重试，直接返回
-        if (res.status < 500) return { success: false, error: lastError };
+        if (res.status < 500) {
+          return {
+            success: false,
+            error: lastError,
+            structured_output: options.response_format
+              ? sendFormat
+                ? "backend_enforced"
+                : "local_validation"
+              : "not_requested",
+            degraded_reason: degradedReason,
+          };
+        }
         continue;
       }
 
@@ -474,6 +586,12 @@ async function localChatCompletion(
           usage: parsed.usage,
           latency_ms,
         },
+        structured_output: options.response_format
+          ? sendFormat
+            ? "backend_enforced"
+            : "local_validation"
+          : "not_requested",
+        degraded_reason: degradedReason,
       };
     } catch (e) {
       clearTimeout(timer);
@@ -496,6 +614,12 @@ async function localChatCompletion(
       message: "调用失败",
       type: "unknown",
     },
+    structured_output: options.response_format
+      ? sendFormat
+        ? "backend_enforced"
+        : "local_validation"
+      : "not_requested",
+    degraded_reason: degradedReason,
   };
 }
 
@@ -537,7 +661,7 @@ async function localChatCompletionStream(
       const body = await res.json().catch(() => ({}));
       return {
         success: false,
-        error: normalizeError(res.status, body, config.provider || "厂商"),
+        error: normalizeError(res.status, body, modelServiceLabel(config)),
       };
     }
 
@@ -623,6 +747,8 @@ function logUsage(
     teamId: options.teamId,
     agentId: options.agentId,
     runId: options.runId,
+    tenantId: options.tenantId,
+    instanceId: options.instanceId,
   });
 }
 
@@ -703,17 +829,7 @@ export async function chatCompletion(
   model: string,
   messages: ChatMessage[],
   options: ChatCompletionOptions = {},
-): Promise<{
-  success: boolean;
-  data?: {
-    id?: string;
-    model: string;
-    content: string;
-    usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
-    latency_ms: number;
-  };
-  error?: GatewayError;
-}> {
+): Promise<ChatCompletionResult> {
   const modelRef = model;
   const startTime = Date.now();
   const resolved = await resolveModelConfig(model);
@@ -722,11 +838,11 @@ export async function chatCompletion(
       success: false,
       errorType: resolved.error.type,
     }, false);
-    return { success: false, error: resolved.error };
+    return { success: false, error: resolved.error, structured_output: "not_requested" };
   }
   const config = resolved.config!;
 
-  // 直连分支：模型连接配置齐全时绕过网关
+  // 直连分支：模型连接配置齐全时直连厂商（当前默认且唯一的生产路径）
   if (shouldUseLocal(config)) {
     const r = await localChatCompletion(config, messages, options);
     logUsage(
@@ -744,17 +860,43 @@ export async function chatCompletion(
     return r;
   }
 
+  // auto / local 模式下不再静默回退到未配置的模型服务，直接给出可操作的配置错误
+  if (getLlmMode() !== "gateway") {
+    return {
+      success: false,
+      error: {
+        code: 503,
+        message: `模型 "${modelRef}" 不可直连：请在 models 表中启用该模型并补齐 api_base/api_key（或把 LLM_DEFAULT_MODEL 指向一条可用记录）`,
+        type: "model_not_found",
+      },
+      structured_output: "not_requested",
+    };
+  }
+
   const baseUrl = await getBaseUrl();
   const masterKey = getMasterKey();
 
   if (!baseUrl) {
-    return { success: false, error: { code: 500, message: "网关地址未配置", type: "network" } };
+    return {
+      success: false,
+      error: {
+        code: 503,
+        message:
+          "没有可用的模型服务：该模型未在 models 表中配置 api_base/api_key，且未配置兼容的模型服务地址（LITELLM_BASE_URL / app_settings.litellm_base_url）",
+        type: "network",
+      },
+      structured_output: "not_requested",
+    };
   }
   if (!masterKey) {
-    return { success: false, error: { code: 500, message: "网关 Master Key 未配置", type: "auth" } };
+    return {
+      success: false,
+      error: { code: 503, message: "兼容模型服务未配置访问密钥（LITELLM_MASTER_KEY）", type: "auth" },
+      structured_output: "not_requested",
+    };
   }
 
-  // 别名解析为网关注册的真实模型名（别名本身不能直接发给网关）
+  // 别名解析为模型服务注册的真实模型名（别名本身不能直接发给模型服务）
   model = config.modelName || model;
 
   const timeout = options.timeout || DEFAULT_READ_TIMEOUT;
@@ -775,6 +917,7 @@ export async function chatCompletion(
         max_tokens: options.max_tokens,
         top_p: options.top_p,
         stream: false,
+        ...(options.response_format ? { response_format: options.response_format } : {}),
       }),
       signal: controller.signal,
     });
@@ -788,7 +931,7 @@ export async function chatCompletion(
         latencyMs: latency_ms,
         errorType: nonJsonErr.type,
       }, false);
-      return { success: false, error: nonJsonErr };
+      return { success: false, error: nonJsonErr, structured_output: "not_requested" };
     }
     const data = await res.json();
 
@@ -799,7 +942,11 @@ export async function chatCompletion(
         latencyMs: latency_ms,
         errorType: err.type,
       }, false);
-      return { success: false, error: err };
+      return {
+        success: false,
+        error: err,
+        structured_output: options.response_format ? "backend_enforced" : "not_requested",
+      };
     }
 
     const content = data.choices?.[0]?.message?.content || "";
@@ -818,6 +965,7 @@ export async function chatCompletion(
         usage,
         latency_ms,
       },
+      structured_output: options.response_format ? "backend_enforced" : "not_requested",
     };
   } catch (e: any) {
     clearTimeout(timer);
@@ -890,13 +1038,13 @@ export async function chatCompletionStream(
   const masterKey = getMasterKey();
 
   if (!baseUrl) {
-    return { success: false, error: { code: 500, message: "网关地址未配置", type: "network" } };
+    return { success: false, error: { code: 500, message: "模型服务地址未配置", type: "network" } };
   }
   if (!masterKey) {
-    return { success: false, error: { code: 500, message: "网关 Master Key 未配置", type: "auth" } };
+    return { success: false, error: { code: 500, message: "模型服务 Master Key 未配置", type: "auth" } };
   }
 
-  // 别名解析为网关注册的真实模型名（别名本身不能直接发给网关）
+  // 别名解析为模型服务注册的真实模型名（别名本身不能直接发给模型服务）
   model = config.modelName || model;
 
   const timeout = options.timeout || DEFAULT_READ_TIMEOUT;
@@ -940,7 +1088,7 @@ export async function chatCompletionStream(
         latencyMs: Date.now() - startTime,
         errorType: "empty_stream",
       }, true);
-      return { success: false, error: { code: 500, message: "网关返回空流", type: "unknown" } };
+      return { success: false, error: { code: 500, message: "模型服务返回空流", type: "unknown" } };
     }
 
     return {

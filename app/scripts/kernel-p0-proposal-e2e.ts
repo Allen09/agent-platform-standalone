@@ -303,8 +303,19 @@ async function main(): Promise<void> {
       params: nl.params,
       status: nl.status,
     });
+    // 校验口径：模型可以选场景声明的任意工具（读/写），不限定为某一个
+    const { SCENARIO_PACKS } = await import('@/scenarios/generated');
+    const declaredTools = new Set(
+      (SCENARIO_PACKS.find((pack) => pack.manifest.key === scenarioKey)?.manifest.tools ?? []).map(
+        (tool) => tool.name,
+      ),
+    );
     check('自然语言提议已落库', nl.status === 'draft' && typeof nl.id === 'string', nl);
-    check('抽取出的工具在场景声明内', ['expense.draft_voucher', null].includes(nl.tool as string | null), nl);
+    check(
+      '抽取出的工具在场景声明内',
+      nl.tool === null || declaredTools.has(String(nl.tool)),
+      { tool: nl.tool, declared: [...declaredTools] },
+    );
   } else {
     evidence('HTTP 抽取未成功（网关未配置）', extracted.json);
     check('抽取失败必须是明确错误码', extracted.status === 422 || extracted.status === 502, extracted.json);

@@ -48,6 +48,7 @@ function buildBody(
   if (req.temperature !== undefined) body.temperature = req.temperature;
   if (req.max_tokens !== undefined) body.max_tokens = req.max_tokens;
   if (req.top_p !== undefined) body.top_p = req.top_p;
+  if (req.response_format) body.response_format = req.response_format;
   return body;
 }
 

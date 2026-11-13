@@ -25,6 +25,8 @@ import {
 import { KernelError, toErrorResponse } from './errors';
 import { resolveFlow, validateFlowComposition } from './flow';
 import { arbitratePolicy, createPolicyApi, previewPolicy, validateManifestPolicyBindings, validatePolicyCondition } from './policy';
+import { evaluateRuleState } from './policy/conditions';
+import { policyDigestOf, validateProposalShape } from './proposal';
 import { createSandboxApi } from './sandbox';
 import { createToolsApi, retryDelayMs } from './tools';
 import { satisfiesKernelApi, sha256, stableStringify } from './util';
@@ -642,14 +644,58 @@ test('三态仲裁：无命中放行 / 软拦截转人工 / 硬命中拒绝', as
   assert.match(reject.constraintNote ?? '', /硬上限/);
 });
 
-test('applies_when 未命中时策略不适用，直接放行', async () => {
+test('applies_when 明确不满足时策略不适用；字段缺失时按 fail-closed 处理', async () => {
   const scoped = {
     ...guardPolicy,
-    applies_when: { field: 'target', op: 'exists' as const },
+    applies_when: { field: 'currency', op: 'eq' as const, value: 'USD' },
   };
-  const notApplicable = await arbitratePolicy(scoped, { currency: 'USD' });
+  const notApplicable = await arbitratePolicy(scoped, { currency: 'CNY' });
   assert.equal(notApplicable.decision, 'allow');
   assert.equal(notApplicable.applicable, false);
+
+  const missing = await arbitratePolicy(scoped, { target: 50 });
+  assert.equal(missing.decision, 'reject');
+  assert.equal(missing.applicable, true);
+  assert.match(missing.constraintNote ?? '', /适用条件字段缺失/);
+});
+
+test('模型输出结构校验：字段/类型/必填/枚举外拒绝，合法对象通过', () => {
+  const valid = {
+    intent: '提交报销',
+    tool: 'expense.draft_voucher',
+    params: { amount_cents: 1 },
+    reasoning: '用户明确要求',
+    confidence: 0.9,
+  };
+  assert.deepEqual(validateProposalShape(valid), []);
+  assert.ok(validateProposalShape({ ...valid, params: [] }).some((item) => item.includes('params')));
+  assert.ok(validateProposalShape({ ...valid, confidence: 2 }).some((item) => item.includes('confidence')));
+  assert.ok(validateProposalShape({ ...valid, extra: 1 }).some((item) => item.includes('不允许的字段')));
+  const { reasoning: _drop, ...missing } = valid;
+  assert.ok(validateProposalShape(missing).some((item) => item.includes('reasoning')));
+});
+
+test('策略摘要对正文变化敏感，对同一正文稳定', () => {
+  const base = {
+    key: 'demo.gate',
+    version: 1,
+    default: 'reject' as const,
+    rules: [{ field: 'amount', op: 'gt' as const, value: 0 }],
+  };
+  assert.equal(policyDigestOf(base), policyDigestOf({ ...base }));
+  assert.notEqual(
+    policyDigestOf(base),
+    policyDigestOf({ ...base, rules: [{ field: 'amount', op: 'gt' as const, value: 1 }] }),
+  );
+});
+
+test('规则三态：缺字段为 missing，absent 与 guard 语义一致', () => {
+  assert.equal(evaluateRuleState({ field: 'amount', op: 'eq', value: 1 }, {}), 'missing');
+  assert.equal(evaluateRuleState({ field: 'amount', op: 'exists' }, {}), 'missing');
+  assert.equal(evaluateRuleState({ field: 'amount', op: 'absent' }, {}), 'pass');
+  assert.equal(evaluateRuleState({ field: 'amount', op: 'absent' }, { amount: 1 }), 'violation');
+  assert.equal(evaluateRuleState({ field: 'amount', op: 'exists' }, { amount: 1 }), 'pass');
+  assert.equal(evaluateRuleState({ field: 'amount', op: 'gt', value: 10 }, { amount: 'x' }), 'violation');
 });
 
 test('previewPolicy 同时给出三态仲裁与逐条规则明细', async () => {

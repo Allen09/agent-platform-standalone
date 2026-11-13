@@ -16,6 +16,7 @@ import type {
 } from '../contracts';
 import { KernelError } from '../errors';
 import { arbitratePolicy } from '../policy';
+import { validateValueAgainstSchema } from '../scenario/input-contract';
 import { acquireToolQps } from '../concurrency';
 import { newId, sha256, stableStringify } from '../util';
 import { queryDb } from '@/lib/db';
@@ -53,77 +54,6 @@ function normalizeOutput(value: unknown): { value: unknown; json: string } {
   } catch {
     throw new KernelError('TOOL_OUTPUT_INVALID', '工具返回值无法归一化为 JSON');
   }
-}
-
-function typeMatches(value: unknown, type: string): boolean {
-  switch (type) {
-    case 'null':
-      return value === null;
-    case 'array':
-      return Array.isArray(value);
-    case 'object':
-      return value !== null && typeof value === 'object' && !Array.isArray(value);
-    case 'integer':
-      return typeof value === 'number' && Number.isInteger(value);
-    case 'number':
-      return typeof value === 'number' && Number.isFinite(value);
-    case 'string':
-      return typeof value === 'string';
-    case 'boolean':
-      return typeof value === 'boolean';
-    default:
-      return true;
-  }
-}
-
-/**
- * 最小结构校验：类型 / 必填 / 枚举 / 未知字段。
- * 返回错误描述（含字段路径），通过返回 null。
- */
-function validateSchema(
-  value: unknown,
-  schema: ToolValueSchema,
-  path: string,
-): string | null {
-  if (schema.type) {
-    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-    if (!types.some((type) => typeMatches(value, type))) {
-      return `${path} 期望 ${types.join('|')}，实际 ${value === null ? 'null' : typeof value}`;
-    }
-  }
-
-  if (schema.enum && !schema.enum.some((item) => stableStringify(item) === stableStringify(value))) {
-    return `${path} 不在枚举范围内`;
-  }
-
-  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>;
-    for (const key of schema.required ?? []) {
-      if (!(key in record) || record[key] === undefined) {
-        return `${path}.${key} 缺失（必填）`;
-      }
-    }
-    const properties = schema.properties ?? {};
-    if (schema.additionalProperties === false) {
-      for (const key of Object.keys(record)) {
-        if (!(key in properties)) return `${path}.${key} 未在 schema 中声明`;
-      }
-    }
-    for (const [key, child] of Object.entries(properties)) {
-      if (!(key in record) || record[key] === undefined) continue;
-      const message = validateSchema(record[key], child, `${path}.${key}`);
-      if (message) return message;
-    }
-  }
-
-  if (Array.isArray(value) && schema.items) {
-    for (let i = 0; i < value.length; i += 1) {
-      const message = validateSchema(value[i], schema.items, `${path}[${i}]`);
-      if (message) return message;
-    }
-  }
-
-  return null;
 }
 
 function resolveMode(tool: ManifestTool, actionModes: Map<string, 'read' | 'write'>) {
@@ -836,7 +766,7 @@ export function createToolsApi(input: {
       });
     }
     if (descriptor.inputSchema) {
-      const schemaError = validateSchema(toolArgs, descriptor.inputSchema, '$');
+      const schemaError = validateValueAgainstSchema(toolArgs, descriptor.inputSchema, '$');
       if (schemaError) {
         throw new KernelError('TOOL_INPUT_INVALID', schemaError, {
           details: { scenarioKey, tool: name },
@@ -1085,7 +1015,7 @@ export function createToolsApi(input: {
       );
     }
     if (descriptor.inputSchema) {
-      const schemaError = validateSchema(toolArgs, descriptor.inputSchema, '$');
+      const schemaError = validateValueAgainstSchema(toolArgs, descriptor.inputSchema, '$');
       if (schemaError) {
         return fail(descriptor, 'TOOL_INPUT_INVALID', schemaError, elapsed());
       }
@@ -1283,7 +1213,7 @@ export function createToolsApi(input: {
       );
     }
     if (descriptor.outputSchema) {
-      const schemaError = validateSchema(normalized.value, descriptor.outputSchema, '$');
+      const schemaError = validateValueAgainstSchema(normalized.value, descriptor.outputSchema, '$');
       if (schemaError) {
         await auditSafe({
           category: 'error',

@@ -1,4 +1,5 @@
 import { queryDb, apiError, apiSuccess, fixNumericFields } from '@/lib/db';
+import { getCurrentUser, requireRole } from '@/lib/auth';
 import type { VirtualKey } from '@/lib/types';
 
 const VK_NUMERIC_FIELDS = ['monthly_budget', 'used_budget', 'call_count'];
@@ -58,8 +59,12 @@ export async function GET(request: Request) {
   }
 }
 
-// POST /api/v1/virtual-keys - 新增虚拟密钥
+// POST /api/v1/virtual-keys - 新增虚拟密钥（全局配置，仅管理员）
 export async function POST(request: Request) {
+  const user = await getCurrentUser(request);
+  if (!user) return apiError('未登录', 401, 401);
+  const denied = requireRole(user, 'admin');
+  if (denied) return denied;
   try {
     const body = await request.json();
 
