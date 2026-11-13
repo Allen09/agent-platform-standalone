@@ -7,7 +7,7 @@ const nextConfig: NextConfig = {
   // 固定文件追踪根目录为项目根，避免在多挂载点/monorepo 环境下 standalone 产物被嵌套到绝对路径
   outputFileTracingRoot: __dirname,
   // 告诉 Next.js 把这些 Node-only 包视为外部依赖（避免 webpack 在客户端 bundle 里尝试解析 fs/net 等原生模块）
-  serverExternalPackages: ['pg', 'pg-connection-string', 'pgpass', 'bcryptjs'],
+  serverExternalPackages: ['pg', 'pg-connection-string', 'pgpass', 'bcryptjs', 'unpdf', 'mammoth', 'exceljs', '@grpc/grpc-js', '@grpc/proto-loader', 'protobufjs'],
   webpack: (config, { dev, isServer }) => {
     if (dev && config.cache && config.cache.type === 'filesystem') {
       config.cache.cacheDirectory = path.resolve(
@@ -24,11 +24,17 @@ const nextConfig: NextConfig = {
       net: false,
       tls: false,
       dns: false,
+      http: false,
+      https: false,
+      http2: false,
+      zlib: false,
       crypto: false,
       stream: false,
       util: false,
       url: false,
       os: false,
+      'fs/promises': false,
+      child_process: false,
       buffer: false,
       string_decoder: false,
       'pg-connection-string': false,

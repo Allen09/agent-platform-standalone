@@ -19,6 +19,8 @@ if (!existsSync(serverJs)) {
 const copies = [
   { from: resolve(root, '.next/static'), to: resolve(standaloneDir, '.next/static'), name: 'static' },
   { from: resolve(root, 'public'), to: resolve(standaloneDir, 'public'), name: 'public' },
+  // gRPC 适配器运行时用 protoLoader 读文件，必须随产物一起分发（代码里按 <cwd>/proto 查找）
+  { from: resolve(root, 'src/lib/runtime/proto'), to: resolve(standaloneDir, 'proto'), name: 'grpc-proto' },
 ];
 
 for (const { from, to, name } of copies) {

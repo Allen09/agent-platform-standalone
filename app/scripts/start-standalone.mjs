@@ -67,6 +67,8 @@ const port = process.env.PORT || '3000';
 process.env.HOSTNAME = hostname;
 process.env.PORT = port;
 process.env.NODE_ENV = process.env.NODE_ENV || 'production';
+// 上传文件落盘根目录：默认项目根 var/files，避免落在 .next/standalone 被下次构建覆盖
+process.env.FILE_STORAGE_DIR = process.env.FILE_STORAGE_DIR || resolve(root, 'var', 'files');
 
 console.log(`[start] Starting production service: http://${hostname === '0.0.0.0' ? 'localhost' : hostname}:${port}`);
 console.log(`[start] DATABASE_URL configured; LITELLM_BASE_URL=${process.env.LITELLM_BASE_URL || '(not set, will use the app_settings table)'}`);
