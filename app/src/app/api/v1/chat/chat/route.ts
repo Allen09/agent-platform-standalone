@@ -1,5 +1,7 @@
 import { queryDb } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
+import { extractProposal } from '@/kernel/proposal';
+import { ensureKernelBooted } from '@/scenarios/bootstrap';
 import { chatCompletionStream, type ChatMessage as GatewayChatMessage } from '@/lib/litellm';
 
 export const runtime = 'nodejs';
@@ -24,6 +26,9 @@ export async function POST(request: Request) {
     const body = await request.json();
     sessionId = body.session_id;
     userMessage = body.message || '';
+    const proposalScenarioKey =
+      typeof body.proposal_scenario_key === 'string' ? body.proposal_scenario_key.trim() : '';
+    const proposalAutoArbitrate = body.proposal_auto_arbitrate !== false;
 
     if (!sessionId) {
       return new Response(
@@ -160,6 +165,37 @@ export async function POST(request: Request) {
                 // 原样透传
                 controller.enqueue(encoder.encode(`data: ${dataStr}\n\n`));
               }
+            }
+          }
+
+          // 提议通道：请求带 proposal_scenario_key 时，把用户消息转成结构化提议并落库
+          if (proposalScenarioKey && currentUser && currentUser.role !== 'viewer') {
+            try {
+              await ensureKernelBooted();
+              const proposal = await extractProposal({
+                actor: {
+                  id: currentUser.id,
+                  role: currentUser.role as 'admin' | 'member' | 'viewer',
+                  teamId: currentUser.team_id,
+                  tenantId: currentUser.tenant_id,
+                  email: currentUser.email,
+                },
+                scenarioKey: proposalScenarioKey,
+                message: userMessage,
+                model,
+                submit: proposalAutoArbitrate,
+              });
+              controller.enqueue(
+                encoder.encode(`event: proposal\ndata: ${JSON.stringify({ proposal })}\n\n`),
+              );
+            } catch (proposalErr) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: proposal_error\ndata: ${JSON.stringify({
+                    message: proposalErr instanceof Error ? proposalErr.message : String(proposalErr),
+                  })}\n\n`,
+                ),
+              );
             }
           }
 

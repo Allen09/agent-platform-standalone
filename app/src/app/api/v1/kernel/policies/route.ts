@@ -8,12 +8,16 @@ import {
   resolvePolicyWriteTarget,
 } from '@/kernel/policy/access';
 import {
+  getPolicyDefinition,
   listPolicyDefinitions,
   upsertPolicyDefinition,
   type PolicyScopeType,
   type PolicyStatus,
   type PolicyUpsertInput,
 } from '@/kernel/policy/registry';
+import { submitPolicyChange } from '@/kernel/policy/changes';
+import { findAdmittedPack, listAdmittedPacks } from '@/kernel/registry';
+import { ensureKernelBooted } from '@/scenarios/bootstrap';
 
 export const runtime = 'nodejs';
 
@@ -73,6 +77,19 @@ export async function GET(request: Request) {
   }
 
   try {
+    // 目录绑定关系用于「试跑选场景」：没有这一层，前端只能让业务人员手输场景 key。
+    // 启动准入是幂等的；失败不阻塞策略列表（绑定为空时前端仍可手动输入）。
+    await ensureKernelBooted().catch(() => undefined);
+    const bindings = listAdmittedPacks().flatMap((pack) => {
+      const admitted = findAdmittedPack(pack.key);
+      return (admitted?.manifest.policies ?? []).map((policy) => ({
+        scenario_key: pack.key,
+        scenario_version: pack.version,
+        policy_key: policy.key,
+        policy_version: policy.version,
+      }));
+    });
+
     const items = await listPolicyDefinitions({
       key: textParam(url, 'key'),
       // 租户管理员只看本租户作用域；平台级策略对租户不可见（最小暴露）
@@ -83,6 +100,7 @@ export async function GET(request: Request) {
     return apiSuccess({
       items,
       total: items.length,
+      bindings,
       visibility: scope.kind === 'platform' ? 'platform' : 'tenant',
       tenant_id: scope.kind === 'tenant' ? scope.tenantId : null,
     });
@@ -137,6 +155,44 @@ export async function POST(request: Request) {
 
   const audit = createAuditApi({ scenarioKey: 'policy.registry', tenantId });
   try {
+    // 编辑时允许省略 condition：undefined 表示「沿用库中当前条件」，
+    // 避免只想改阈值/规则的调用把已有条件树静默清空。
+    const existing = await getPolicyDefinition({
+      key: body.key,
+      version: body.version as number,
+      scopeType: target.scopeType as PolicyScopeType,
+      scopeKey: target.scopeKey,
+    });
+    const nextCondition =
+      body.condition === undefined ? existing?.condition ?? null : body.condition;
+
+    // 租户管理员修改「已存在」的策略时走变更单：提交 → 审批 → 生效（不直接落库）。
+    // 平台管理员保留直写通道（break-glass），但审计里标记 direct_platform。
+    if (scope.kind === 'tenant') {
+      if (existing) {
+        const change = await submitPolicyChange({
+          key: body.key,
+          version: body.version as number,
+          scopeType: target.scopeType as PolicyScopeType,
+          scopeKey: target.scopeKey,
+          tenantId,
+          actorId: actor.id,
+          snapshot: {
+            status: body.status as PolicyStatus | undefined,
+            defaultDecision: body.defaultDecision,
+            appliesWhen: body.appliesWhen ?? undefined,
+            condition: nextCondition,
+            safetyLevel: body.safetyLevel,
+            approverRole: body.approverRole ?? null,
+            description: body.description ?? undefined,
+            rules: body.rules ?? [],
+          },
+          reason: 'tenant-admin update via POST /policies',
+        });
+        return apiSuccess({ definition: null, change, requires_approval: true });
+      }
+    }
+
     const definition = await upsertPolicyDefinition(
       {
         key: body.key,
@@ -146,6 +202,7 @@ export async function POST(request: Request) {
         status: body.status as PolicyStatus | undefined,
         defaultDecision: body.defaultDecision,
         appliesWhen: body.appliesWhen ?? null,
+        condition: nextCondition,
         safetyLevel: body.safetyLevel,
         approverRole: body.approverRole ?? null,
         description: body.description ?? null,

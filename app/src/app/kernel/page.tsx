@@ -14,6 +14,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { AlertCircle, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react';
+import { ApprovalCardView, type ApprovalCardShape } from '@/components/kernel/approval-card';
 
 interface ApiEnvelope<T> {
   code: number;
@@ -32,6 +33,82 @@ interface InstanceRow {
   pending_approvals: number;
   created_at: string | null;
   closed_at: string | null;
+}
+
+interface InstanceDiagnostics {
+  failure: {
+    stage: string | null;
+    tool: string | null;
+    error_code: string | null;
+    reason: string | null;
+    occurred_at: string | null;
+    attempts: number | null;
+    action: string;
+    audit_seq: number;
+  } | null;
+  retry: {
+    tool_attempts: number | null;
+    job_attempts: number;
+    job_max_attempts: number;
+    next_retry_at: string | null;
+    queued_jobs: number;
+    dead_jobs: number;
+    failed_items: number;
+    jobs: Array<{
+      id: string;
+      kind: string;
+      status: string;
+      attempts: number;
+      max_attempts: number;
+      next_run_at: string | null;
+      last_error: string | null;
+      finished_at: string | null;
+    }>;
+  };
+  dead_letter: {
+    in_dlq: boolean;
+    jobs: Array<{
+      id: string;
+      kind: string;
+      attempts: number;
+      max_attempts: number;
+      last_error: string | null;
+    }>;
+    events: Array<{
+      id: string;
+      event_key: string;
+      attempts: number;
+      max_attempts: number;
+      last_error: string | null;
+    }>;
+  };
+  compensation: {
+    triggered: boolean;
+    completed: boolean;
+    failed: boolean;
+    reason: string | null;
+    steps: unknown[];
+  };
+  safe_revert: {
+    triggered: boolean;
+    target: string | null;
+    status: string | null;
+    failed_step_id: string | null;
+    reason: string | null;
+    started_at: string | null;
+    finished_at: string | null;
+    error: string | null;
+  };
+  timeline: Array<{
+    seq: number;
+    at: string | null;
+    category: string;
+    action: string;
+    result: string;
+    actor_id: string | null;
+    actor_role: string | null;
+    summary: string | null;
+  }>;
 }
 
 interface InstanceDetail {
@@ -74,6 +151,7 @@ interface InstanceDetail {
     created_at: string | null;
   }>;
   events: Array<{ id: string; seq: number; type: string; name: string; created_at: string | null }>;
+  diagnostics: InstanceDiagnostics;
 }
 
 interface PendingApproval {
@@ -86,6 +164,7 @@ interface PendingApproval {
   assignee_user_id: string | null;
   draft_version: number;
   deadline_at: string | null;
+  payload?: { card?: ApprovalCardShape } & Record<string, unknown>;
   instance: { state: string; outcome: string | null; payload: Record<string, unknown> };
 }
 
@@ -98,6 +177,8 @@ interface DeadEvent {
   max_attempts: number;
   last_error: string | null;
   result: Record<string, unknown> | null;
+  instance_id: string | null;
+  consumed_by_instance_id: string | null;
   created_at: string | null;
 }
 
@@ -181,6 +262,11 @@ export default function KernelConsolePage() {
   const [detail, setDetail] = useState<InstanceDetail | null>(null);
 
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+  const [approvalScenarioFilter, setApprovalScenarioFilter] = useState('');
+  /** 每张审批卡的修正值草稿（key = approval.id） */
+  const [revisedByApproval, setRevisedByApproval] = useState<
+    Record<string, Record<string, unknown>>
+  >({});
 
   const [deadEvents, setDeadEvents] = useState<DeadEvent[]>([]);
   const [failedJobs, setFailedJobs] = useState<FailedJob[]>([]);
@@ -211,11 +297,13 @@ export default function KernelConsolePage() {
   }, [page, stateFilter, scenarioFilter]);
 
   const loadApprovals = useCallback(async () => {
+    const params = new URLSearchParams({ page: '1', page_size: '50' });
+    if (approvalScenarioFilter.trim()) params.set('scenario_key', approvalScenarioFilter.trim());
     const data = await getJson<{ items: PendingApproval[] }>(
-      '/api/v1/kernel/approvals/pending?page=1&page_size=50',
+      `/api/v1/kernel/approvals/pending?${params.toString()}`,
     );
     setApprovals(data.items);
-  }, []);
+  }, [approvalScenarioFilter]);
 
   const loadDlq = useCallback(async () => {
     const [events, jobs] = await Promise.all([
@@ -262,16 +350,29 @@ export default function KernelConsolePage() {
     }
   };
 
-  const decide = async (approval: PendingApproval, decision: 'approved' | 'rejected') => {
+  const decide = async (
+    approval: PendingApproval,
+    decision: 'approved' | 'rejected',
+    revised?: Record<string, unknown>,
+  ) => {
     setError(null);
     setNotice(null);
     try {
-      await postJson(`/api/v1/workflows/runs/${approval.run_id}/approve`, {
-        node_id: approval.node_id,
+      await postJson(`/api/v1/kernel/approvals/${approval.id}/decide`, {
         decision,
         expected_version: approval.draft_version,
+        revised: revised ?? {},
       });
-      setNotice(`审批已提交：${decision === 'approved' ? '通过' : '拒绝'}（${approval.node_id}）`);
+      setNotice(
+        `审批已提交：${decision === 'approved' ? '通过' : '拒绝'}（${approval.node_id}）${
+          approval.payload?.card ? '，修正值已写回审批卡' : ''
+        }`,
+      );
+      setRevisedByApproval((current) => {
+        const next = { ...current };
+        delete next[approval.id];
+        return next;
+      });
       await loadApprovals();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -521,6 +622,159 @@ export default function KernelConsolePage() {
                   </div>
                 </div>
 
+                <div className="rounded-lg border">
+                  <div className="flex flex-wrap items-center gap-2 border-b bg-muted/40 px-3 py-2">
+                    <span className="text-sm font-medium">异常详情</span>
+                    {detail.diagnostics.failure ? (
+                      <Badge variant="destructive">失败</Badge>
+                    ) : (
+                      <Badge variant="secondary">无失败记录</Badge>
+                    )}
+                    {detail.diagnostics.dead_letter.in_dlq && <Badge>已进死信</Badge>}
+                    {detail.diagnostics.compensation.triggered && (
+                      <Badge variant="outline">补偿已触发</Badge>
+                    )}
+                    {detail.diagnostics.safe_revert.triggered && (
+                      <Badge variant="outline">安全回退已触发</Badge>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3 px-3 py-3">
+                    <div>
+                      <div className="text-xs text-muted-foreground">失败环节</div>
+                      <div className="text-xs">
+                        {detail.diagnostics.failure?.stage ?? '-'}
+                        {detail.diagnostics.failure?.tool
+                          ? `（工具 ${detail.diagnostics.failure.tool}）`
+                          : ''}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-muted-foreground">错误码</div>
+                      <div className="font-mono text-xs">
+                        {detail.diagnostics.failure?.error_code ?? '-'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-muted-foreground">发生时间</div>
+                      <div className="text-xs">{fmt(detail.diagnostics.failure?.occurred_at ?? null)}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-muted-foreground">重试次数</div>
+                      <div className="text-xs">
+                        {detail.diagnostics.retry.tool_attempts ??
+                          detail.diagnostics.retry.job_attempts}
+                        {detail.diagnostics.retry.job_max_attempts > 0
+                          ? ` / ${detail.diagnostics.retry.job_max_attempts}`
+                          : ''}
+                        {detail.diagnostics.retry.queued_jobs > 0
+                          ? `（排队 ${detail.diagnostics.retry.queued_jobs}）`
+                          : ''}
+                      </div>
+                    </div>
+                    <div className="col-span-2 md:col-span-4">
+                      <div className="text-xs text-muted-foreground">可读原因</div>
+                      <div className="text-xs whitespace-pre-wrap">
+                        {detail.diagnostics.failure?.reason ?? '-'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-muted-foreground">下次重试</div>
+                      <div className="text-xs">{fmt(detail.diagnostics.retry.next_retry_at)}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-muted-foreground">是否已进死信</div>
+                      <div className="text-xs">{detail.diagnostics.dead_letter.in_dlq ? '是' : '否'}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-muted-foreground">补偿</div>
+                      <div className="text-xs">
+                        {!detail.diagnostics.compensation.triggered
+                          ? '未触发'
+                          : detail.diagnostics.compensation.failed
+                            ? '已触发 · 失败'
+                            : detail.diagnostics.compensation.completed
+                              ? '已触发 · 完成'
+                              : '已触发 · 进行中'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-muted-foreground">安全回退</div>
+                      <div className="text-xs">
+                        {detail.diagnostics.safe_revert.triggered
+                          ? `${detail.diagnostics.safe_revert.target ?? '-'} · ${
+                              detail.diagnostics.safe_revert.status ?? '进行中'
+                            }`
+                          : '未触发'}
+                      </div>
+                    </div>
+                    {detail.diagnostics.retry.failed_items > 0 && (
+                      <div>
+                        <div className="text-xs text-muted-foreground">失败条目</div>
+                        <div className="text-xs">{detail.diagnostics.retry.failed_items}</div>
+                      </div>
+                    )}
+                    {detail.diagnostics.safe_revert.reason && (
+                      <div className="col-span-2 md:col-span-4">
+                        <div className="text-xs text-muted-foreground">安全回退原因</div>
+                        <div className="text-xs whitespace-pre-wrap">
+                          {detail.diagnostics.safe_revert.reason}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  {(detail.diagnostics.retry.jobs.length > 0 ||
+                    detail.diagnostics.dead_letter.events.length > 0) && (
+                    <div className="border-t px-3 py-2 space-y-1">
+                      {detail.diagnostics.retry.jobs.map((job) => (
+                        <div key={job.id} className="text-[11px] text-muted-foreground">
+                          任务 {job.kind} · {job.status} · 尝试 {job.attempts}/{job.max_attempts}
+                          {job.next_run_at ? ` · 下次 ${fmt(job.next_run_at)}` : ''}
+                          {job.last_error ? ` · ${job.last_error}` : ''}
+                        </div>
+                      ))}
+                      {detail.diagnostics.dead_letter.events.map((event) => (
+                        <div key={event.id} className="text-[11px] text-muted-foreground">
+                          死信事件 {event.event_key} · 尝试 {event.attempts}/{event.max_attempts}
+                          {event.last_error ? ` · ${event.last_error}` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="border-t px-3 py-2">
+                    <div className="text-xs text-muted-foreground mb-1">
+                      审计时间线（{detail.diagnostics.timeline.length} 条）
+                    </div>
+                    <ol className="max-h-56 overflow-auto space-y-1">
+                      {detail.diagnostics.timeline.map((row) => (
+                        <li key={`${row.seq}-${row.action}`} className="text-[11px] flex gap-2">
+                          <span className="font-mono text-muted-foreground shrink-0">
+                            #{row.seq}
+                          </span>
+                          <span className="text-muted-foreground shrink-0">{fmt(row.at)}</span>
+                          <span className="font-medium shrink-0">{row.action}</span>
+                          <span
+                            className={
+                              row.result === 'success'
+                                ? 'text-emerald-600'
+                                : row.result === 'denied'
+                                  ? 'text-amber-600'
+                                  : 'text-red-600'
+                            }
+                          >
+                            {row.result}
+                          </span>
+                          {row.summary && (
+                            <span className="text-muted-foreground truncate">{row.summary}</span>
+                          )}
+                        </li>
+                      ))}
+                      {detail.diagnostics.timeline.length === 0 && (
+                        <li className="text-[11px] text-muted-foreground">暂无审计事件</li>
+                      )}
+                    </ol>
+                  </div>
+                </div>
+
                 <div>
                   <div className="text-xs text-muted-foreground mb-1">输入</div>
                   <pre className="rounded bg-muted p-2 text-xs overflow-auto max-h-40">
@@ -609,63 +863,98 @@ export default function KernelConsolePage() {
 
       {tab === 'approvals' && (
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
             <CardTitle className="text-base">我的审批待办</CardTitle>
+            <div className="flex items-center gap-2">
+              <Input
+                className="h-8 w-56"
+                placeholder="按场景过滤，如 demo.approval"
+                value={approvalScenarioFilter}
+                onChange={(event) => setApprovalScenarioFilter(event.target.value)}
+              />
+              <Button size="sm" variant="outline" onClick={() => void loadApprovals()}>
+                <RefreshCw className="h-3.5 w-3.5 mr-1" />
+                刷新
+              </Button>
+            </div>
           </CardHeader>
           <CardContent>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>实例</TableHead>
-                  <TableHead>场景</TableHead>
-                  <TableHead>节点</TableHead>
-                  <TableHead>提示</TableHead>
-                  <TableHead>审批人</TableHead>
-                  <TableHead>截止</TableHead>
-                  <TableHead>操作</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {approvals.length === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={7} className="text-center text-muted-foreground py-6">
-                      暂无待办
-                    </TableCell>
-                  </TableRow>
-                )}
-                {approvals.map((row) => (
-                  <TableRow key={row.id}>
-                    <TableCell className="font-mono text-xs">{row.instance_id.slice(0, 14)}…</TableCell>
-                    <TableCell>{row.scenario_key}</TableCell>
-                    <TableCell className="text-xs">{row.node_id}</TableCell>
-                    <TableCell className="text-xs max-w-[280px] truncate">
-                      {row.prompt ?? '-'}
-                    </TableCell>
-                    <TableCell className="text-xs">{row.assignee_user_id ?? '-'}</TableCell>
-                    <TableCell className="text-xs">{fmt(row.deadline_at)}</TableCell>
-                    <TableCell>
-                      <div className="flex gap-2">
-                        <Button
-                          size="sm"
-                          disabled={!canWrite}
-                          onClick={() => void decide(row, 'approved')}
-                        >
-                          通过
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={!canWrite}
-                          onClick={() => void decide(row, 'rejected')}
-                        >
-                          拒绝
-                        </Button>
+            <div className="space-y-3">
+              {approvals.length === 0 && (
+                <div className="text-center text-muted-foreground py-6 text-sm">暂无待办</div>
+              )}
+              {approvals.map((row) => {
+                const card = row.payload?.card;
+                const revised =
+                  revisedByApproval[row.id] ?? card?.revised ?? card?.current ?? {};
+                return (
+                  <Card key={row.id} className="border">
+                    <CardContent className="p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 text-sm">
+                          <Badge variant="outline">{row.scenario_key}</Badge>
+                          <span className="font-mono text-xs">{row.instance_id.slice(0, 14)}…</span>
+                          <span className="text-xs text-muted-foreground">节点 {row.node_id}</span>
+                          {card ? (
+                            <Badge>审批卡 · 三列对比</Badge>
+                          ) : (
+                            <Badge variant="secondary">无卡审批 · 按提示处理</Badge>
+                          )}
+                        </div>
+                        <div className="flex gap-2">
+                          <Button
+                            size="sm"
+                            disabled={!canWrite}
+                            onClick={() =>
+                              void decide(row, 'approved', card ? revised : undefined)
+                            }
+                          >
+                            通过
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={!canWrite}
+                            onClick={() =>
+                              void decide(row, 'rejected', card ? revised : undefined)
+                            }
+                          >
+                            拒绝
+                          </Button>
+                        </div>
                       </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+                      {row.prompt && <p className="text-xs text-muted-foreground">{row.prompt}</p>}
+                      {card ? (
+                        <ApprovalCardView
+                          card={card}
+                          value={revised}
+                          disabled={!canWrite}
+                          onChange={(next) =>
+                            setRevisedByApproval((current) => ({ ...current, [row.id]: next }))
+                          }
+                        />
+                      ) : (
+                        <div className="rounded-md border border-dashed p-3 text-xs text-muted-foreground space-y-1">
+                          <div>该审批没有审批卡（人工节点），请按提示与实例数据人工判断。</div>
+                          <div>审批人：{row.assignee_user_id ?? '按角色规则'}</div>
+                          <details>
+                            <summary className="cursor-pointer">查看实例输入</summary>
+                            <pre className="mt-1 max-h-40 overflow-auto rounded bg-muted p-2 text-[11px]">
+                              {JSON.stringify(row.instance.payload ?? {}, null, 2)}
+                            </pre>
+                          </details>
+                        </div>
+                      )}
+                      {row.deadline_at && (
+                        <div className="text-[11px] text-muted-foreground">
+                          截止：{fmt(row.deadline_at)}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                );
+              })}
+            </div>
             {!canWrite && (
               <p className="text-xs text-muted-foreground mt-2">
                 当前角色为只读（viewer），只能查看待办，不能提交决策。
@@ -733,6 +1022,20 @@ export default function KernelConsolePage() {
                             <Trash2 className="h-3.5 w-3.5 mr-1" />
                             丢弃
                           </Button>
+                          {(row.instance_id ?? row.consumed_by_instance_id) && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                setTab('instances');
+                                void openDetail(
+                                  (row.instance_id ?? row.consumed_by_instance_id) as string,
+                                );
+                              }}
+                            >
+                              查看实例
+                            </Button>
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -757,12 +1060,13 @@ export default function KernelConsolePage() {
                     <TableHead>错误</TableHead>
                     <TableHead>实例</TableHead>
                     <TableHead>更新时间</TableHead>
+                    <TableHead>操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {failedJobs.length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={7} className="text-center text-muted-foreground py-6">
+                      <TableCell colSpan={8} className="text-center text-muted-foreground py-6">
                         没有失败任务
                       </TableCell>
                     </TableRow>
@@ -784,6 +1088,22 @@ export default function KernelConsolePage() {
                         {row.instance_id ? `${row.instance_id.slice(0, 12)}…` : '-'}
                       </TableCell>
                       <TableCell className="text-xs">{fmt(row.updated_at)}</TableCell>
+                      <TableCell>
+                        {row.instance_id ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              setTab('instances');
+                              void openDetail(row.instance_id as string);
+                            }}
+                          >
+                            查看实例
+                          </Button>
+                        ) : (
+                          '-'
+                        )}
+                      </TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

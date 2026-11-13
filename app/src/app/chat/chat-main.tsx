@@ -23,6 +23,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useChatStore } from './chat-store';
+import { IntentPanel } from './intent-panel';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
 
@@ -141,6 +142,9 @@ export function ChatMain() {
 
       {/* 输入区 */}
       <div className="border-t bg-background/95 backdrop-blur-sm">
+        <div className="max-w-3xl mx-auto px-4 pt-3">
+          <IntentPanel />
+        </div>
         <div className="max-w-3xl mx-auto p-4">
           <div className="relative">
             <Textarea

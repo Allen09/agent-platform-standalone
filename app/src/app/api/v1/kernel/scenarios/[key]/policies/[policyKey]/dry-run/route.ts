@@ -5,7 +5,9 @@ import {
   findAdmittedPack,
   loadPolicyFromDb,
   previewPolicy,
+  validatePolicyCondition,
   type PolicyDecision,
+  type PolicyDraft,
   type PolicyOperator,
   type PolicyRule,
   type ScenarioManifest,
@@ -33,6 +35,7 @@ interface DryRunBody {
   input?: unknown;
   version?: unknown;
   rules?: unknown;
+  condition?: unknown;
   default?: unknown;
   tenant_id?: unknown;
 }
@@ -129,7 +132,21 @@ export async function POST(
   const candidateRules = body.rules === undefined ? null : parseRules(body.rules);
   if (typeof candidateRules === 'string') return apiError(candidateRules);
 
-  if (!effectivePolicy && !candidateRules) return apiError(`场景未声明策略：${policyKey}`, 404, 404);
+  const candidateCondition =
+    body.condition === undefined
+      ? undefined
+      : validatePolicyCondition(body.condition);
+  if (candidateCondition && candidateCondition.length > 0) {
+    return apiError(
+      `条件不合法：${candidateCondition[0].path} ${candidateCondition[0].message}`,
+      400,
+      400,
+    );
+  }
+
+  if (!effectivePolicy && !candidateRules && body.condition === undefined) {
+    return apiError(`场景未声明策略：${policyKey}`, 404, 404);
+  }
 
   const requestedVersion = body.version === undefined ? null : Number(body.version);
   if (requestedVersion !== null && (!Number.isInteger(requestedVersion) || requestedVersion < 1)) {
@@ -161,9 +178,20 @@ export async function POST(
     key: policyKey,
     version: requestedVersion ?? effectivePolicy?.version ?? 1,
     rules: candidateRules ?? effectivePolicy?.rules ?? [],
+    condition:
+      body.condition === undefined
+        ? effectivePolicy?.condition
+        : (body.condition as PolicyDraft['condition']),
     default: (fallbackDefault as PolicyDecision | undefined) ?? effectivePolicy?.default,
   };
-  const preview = previewPolicy(draft, body.input as Record<string, unknown>);
+  const preview = await previewPolicy(draft, body.input as Record<string, unknown>, {
+    tenantId,
+    scenarioKey: key,
+    instanceId:
+      typeof (body.input as Record<string, unknown>).instance_id === 'string'
+        ? ((body.input as Record<string, unknown>).instance_id as string)
+        : null,
+  });
 
   await audit.append({
     category: 'decision',
@@ -201,7 +229,11 @@ export async function POST(
     hit_count: preview.hits.length,
     hits: preview.hits,
     rules: preview.rules,
+    /** 条件树逐节点求值结果（含未命中分支），以及聚合值的计算过程 */
+    condition_evaluation: preview.evaluation ?? null,
+    aggregates: preview.aggregates ?? [],
     input_digest: preview.inputDigest,
     candidate_rules: Boolean(candidateRules),
+    candidate_condition: body.condition !== undefined,
   });
 }

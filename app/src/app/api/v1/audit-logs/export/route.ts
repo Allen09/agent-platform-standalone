@@ -6,6 +6,8 @@ import {
 } from "@/lib/auth";
 import { ensureAuditSchema } from "@/lib/audit";
 import { queryDb, apiError } from "@/lib/db";
+import { maskResponse } from "@/kernel/masking";
+import { tenantOf } from "@/lib/kernel-console";
 
 export const runtime = "nodejs";
 
@@ -110,7 +112,14 @@ export async function GET(req: NextRequest) {
   ];
 
   const lines: string[] = [headers.join(",")];
-  for (const row of exportResult.rows as Record<string, unknown>[]) {
+  // 导出与查询共用同一脱敏通道：详情里命中规则字段一律掩码，并写 masking.applied 审计
+  const maskedRows = await maskResponse({
+    tenantId: tenantOf(user),
+    data: exportResult.rows as Record<string, unknown>[],
+    endpoint: "GET /api/v1/audit-logs/export",
+    actor: { id: user.id, role: user.role },
+  });
+  for (const row of maskedRows) {
     lines.push(headers.map((h) => csvEscape(row[h])).join(","));
   }
   const csv = "\uFEFF" + lines.join("\r\n"); // BOM 便于 Excel 识别 UTF-8

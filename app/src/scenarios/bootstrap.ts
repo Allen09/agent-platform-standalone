@@ -9,6 +9,8 @@ import {
   resetAdmittedPacksForTest,
   type ScenarioPack,
 } from '@/kernel';
+import { buildDeclarativePack } from '@/kernel/adapters/declarative';
+import { queryDb } from '@/lib/db';
 import { SCENARIO_PACKS, SCENARIO_VERSION_MANIFESTS } from './registry';
 import { importInlinePolicies } from '@/kernel/policy/registry';
 
@@ -94,6 +96,78 @@ async function preparePacks(pack: ScenarioPack): Promise<PreparedPack[]> {
 }
 
 /**
+ * 加载声明式场景版本（模板生成、无代码包）。
+ *
+ * 与代码包共用同一套版本事实与准入：
+ *   - 只加载 approved + enabled 的版本（灰度需要新旧两个版本同时在线）；
+ *   - 校验和与库里记录不一致 → 拒绝加载；
+ *   - 走同一个 admitScenario，失败原因写 kernel_scenario_registry；
+ *   - 有同名代码包时跳过，避免两种载体同时声明同一场景。
+ */
+async function loadDeclarativePacks(): Promise<{
+  loaded: number;
+  errors: Array<{ key: string; error: Error }>;
+}> {
+  const result: { loaded: number; errors: Array<{ key: string; error: Error }> } = {
+    loaded: 0,
+    errors: [],
+  };
+  const { rows } = await queryDb<{
+    scenario_key: string;
+    version: string;
+    checksum: string;
+    manifest: ScenarioPack['manifest'];
+    is_current: boolean;
+  }>(
+    `SELECT scenario_key, version, checksum, manifest, is_current
+       FROM kernel_scenario_versions
+      WHERE status = 'approved' AND enabled = TRUE
+        AND manifest->>'declarative' = 'true'
+      ORDER BY scenario_key ASC, created_at ASC`,
+  );
+  for (const row of rows) {
+    if (SCENARIO_PACKS.some((pack) => pack.manifest.key === row.scenario_key)) {
+      continue;
+    }
+    if (manifestChecksum(row.manifest) !== row.checksum) {
+      console.warn(
+        `[kernel/bootstrap] 跳过声明式场景 ${row.scenario_key}@${row.version}：校验和不一致`,
+      );
+      continue;
+    }
+    try {
+      const pack = buildDeclarativePack(row.manifest);
+      const admission = await admitScenario(pack, { enforcePolicy: true });
+      try {
+        const migrated = await importInlinePolicies(row.manifest);
+        if (migrated.imported > 0) {
+          console.log(
+            `[kernel/bootstrap] 迁移声明式策略 ${row.scenario_key}@${row.version}: ${migrated.imported} 条`,
+          );
+        }
+      } catch (err) {
+        console.warn(
+          '[kernel/bootstrap] 声明式内联策略迁移失败:',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      registerAdmittedPack(pack, admission, { primary: row.is_current });
+      result.loaded += 1;
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      result.errors.push({ key: row.scenario_key, error });
+      await recordScenarioAdmissionError({
+        scenarioKey: row.scenario_key,
+        version: row.version,
+        manifest: row.manifest,
+        error: `${error.name}: ${error.message}`,
+      });
+    }
+  }
+  return result;
+}
+
+/**
  * 进程级场景准入（幂等）。
  *
  * 每次冷启动都重新走一遍：版本校验 → 租户开关不参与准入（准入是平台级）→
@@ -149,6 +223,19 @@ export async function ensureKernelBooted(): Promise<void> {
           manifest: pack.manifest,
           error: `${error.name}: ${error.message}`,
         });
+      }
+    }
+
+    // 声明式场景（模板生成、无代码包）与代码包共用版本事实与准入。
+    // 迁移尚未应用时表不存在，按「本轮没有声明式版本」处理，不影响代码包启动。
+    try {
+      const declarative = await loadDeclarativePacks();
+      loaded += declarative.loaded;
+      errors.push(...declarative.errors);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!/relation .* does not exist|不存在/.test(message)) {
+        console.warn('[kernel/bootstrap] 声明式场景加载失败:', message);
       }
     }
 
