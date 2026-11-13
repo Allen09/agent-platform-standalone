@@ -71,7 +71,7 @@ process.env.NODE_ENV = process.env.NODE_ENV || 'production';
 process.env.FILE_STORAGE_DIR = process.env.FILE_STORAGE_DIR || resolve(root, 'var', 'files');
 
 console.log(`[start] Starting production service: http://${hostname === '0.0.0.0' ? 'localhost' : hostname}:${port}`);
-console.log(`[start] DATABASE_URL configured; LITELLM_BASE_URL=${process.env.LITELLM_BASE_URL || '(not set, will use the app_settings table)'}`);
+console.log(`[start] DATABASE_URL configured; LLM_MODE=${process.env.LLM_MODE || '(default: auto / direct)'}; LLM_DEFAULT_MODEL=${process.env.LLM_DEFAULT_MODEL || '(auto: first enabled model)'}`);
 
 const child = spawn(process.execPath, [serverJs], {
   cwd: resolve(root, '.next/standalone'),

@@ -216,7 +216,7 @@ src/
 
 ### 7. 成本监控 / 报表 (Cost Monitor, admin)
 - **数据源**: 本地 `llm_usage_logs` 表（每次 LLM 调用由 `src/lib/llm/usage.ts` 落账），**不再依赖 LiteLLM 管理 API**
-- **执行模式** (`LLM_MODE`): `gateway`（经 LiteLLM 转发，仅兼容保留）/ `local`（按 models 表直连厂商）/ `auto`（默认，连接信息齐全时直连，否则回退网关）；直连支持 openai / custom / deepseek / qwen / moonshot / doubao / azure
+- **执行模式** (`LLM_MODE`): `local` / `auto`（默认，按 models 表直连模型服务，找不到可用模型直接报清晰错误）/ `gateway`（历史兼容，仅在旧部署显式设置时启用）；直连支持 openai / custom / deepseek / qwen / moonshot / doubao / azure。默认模型由 `LLM_DEFAULT_MODEL` 指定（须为 models 表中可用记录，留空自动取第一条）
 - **记账字段**: `model_name` / `model_alias` / `provider` / `source`(chat|workflow|agent_call|test|other) / `stream` / prompt+completion+reasoning+total token / `cost`(按 models 表单价) / `latency_ms` / `status` / `error_type` / user_id+team_id+agent_id+run_id
 - **接口**（均 admin-only，member/viewer→403，未登录→401）:
   | 方法 | 路径 | 说明 |
@@ -256,6 +256,23 @@ src/
 - **审计**: `team.create/update/delete/member_add/member_remove/run`、`agent.call`（引擎内按调用结果记录）、`blackboard.op`（仅记录 op/key/by_node/by_agent，value 不进审计避免泄露；敏感值由 sanitizeAuditDetail 统一脱敏、大对象截断）。
 - **前端**: 节点库新增「调用 Agent」「黑板」两类，配置面板支持 Agent 下拉（取 `/api/v1/agents`）、mapping JSON、共享黑板、错误策略/fallback 与黑板 action/key/value/default；`/teams` 页面重做：团队 CRUD、成员增删、coordinator 设置、发起运行、运行详情（成员 Agent 节点下钻 + 黑板轨迹表格）。
 - **Schema 迁移**: `engine.ts` ensureSchema 幂等新增 blackboard_ops 表、workflow_runs(team_id/root_run_id/run_kind)、workflow_node_runs(agent_id/agent_name/caller_node_run_id/agent_instance_id) 及索引；`ensureTeamsSchema`（@/lib/agents）幂等建 team_members + teams 新列。
+
+### 10. 多模态文件输入 (Files / Multimodal Input)
+
+- **存储模型**：二进制只落存储层（`src/lib/storage.ts`，`local` 磁盘 / `s3` 兼容对象存储），数据库 `public.file_objects` 只存元信息（id/owner/mime/size/sha256/storage_kind/storage_key/status/expires_at）。新上传写入目标由 `FILE_STORAGE_KIND` 决定；无该变量时，配置了 `S3_BUCKET` 自动走 s3，否则 local。存量文件按各自行内 `storage_kind` 读取。
+- **上传约束**：白名单 `png/jpeg/gif/webp/pdf/txt/md/csv/json/docx/xlsx`；魔数优先于声明类型；单文件默认 20MB（`MAX_UPLOAD_MB`）；所有者配额与平台总量（`FILE_QUOTA_MB_PER_OWNER` / `FILE_QUOTA_COUNT_PER_OWNER` / `FILE_QUOTA_TOTAL_MB`，0=不限）；默认保留 7 天（`FILE_TTL_DAYS`），`file-maintenance.ts` 定时清理过期文件并回收孤儿文件。
+- **接口**：
+  | 方法 | 路径 | 说明 |
+  |------|------|------|
+  | POST | `/api/v1/files` | multipart 上传（字段 `file`），返回文件引用 `{file_id, filename, mime, size_bytes, sha256}`（含配额/过期时间） |
+  | GET | `/api/v1/files` | 分页列表（page/page_size/status/scope/owner_type/keyword），返回 quota 与存储概览；admin 可用 `scope=all` |
+  | GET/DELETE | `/api/v1/files/:id` | 下载 / 删除文件（删除按行内 storage_kind） |
+  | POST | `/api/v1/files/purge` | admin 触发过期/孤儿清理（支持预演 dry_run） |
+- **两段式调用**：对外 `POST /api/v1/external/agents/:agentId/invoke` 先上传拿 `file_id`，再在 JSON body 里以 `{ file_id }` 或 `file_id` 引用；Start 节点声明为 `file` 类型的输入接受单个引用或引用数组（数组上限 `MAX_FILES_PER_RUN`，默认 5）。不支持把文件内容 base64 直接塞进 JSON。
+- **引擎注入**：`engine.ts` 不静态依赖 `node:fs` / PDF / 表格解析库，只消费注入的 `loadFileBytes`（多模态附件，图片转 data URL）与 `parseFile`（纯文本抽取）。能力实现放 `file-runtime.ts`，通过 `file-capability.ts` 的进程内注册表提供；node 路由进入处理前调用 `registerFileCapabilities()`。定时/自动触发链路由调度器在 tick 内访问内部预热路由 `/api/v1/internal/file-capabilities` 完成注册，保证冷启动后首轮定时任务也能解析文件（`PORT` 需与实际监听端口一致）。
+- **file_parse 节点**：`file_source` 支持表达式（`{{start_1.photo}}`）；一次可解析单个 / 数组 / JSON 数组 / 逗号分隔的多个文件（受 `MAX_FILES_PER_RUN` 约束）。支持 PDF（unpdf）、DOCX（mammoth）、XLSX（exceljs，逐 sheet 输出 `【Sheet: 名称】`、单元格制表符分隔）、纯文本。多文件按 `【文件名】\n内容` 拼接，总长度受 `maxChars`（默认 `FILE_PARSE_MAX_CHARS`=200000）约束并标记 `truncated`；单文件保持扁平输出（filename/mime/kind/pages），多文件输出 `files`/`file_count`。单个文件失败时错误包含文件名。
+- **审计**：`file.upload/file.download/file.delete/file.purge/file.parse`；`file.parse` 记录 workflow_id/run_id/node_id/file_ids/file_count/truncated/chars，detail 不含文件正文。
+- **前端**：`/files` 管理页（配额卡、列表/下载/删除、admin 存储概览与清理预演/立即清理）；工作流配置面板的附件与 `file_parse` 支持文件变量选择与批量提示。
 
 ## API 规范
 
@@ -325,6 +342,10 @@ interface PaginatedResponse<T> {
 | GET | `/api/v1/marketplace/items/:id` | 市场条目详情（登录即可） |
 | POST | `/api/v1/marketplace/items/:id/install` | 安装（member+） |
 | POST | `/api/v1/marketplace/items/:id/uninstall` | 卸载（安装者/admin） |
+| POST | `/api/v1/files` | 上传文件（multipart，返回 file_id 引用） |
+| GET | `/api/v1/files` | 文件列表（分页/状态/归属/关键词 + 配额与存储概览） |
+| GET/DELETE | `/api/v1/files/:id` | 下载 / 删除文件 |
+| POST | `/api/v1/files/purge` | 过期/孤儿文件清理（admin，支持预演） |
 
 ## 技能 / 工具 / 工作流模板市场 (Marketplace)
 
@@ -364,8 +385,8 @@ pnpm run build:standalone     # next build（output:standalone）+ 复制 static
 pnpm run start                # 启动 .next/standalone/server.js，默认 0.0.0.0:3000
 ```
 
-- 配置全部 env 化，复制 `.env.example` 为 `.env`：必需 `DATABASE_URL`（普通本地 PostgreSQL，`sslmode=disable`）、`AUTH_SECRET`（>=32 位，缺失/过短启动器直接中文报错退出）；`LLM_MODE`（`local` / `auto`，默认 `auto` 直连）、`PORT`、`HOSTNAME` 可选。运行期只用 pg 直连，不依赖 Supabase 专属能力。
-- `LITELLM_BASE_URL` / `LITELLM_MASTER_KEY` 已降级为**兼容项**：仅 `LLM_MODE=gateway`（或 auto 回退）时使用；自建直连模式下无需配置，也无需启动 LiteLLM 进程。
+- 配置全部 env 化，复制 `.env.example` 为 `.env`：必需 `DATABASE_URL`（普通本地 PostgreSQL，`sslmode=disable`）、`AUTH_SECRET`（>=32 位，缺失/过短启动器直接中文报错退出）；`LLM_MODE`（`local` / `auto`，默认 `auto` 直连）、`LLM_DEFAULT_MODEL`（默认模型，须为 models 表中可用记录）、`PORT`、`HOSTNAME` 可选。运行期只用 pg 直连，不依赖 Supabase 专属能力。
+- `LITELLM_BASE_URL` / `LITELLM_MASTER_KEY` 已降级为**兼容项**：仅 `LLM_MODE=gateway` 时使用；直连是默认且唯一的生产路径，无需配置，也无需启动 LiteLLM 进程。
 - 成本记账表 `llm_usage_logs` 由 `migrations/002_llm_usage_logs.sql` 创建（`pnpm run db:init` 幂等执行）。
 - 建表：`pnpm run db:init` 建基础表；users/teams/audit/agents/marketplace/工作流扩展列等由应用 `ensureSchema()` 在首次启动/登录时幂等补齐。
 - 播种：仅自动播种管理员 `admin@platform.local / Admin@2026` 与默认团队 `t-default`（`ensureAuthSchema()`，首次登录触发）、`app_settings` 默认行（惰性）；models/model_aliases/wf-default 不自动播种，需界面新增或外部灌 SQL。
@@ -385,5 +406,5 @@ pnpm run start                # 启动 .next/standalone/server.js，默认 0.0.0
 
 1. **Hydration 安全**: 所有客户端组件使用 `'use client'` 指令
 2. **流式输出**: 对话模块采用模拟流式输出，真实接入后可替换为 SSE
-3. **桩实现**: FastMCP/LangGraph 等第三方集成仍为可运行的桩实现，保留接口契约；LLM 已支持直连真实厂商（`src/lib/llm/provider/*`），LiteLLM 网关仅作兼容回退
+3. **桩实现**: FastMCP/LangGraph 等第三方集成仍为可运行的桩实现，保留接口契约；LLM 直连真实厂商（`src/lib/llm/provider/*`）是默认且唯一的生产路径，LiteLLM 网关仅作历史兼容保留
 4. **类型安全**: 前后端共享类型定义，API 响应有明确类型
