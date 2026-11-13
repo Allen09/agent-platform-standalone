@@ -18,6 +18,9 @@ import {
   Rocket,
   Store,
   LogOut,
+  ShieldCheck,
+  SlidersHorizontal,
+  Boxes,
 } from 'lucide-react';
 import {
   Sidebar,
@@ -62,6 +65,9 @@ const navItems: Array<{ title: string; items: NavItem[] }> = [
   {
     title: '权限管理',
     items: [
+      { label: '治理内核', href: '/kernel', icon: ShieldCheck },
+      { label: '策略管理', href: '/kernel/policies', icon: SlidersHorizontal },
+      { label: '场景工坊', href: '/kernel/scenario-factory', icon: Boxes },
       { label: '用户管理', href: '/users', icon: Users },
       { label: '团队管理', href: '/teams', icon: Building2 },
       { label: '审计日志', href: '/audit', icon: ScrollText },
