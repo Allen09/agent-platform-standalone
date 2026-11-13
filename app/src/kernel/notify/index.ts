@@ -1,5 +1,6 @@
 import { queryDb } from '@/lib/db';
 import { KernelError } from '../errors';
+import { getAlertThresholds } from '../alerts/defaults';
 import { newId } from '../util';
 
 /**
@@ -21,6 +22,16 @@ export const NOTIFICATION_EVENTS = [
   'scenario.version_rolled_back',
   'jobs.dead_letter_backlog',
   'compensation.manual_required',
+  'policy.change_requested',
+  'policy.change_approved',
+  'policy.change_rejected',
+  'policy.rollout_updated',
+  'alert.triggered',
+  'alert.resolved',
+  'safe_revert.completed',
+  'safe_revert.failed',
+  'approval.timeout',
+  'jobs.dead_letter',
 ] as const;
 
 export type NotificationEventKey = (typeof NOTIFICATION_EVENTS)[number];
@@ -71,7 +82,9 @@ const DELIVERY_COLUMNS = `id, tenant_id, channel, channel_id, event_key, title, 
   delivered_at, created_at, updated_at`;
 
 const SEND_TIMEOUT_MS = 3_000;
-const DEAD_LETTER_THRESHOLD = Math.max(
+
+/** 死信阈值的兜底值（实际取值按租户配置，见 kernel/alerts）；保留 env 兼容 */
+const DEAD_LETTER_FALLBACK = Math.max(
   1,
   Number(process.env.KERNEL_NOTIFY_DEADLETTER_THRESHOLD ?? 3),
 );
@@ -87,6 +100,8 @@ export interface NotifyEventInput {
   instanceId?: string | null;
   /** 站内通知收件人；为空则只走外发渠道 */
   userId?: string | null;
+  /** 额外站内收件人（同一事件多渠道只入队一次） */
+  userIds?: string[];
 }
 
 export interface NotifyEventResult {
@@ -102,7 +117,10 @@ export interface NotifyEventResult {
  */
 export async function notifyEvent(input: NotifyEventInput): Promise<NotifyEventResult> {
   let notificationId: string | null = null;
-  if (input.userId) {
+  const recipients = Array.from(
+    new Set([...(input.userId ? [input.userId] : []), ...(input.userIds ?? [])]),
+  );
+  for (const userId of recipients) {
     const { rows } = await queryDb<{ id: string }>(
       `INSERT INTO kernel_notifications
          (id, tenant_id, user_id, kind, title, body, resource_type, resource_id, instance_id)
@@ -111,7 +129,7 @@ export async function notifyEvent(input: NotifyEventInput): Promise<NotifyEventR
       [
         newId('knt'),
         input.tenantId,
-        input.userId,
+        userId,
         input.eventKey,
         input.title,
         input.body ?? null,
@@ -120,7 +138,7 @@ export async function notifyEvent(input: NotifyEventInput): Promise<NotifyEventR
         input.instanceId ?? null,
       ],
     );
-    notificationId = rows[0]?.id ?? null;
+    notificationId = notificationId ?? rows[0]?.id ?? null;
   }
 
   const { rows: channels } = await queryDb<NotificationChannelRow>(
@@ -409,7 +427,10 @@ export async function scanDeadLetterBacklog(tenantId: string): Promise<{ dead: n
     [tenantId],
   );
   const dead = Number(rows[0]?.n ?? 0);
-  if (dead < DEAD_LETTER_THRESHOLD) return { dead, notified: false };
+  // 阈值以租户配置为准（缺省回退到内核默认值），避免「代码里散落多个阈值」
+  const config = await getAlertThresholds(tenantId).catch(() => null);
+  const threshold = config?.dead_letter_backlog.threshold ?? DEAD_LETTER_FALLBACK;
+  if (dead < threshold) return { dead, notified: false };
 
   const recent = await queryDb<{ id: string }>(
     `SELECT id FROM kernel_notification_deliveries
@@ -424,8 +445,8 @@ export async function scanDeadLetterBacklog(tenantId: string): Promise<{ dead: n
     tenantId,
     eventKey: 'jobs.dead_letter_backlog',
     title: `死信任务积压：${dead} 条`,
-    body: `租户 ${tenantId} 的 dead 状态任务达到 ${dead} 条（阈值 ${DEAD_LETTER_THRESHOLD}）`,
-    payload: { dead_count: dead, threshold: DEAD_LETTER_THRESHOLD },
+    body: `租户 ${tenantId} 的 dead 状态任务达到 ${dead} 条（阈值 ${threshold}）`,
+    payload: { dead_count: dead, threshold, threshold_source: config?.dead_letter_backlog.source ?? 'fallback' },
     resourceType: 'kernel_jobs',
     resourceId: tenantId,
   });

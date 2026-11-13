@@ -1,6 +1,7 @@
 import { queryDb } from '@/lib/db';
 import type { JobApi, JobRecord } from '../contracts';
 import { newId } from '../util';
+import { deliverDeclaredNotification, loadNotifyDeclarationFromDb } from '../notify/declared';
 import { scanDeadLetterBacklog } from '../notify';
 
 interface JobRow {
@@ -112,7 +113,7 @@ export function createJobsApi(tenantId: string): JobApi {
     },
 
     async fail(id, error) {
-      const { rows } = await queryDb<{ status: string }>(
+      const { rows } = await queryDb<{ status: string; instance_id: string | null; kind: string }>(
         `UPDATE kernel_jobs
          SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
              last_error = $2,
@@ -122,11 +123,36 @@ export function createJobsApi(tenantId: string): JobApi {
              locked_until = NULL,
              updated_at = NOW()
          WHERE id = $1 AND tenant_id = $3
-         RETURNING status`,
+         RETURNING status, instance_id, kind`,
         [id, error.slice(0, 1000), tenantId],
       );
-      // 触发点：死信积压（同一租户 10 分钟内只提醒一次）
       if (rows[0]?.status === 'dead') {
+        const job = rows[0];
+        // 死信按场景 manifest 的异常回退通知声明投递；无实例上下文时走租户默认管理员
+        let scenarioKey: string | null = null;
+        if (job.instance_id) {
+          const instance = await queryDb<{ scenario_key: string }>(
+            `SELECT scenario_key FROM kernel_instances WHERE id = $1 AND tenant_id = $2`,
+            [job.instance_id, tenantId],
+          );
+          scenarioKey = instance.rows[0]?.scenario_key ?? null;
+        }
+        const declaration = scenarioKey
+          ? await loadNotifyDeclarationFromDb(scenarioKey).catch(() => null)
+          : null;
+        await deliverDeclaredNotification({
+          tenantId,
+          scenarioKey,
+          instanceId: job.instance_id,
+          declaration,
+          eventKey: 'jobs.dead_letter',
+          title: `任务进入死信：${job.kind}`,
+          body: error,
+          payload: { job_id: id, kind: job.kind },
+          resourceType: 'kernel_job',
+          resourceId: id,
+        }).catch(() => undefined);
+        // 触发点：死信积压（同一租户 10 分钟内只提醒一次）
         await scanDeadLetterBacklog(tenantId).catch((err) => {
           console.warn(
             '[kernel/jobs] dead letter scan failed:',

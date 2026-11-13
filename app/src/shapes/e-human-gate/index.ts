@@ -12,6 +12,7 @@ import {
   type ScenarioPack,
 } from '@/kernel';
 import { isKernelError, KernelError } from '@/kernel/errors';
+import { deliverDeclaredNotification, notifyDeclarationOf } from '@/kernel/notify/declared';
 import type { DecideApprovalInput, DecideApprovalResult, SweepResult } from './contracts';
 
 const SYSTEM_ACTOR: KernelActor = {
@@ -118,12 +119,15 @@ export async function decideApproval(
 
   const resume = approval.runId.startsWith('krun_')
     ? await resumeKernelHuman(ctx, approval, input)
-    : await resumeFromHuman(approval.runId, approval.nodeId, {
-        decision: approval.status === 'approved' ? 'approved' : 'rejected',
-        comment: input.comment,
-        modifications: input.modifications ?? {},
-        approvedBy: ctx.actor.system ? 'system:timeout' : ctx.actor.id,
-      });
+    : approval.runId.startsWith('flow:')
+      ? // 声明式流程的形态 E：审批落账后由 approval_handler 收敛，没有画布 run 需要恢复。
+        { success: true, runId: approval.runId, status: 'flow' }
+      : await resumeFromHuman(approval.runId, approval.nodeId, {
+          decision: approval.status === 'approved' ? 'approved' : 'rejected',
+          comment: input.comment,
+          modifications: input.modifications ?? {},
+          approvedBy: ctx.actor.system ? 'system:timeout' : ctx.actor.id,
+        });
 
   // 旧链路才需要从 workflow_runs 回写形态 A 绑定；内核链路在续跑结束时由 onComplete 收敛。
   if (!approval.runId.startsWith('krun_')) {
@@ -150,6 +154,30 @@ export async function decideApproval(
       step_id: approval.stepId,
       approval: approval as unknown as Record<string, unknown>,
     });
+  }
+
+  // 收敛：审批后实例若已到场景声明的终态（或形态 A 的 run 已成功结束）却没关单，
+  // 在这里补写终态 outcome。instances.close 自身是 CAS + 幂等，重复触发不会覆盖。
+  if (ctx.instanceId) {
+    try {
+      const latest = await ctx.instances.get(ctx.instanceId);
+      const terminalStates = pack.manifest.terminal_states ?? [];
+      if (latest && !latest.closedAt) {
+        if (terminalStates.includes(latest.state)) {
+          await ctx.instances.close(
+            ctx.instanceId,
+            latest.state === 'rejected' ? 'failed' : latest.state === 'compensated' ? 'compensated' : 'succeeded',
+          );
+        } else if (resume.success && (resume.status === 'completed' || resume.status === 'succeeded')) {
+          await ctx.instances.close(ctx.instanceId, 'succeeded');
+        }
+      }
+    } catch (settleErr) {
+      console.warn(
+        '[kernel/approval] settle instance after decide failed:',
+        settleErr instanceof Error ? settleErr.message : String(settleErr),
+      );
+    }
   }
 
   return {
@@ -205,6 +233,7 @@ async function applyTimeout(
 
   if (row.timeout_action === 'escalate') {
     await ctx.approval.escalate(row.id, { ...SYSTEM_ACTOR, tenantId: row.tenant_id }, '审批超时，自动升级');
+    await notifyDeclaredNotification(pack, row, ctx, 'escalated');
     return 'escalated';
   }
 
@@ -213,7 +242,30 @@ async function applyTimeout(
     decision: row.timeout_action === 'approve' ? 'approve' : 'reject',
     comment: `审批超时，按策略自动${row.timeout_action === 'approve' ? '通过' : '拒绝'}`,
   });
+  await notifyDeclaredNotification(pack, row, ctx, 'decided');
   return 'decided';
+}
+
+/** 审批超时按 manifest 的异常回退通知声明投递（缺失时默认通知租户管理员） */
+async function notifyDeclaredNotification(
+  pack: ScenarioPack,
+  row: DueApprovalRow,
+  ctx: KernelContext,
+  outcome: 'decided' | 'escalated',
+): Promise<void> {
+  await deliverDeclaredNotification({
+    tenantId: row.tenant_id,
+    scenarioKey: row.scenario_key,
+    instanceId: row.instance_id,
+    declaration: notifyDeclarationOf(pack.manifest),
+    eventKey: 'approval.timeout',
+    title: `审批超时：${row.scenario_key}`,
+    body: `审批 ${row.id} 已超时并${outcome === 'escalated' ? '升级' : '自动决策'}（${row.timeout_action}）`,
+    payload: { approval_id: row.id, timeout_action: row.timeout_action, outcome },
+    resourceType: 'kernel_approval',
+    resourceId: row.id,
+    actor: { id: ctx.actor.id, role: ctx.actor.role },
+  }).catch(() => undefined);
 }
 
 /**

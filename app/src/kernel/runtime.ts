@@ -362,11 +362,15 @@ async function evaluateStartGate(input: {
   });
   const policy = dbPolicy ?? declaredPolicy;
 
-  const arbitration = arbitratePolicy(policy, {
+  const arbitration = await arbitratePolicy(policy, {
     ...input.payload,
     actor_id: input.actor.id,
     actor_role: input.actor.role,
     tenant_id: input.tenantId,
+  }, {
+    tenantId: input.tenantId,
+    scenarioKey: input.manifest.key,
+    instanceId: null,
   });
 
   try {
@@ -577,11 +581,30 @@ export async function startScenario(
   if (gateDecision?.decision === 'reject') {
     const onReject = effectivePack.manifest.gate?.on_reject ?? instance.state;
     if (onReject !== instance.state) {
-      await ctx.instances.transition(instance.id, onReject, {
-        actor,
-        reason: 'policy_gate_rejected',
-        event: 'gate_reject',
-      });
+      try {
+        await ctx.instances.transition(instance.id, onReject, {
+          actor,
+          reason: 'policy_gate_rejected',
+          event: 'gate_reject',
+        });
+      } catch (transitionErr) {
+        // 场景没声明 gate_reject 转换时不能把实例留在 running：记审计后仍然关单。
+        await ctx.audit
+          .append({
+            category: 'error',
+            action: 'instance.gate_reject_transition_failed',
+            actor: { id: actor.id, role: actor.role },
+            resourceType: 'kernel_instance',
+            resourceId: instance.id,
+            instanceId: instance.id,
+            result: 'failure',
+            payload: {
+              target_state: onReject,
+              error: transitionErr instanceof Error ? transitionErr.message : String(transitionErr),
+            },
+          })
+          .catch(() => undefined);
+      }
     }
     await ctx.instances.close(instance.id, 'failed');
     const latest = (await ctx.instances.get(instance.id)) ?? instance;
@@ -632,9 +655,15 @@ export async function startScenario(
             await opts.onSettled?.('running', { result });
             return;
           }
-          const failed = status === 'failed';
-          await ctx.instances.close(instance.id, failed ? 'failed' : 'succeeded').catch(() => undefined);
-          await opts.onSettled?.(failed ? 'failed' : 'succeeded', {
+          const outcome = terminalOutcomeOf(result) ?? 'succeeded';
+          const settled = await settleInstanceOutcome(
+            ctx,
+            instance.id,
+            result,
+            effectivePack.manifest.terminal_states ?? [],
+          );
+          const finalOutcome = settled?.outcome ?? outcome;
+          await opts.onSettled?.(finalOutcome === 'failed' ? 'failed' : 'succeeded', {
             result,
             error: isPlainRecord(result) && typeof result.error === 'string' ? result.error : undefined,
           });
@@ -662,6 +691,8 @@ export async function startScenario(
 
   try {
     const result = await runFlow();
+    // 同步路径同样要收敛终态：流程跑完但实例还停在 running 是历史缺陷。
+    await settleInstanceOutcome(ctx, instance.id, result, effectivePack.manifest.terminal_states ?? []);
     const latest = (await ctx.instances.get(instance.id)) ?? instance;
     return { instanceId: instance.id, state: latest.state, result, refs, gate: gateDecision };
   } catch (err) {
@@ -696,6 +727,65 @@ export interface ResumeScenarioResult {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 仍在进行中的状态：这些结果不能关单，后续由审批 / 恢复 / 事件路径收敛 */
+const IN_FLIGHT_STATUSES = new Set(['waiting', 'waiting_approval', 'waiting_human', 'running', 'accepted', 'pending']);
+
+/**
+ * 把流程结果映射为实例终态 outcome。
+ * 返回 null 表示「还没结束」（等待人工 / 等待事件 / 未见明确终态），应保持实例未关闭。
+ */
+export function terminalOutcomeOf(result: unknown): 'succeeded' | 'failed' | 'cancelled' | null {
+  const status = isPlainRecord(result) && typeof result.status === 'string' ? result.status : null;
+  if (!status) return null;
+  if (IN_FLIGHT_STATUSES.has(status)) return null;
+  if (status === 'failed' || status === 'rejected' || status === 'compensation_failed') return 'failed';
+  if (status === 'cancelled' || status === 'canceled') return 'cancelled';
+  return 'succeeded';
+}
+
+/**
+ * 流程结束后统一收敛实例终态。
+ *
+ * 幂等：`instances.close` 内部用 CAS（outcome 仍为 running 才写），
+ * 重复调用或并发调用都不会覆盖已经写入的终态。
+ */
+export async function settleInstanceOutcome(
+  ctx: KernelContext,
+  instanceId: string,
+  result: unknown,
+  terminalStates: string[] = [],
+): Promise<InstanceRecord | null> {
+  let outcome: 'succeeded' | 'failed' | 'cancelled' | 'compensated' | null = terminalOutcomeOf(result);
+  if (!outcome && terminalStates.length > 0) {
+    // 结果里没有显式终态（例如形态 C 的补偿结果用 outcome 字段描述）：
+    // 只有实例确实落在场景声明的终态时才收敛，避免把等待中的实例误关。
+    const latest = await ctx.instances.get(instanceId).catch(() => null);
+    if (latest && !latest.closedAt && terminalStates.includes(latest.state)) {
+      outcome = outcomeForTerminalState(latest.state);
+    }
+  }
+  if (!outcome) return null;
+  try {
+    return await ctx.instances.close(instanceId, outcome);
+  } catch (err) {
+    console.warn(
+      '[kernel/runtime] settle instance outcome failed:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return null;
+  }
+}
+
+/** 由场景声明的终态名推导 outcome（只用于「实例已在终态但没关单」的收尾） */
+function outcomeForTerminalState(
+  state: string,
+): 'succeeded' | 'failed' | 'cancelled' | 'compensated' {
+  if (state === 'failed' || state === 'rejected') return 'failed';
+  if (state === 'cancelled') return 'cancelled';
+  if (state === 'compensated') return 'compensated';
+  return 'succeeded';
 }
 
 /**
@@ -782,6 +872,7 @@ export async function resumeScenario(
       request: input ?? {},
     });
     if (!isPlainRecord(decided) || decided.action !== 'continue') {
+      await settleInstanceOutcome(ctx, instanceId, decided, pack.manifest.terminal_states ?? []);
       const latest = (await ctx.instances.get(instanceId)) ?? instance;
       return {
         instanceId,
@@ -801,6 +892,13 @@ export async function resumeScenario(
   // resume 处理器可能已推进游标（确认副作用存在 → 跳过已完成步骤）
   const latestCheckpoint = (await ctx.checkpoints.get(checkpoint.runId)) ?? checkpoint;
   if (latestCheckpoint.status === 'completed') {
+    // 断点已完成但实例未关单：只有实例确实落在场景声明的终态时才收敛，
+    // 等待人工 / 等待事件的实例不能被这里误判为成功。
+    if ((pack.manifest.terminal_states ?? []).includes(instance.state)) {
+      await settleInstanceOutcome(ctx, instanceId, {
+        status: outcomeForTerminalState(instance.state),
+      });
+    }
     return {
       instanceId,
       state: instance.state,
@@ -822,6 +920,7 @@ export async function resumeScenario(
     input: latestCheckpoint.cursor ?? {},
     resume: true,
   });
+  await settleInstanceOutcome(ctx, instanceId, execution.result, pack.manifest.terminal_states ?? []);
   const latest = (await ctx.instances.get(instanceId)) ?? instance;
   return {
     instanceId,

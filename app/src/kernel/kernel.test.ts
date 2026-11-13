@@ -24,7 +24,7 @@ import {
 } from './contracts';
 import { KernelError, toErrorResponse } from './errors';
 import { resolveFlow, validateFlowComposition } from './flow';
-import { arbitratePolicy, createPolicyApi, previewPolicy, validateManifestPolicyBindings } from './policy';
+import { arbitratePolicy, createPolicyApi, previewPolicy, validateManifestPolicyBindings, validatePolicyCondition } from './policy';
 import { createSandboxApi } from './sandbox';
 import { createToolsApi, retryDelayMs } from './tools';
 import { satisfiesKernelApi, sha256, stableStringify } from './util';
@@ -143,8 +143,8 @@ test('未声明策略：抛 POLICY_NOT_FOUND', async () => {
 
 // ============ 策略试跑（纯函数，无副作用） ============
 
-test('试跑：无命中直接放行，不走默认分支', () => {
-  const preview = previewPolicy(
+test('试跑：无命中直接放行，不走默认分支', async () => {
+  const preview = await previewPolicy(
     { key: 'expense.rules', version: 1, rules: manifest.policies[0].rules, default: 'reject' },
     { amount_cents: 128800 },
   );
@@ -157,8 +157,8 @@ test('试跑：无命中直接放行，不走默认分支', () => {
   assert.ok(preview.rules.every((rule) => rule.matched === false));
 });
 
-test('试跑：命中规则时返回默认分支与命中明细', () => {
-  const preview = previewPolicy(
+test('试跑：命中规则时返回默认分支与命中明细', async () => {
+  const preview = await previewPolicy(
     { key: 'expense.rules', version: 1, rules: manifest.policies[0].rules, default: 'need_approval' },
     { amount_cents: 0 },
   );
@@ -172,9 +172,9 @@ test('试跑：命中规则时返回默认分支与命中明细', () => {
   assert.equal(preview.rules[1].matched, false);
 });
 
-test('试跑：候选规则与当前版本互不影响（纯函数）', () => {
+test('试跑：候选规则与当前版本互不影响（纯函数）', async () => {
   const candidate = [{ field: 'amount_cents', op: 'lte' as const, value: 100, message: '候选收紧' }];
-  const preview = previewPolicy(
+  const preview = await previewPolicy(
     { key: 'expense.rules', version: 2, rules: candidate, default: 'reject' },
     { amount_cents: 128800 },
   );
@@ -623,42 +623,138 @@ const guardPolicy = {
   default: 'reject' as const,
 };
 
-test('三态仲裁：无命中放行 / 软拦截转人工 / 硬命中拒绝', () => {
-  const allow = arbitratePolicy(guardPolicy, { target: 50 });
+test('三态仲裁：无命中放行 / 软拦截转人工 / 硬命中拒绝', async () => {
+  const allow = await arbitratePolicy(guardPolicy, { target: 50 });
   assert.equal(allow.decision, 'allow');
   assert.equal(allow.approvalRequiredBy, null);
   assert.equal(allow.softBlocked, false);
 
-  const soft = arbitratePolicy(guardPolicy, { target: 400 });
+  const soft = await arbitratePolicy(guardPolicy, { target: 400 });
   assert.equal(soft.decision, 'require_approval');
   assert.equal(soft.softBlocked, true);
   assert.equal(soft.approvalRequiredBy, 'admin');
   assert.equal(soft.safetyLevel, 'high');
   assert.match(soft.constraintNote ?? '', /软拦截/);
 
-  const reject = arbitratePolicy(guardPolicy, { target: 6000 });
+  const reject = await arbitratePolicy(guardPolicy, { target: 6000 });
   assert.equal(reject.decision, 'reject');
   assert.equal(reject.softBlocked, false);
   assert.match(reject.constraintNote ?? '', /硬上限/);
 });
 
-test('applies_when 未命中时策略不适用，直接放行', () => {
+test('applies_when 未命中时策略不适用，直接放行', async () => {
   const scoped = {
     ...guardPolicy,
     applies_when: { field: 'target', op: 'exists' as const },
   };
-  const notApplicable = arbitratePolicy(scoped, { currency: 'USD' });
+  const notApplicable = await arbitratePolicy(scoped, { currency: 'USD' });
   assert.equal(notApplicable.decision, 'allow');
   assert.equal(notApplicable.applicable, false);
 });
 
-test('previewPolicy 同时给出三态仲裁与逐条规则明细', () => {
-  const preview = previewPolicy(guardPolicy, { target: 6000 });
+test('previewPolicy 同时给出三态仲裁与逐条规则明细', async () => {
+  const preview = await previewPolicy(guardPolicy, { target: 6000 });
   assert.equal(preview.decision, 'reject');
   assert.equal(preview.arbitration.decision, 'reject');
   assert.equal(preview.rules.length, 2);
   assert.equal(preview.rules[1]?.severity, 'soft');
   assert.equal(preview.rules[1]?.matched, true);
+});
+
+test('条件组合：and 内嵌 or，只有整体命中才触发默认分支', async () => {
+  // 叶子保持既有「约束语义」：matched=true 表示违反该约束
+  const policy = {
+    key: 'combo.rules',
+    version: 1,
+    rules: [],
+    default: 'reject' as const,
+    condition: {
+      type: 'all' as const,
+      of: [
+        { type: 'rule' as const, field: 'amount', op: 'lte' as const, value: 1000, message: '金额上限' },
+        {
+          type: 'any' as const,
+          of: [
+            { type: 'rule' as const, field: 'dept', op: 'in' as const, value: ['rnd'] },
+            { type: 'rule' as const, field: 'amount', op: 'lte' as const, value: 5000 },
+          ],
+        },
+      ],
+    },
+  };
+  const partial = await arbitratePolicy(policy, { amount: 2000, dept: 'rnd' });
+  assert.equal(partial.decision, 'allow');
+  assert.equal(partial.evaluationMatched, false);
+  assert.equal(partial.evaluation?.children?.length, 2);
+
+  const hit = await arbitratePolicy(policy, { amount: 6000, dept: 'sales' });
+  assert.equal(hit.decision, 'reject');
+  assert.equal(hit.evaluationMatched, true);
+  assert.equal(hit.hits.length, 3);
+  assert.equal(hit.hits[0].path, 'condition.of[0]');
+  assert.equal(hit.hits[1].path, 'condition.of[1].of[0]');
+  assert.equal(hit.hits[2].path, 'condition.of[1].of[1]');
+});
+
+test('条件组合：or 命中 soft 叶子 → 人工确认，命中路径可追溯', async () => {
+  const policy = {
+    key: 'combo.soft',
+    version: 1,
+    rules: [],
+    default: 'reject' as const,
+    condition: {
+      type: 'any' as const,
+      of: [
+        { type: 'rule' as const, field: 'target', op: 'lte' as const, value: 300, severity: 'soft' as const },
+        { type: 'rule' as const, field: 'target', op: 'lte' as const, value: 5000 },
+      ],
+    },
+  };
+  const preview = await previewPolicy(policy, { target: 400 });
+  assert.equal(preview.decision, 'need_approval');
+  assert.equal(preview.arbitration.softBlocked, true);
+  assert.equal(preview.hits[0].path, 'condition.of[0]');
+  assert.equal(preview.rules.length, 2);
+  assert.equal(preview.rules[1].matched, false);
+});
+
+test('不支持的表达式在保存 / 准入期就被拒绝，并给出可读原因', () => {
+  const scriptLike = validatePolicyCondition({ type: 'script', code: 'return true' });
+  assert.ok(scriptLike.length > 0);
+  assert.match(scriptLike[0].message, /不支持的条件类型/);
+
+  const extraKey = validatePolicyCondition({
+    type: 'rule',
+    field: 'amount',
+    op: 'gt',
+    value: 1,
+    expr: 'amount > 1',
+  });
+  assert.ok(extraKey.some((issue) => /不支持的字段：expr/.test(issue.message)));
+
+  const badAggregate = validatePolicyCondition({
+    type: 'aggregate',
+    source: 'shadow_counter',
+    window_seconds: 0,
+    metric: 'sum',
+    op: 'gt',
+    value: 1,
+  });
+  assert.ok(badAggregate.some((issue) => /聚合数据源只允许/.test(issue.message)));
+  assert.ok(badAggregate.some((issue) => /window_seconds/.test(issue.message)));
+  assert.ok(badAggregate.some((issue) => /value_field/.test(issue.message)));
+
+  const goodAggregate = validatePolicyCondition({
+    type: 'aggregate',
+    source: 'instances',
+    window_seconds: 3600,
+    metric: 'sum',
+    value_field: 'payload.amount_cents',
+    filter: [{ field: 'payload.subject_id', op: 'eq', from_input: 'subject_id' }],
+    op: 'gt',
+    value: 500000,
+  });
+  assert.deepEqual(goodAggregate, []);
 });
 
 test('写工具未绑定策略：准入校验直接报错', () => {

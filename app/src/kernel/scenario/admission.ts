@@ -15,6 +15,7 @@ import {
 import { KernelError } from '../errors';
 import { loadManifestKnownPolicies, validateManifestPolicyBindings } from '../policy';
 import { validateFlowComposition } from '../flow';
+import { validateToolAdapter } from '../adapters/tool-adapter';
 import { ensureQuotaPolicies } from '../quota';
 import { satisfiesKernelApi } from '../util';
 
@@ -109,6 +110,25 @@ function validateToolGuardrails(manifest: ScenarioManifest, pack: ScenarioPack):
         `破坏性工具 ${tool.name} 必须声明 risk_level 为 high/critical`,
         where,
       );
+    }
+
+    // 外部适配器的写操作必须按写工具声明，并且必须声明回读：
+    // 否则「写入外部系统后确认结果」可以被声明成只读工具绕过去。
+    if (tool.adapter?.kind === 'external' && tool.adapter.operation === 'write') {
+      if (!isWrite) {
+        fail(
+          'MANIFEST_INVALID',
+          `工具 ${tool.name} 的外部适配器声明了写操作，但工具未按写工具声明（mode=write 或 side_effect=write/destructive）`,
+          where,
+        );
+      }
+      if (tool.readback !== true) {
+        fail(
+          'MANIFEST_MISSING_DECLARATION',
+          `外部写工具 ${tool.name} 必须声明 readback: true（写后回读不可绕过）`,
+          where,
+        );
+      }
     }
 
     if (isWrite) {
@@ -354,6 +374,34 @@ export async function admitScenario(
       ) {
         fail('MANIFEST_INVALID', `safe_revert.on 只允许 failed / rejected：${safeRevert.on.join(',')}`);
       }
+      // 通知对象：缺失合法（内核默认通知租户管理员），但声明了就必须可解析
+      if (safeRevert.notify !== undefined) {
+        const notify = safeRevert.notify;
+        if (!notify || typeof notify !== 'object') {
+          fail('MANIFEST_INVALID', 'safe_revert.notify 必须是对象');
+        }
+        const roles = notify.roles ?? [];
+        const users = notify.users ?? [];
+        if (!Array.isArray(roles) || !Array.isArray(users)) {
+          fail('MANIFEST_INVALID', 'safe_revert.notify.roles / users 必须是数组');
+        }
+        if (roles.length === 0 && users.length === 0) {
+          fail(
+            'MANIFEST_INVALID',
+            'safe_revert.notify 至少声明一个角色或指定人；不声明请整体省略（内核默认通知本租户管理员）',
+          );
+        }
+        const invalidRole = roles.find((role) => !['admin', 'member', 'viewer'].includes(String(role)));
+        if (invalidRole) {
+          fail('MANIFEST_INVALID', `safe_revert.notify.roles 含非法角色：${String(invalidRole)}`);
+        }
+        if (users.some((user) => typeof user !== 'string' || user.trim() === '')) {
+          fail('MANIFEST_INVALID', 'safe_revert.notify.users 必须是用户 id 字符串');
+        }
+        if (roles.length + users.length > 20) {
+          fail('MANIFEST_INVALID', 'safe_revert.notify 最多声明 20 个角色 / 指定人');
+        }
+      }
     }
 
     // ---------- 2. 形态与能力 ----------
@@ -453,6 +501,11 @@ export async function admitScenario(
       }
       if (tool.cost !== undefined && !(tool.cost > 0)) {
         fail('MANIFEST_INVALID', `工具成本必须为正数：${tool.name}`);
+      }
+      // 通用适配器：非法/越权声明在准入期失败，并给出可读原因。
+      const adapterIssue = validateToolAdapter(manifest.key, tool.name, tool.adapter);
+      if (adapterIssue) {
+        fail(adapterIssue.code, adapterIssue.message, { tool: tool.name });
       }
     }
     if (tools.length > 0 && !declared.has('tools')) {

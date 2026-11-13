@@ -292,15 +292,36 @@ const SHAPE_RUNNERS: Record<ShapeType, ShapeRunner> = {
         details: { stepId: step.id },
       });
     }
+    // 审批卡：把人工决策需要看的输入字段落成三列（原始 / 修正后 / 当前）。
+    // 原始与当前在打开时都等于提交值，审批人修正后由 decide 回写 revised/current。
+    // 实例启动接口把业务输入包在 `input.input` 里，这里优先取内层。
+    const cardInput = isRecord(input)
+      ? {
+          ...(isRecord(input.input) ? input.input : {}),
+          ...Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'input')),
+        }
+      : {};
+    const cardSource = Object.fromEntries(
+      Object.entries(cardInput).filter(
+        ([key]) => key !== 'item_id' && key !== 'approval_prompt',
+      ),
+    );
     const approval = await ctx.approval.open({
       instanceId: ctx.instanceId,
       stepId: step.id,
       runId: `flow:${ctx.instanceId}:${flowKey}`,
       nodeId: step.id,
-      prompt: typeof input.approval_prompt === 'string' ? input.approval_prompt : `${step.id} 待审批`,
+      prompt:
+        typeof cardInput.approval_prompt === 'string'
+          ? cardInput.approval_prompt
+          : step.description ?? `${step.id} 待审批`,
       assigneeRule: step.assignee,
       timeoutSeconds: step.timeout_seconds,
       timeoutAction: step.on_timeout,
+      card:
+        Object.keys(cardSource).length > 0
+          ? { original: cardSource, revised: cardSource, current: cardSource }
+          : undefined,
     });
     return { status: 'waiting_approval', approval_id: approval.id, step_id: step.id };
   },

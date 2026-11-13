@@ -12,7 +12,7 @@ import type {
   ManifestStep,
 } from '@/kernel/contracts';
 import { KernelError } from '@/kernel/errors';
-import { notifyEvent } from '@/kernel/notify';
+import { deliverDeclaredNotification, loadNotifyDeclarationFromDb } from '@/kernel/notify/declared';
 import { newId } from '@/kernel/util';
 
 interface CompensationRow {
@@ -506,10 +506,14 @@ export function createCompensationApi(input: {
               error: failure.error,
             },
           });
-          // 触发点：补偿失败转人工 → 站内已由 approval.open 写入，这里补外发渠道
+          // 触发点：补偿失败转人工 → 站内已由 approval.open 写入，这里按 manifest 声明补投递
           try {
-            await notifyEvent({
+            const declaration = await loadNotifyDeclarationFromDb(scenarioKey);
+            await deliverDeclaredNotification({
               tenantId,
+              scenarioKey,
+              instanceId: currentInstanceId,
+              declaration,
               eventKey: 'compensation.manual_required',
               title: `补偿失败转人工：${scenarioKey}@${failure.step.forward_step_id}`,
               body: failure.error,
@@ -523,7 +527,7 @@ export function createCompensationApi(input: {
               },
               resourceType: 'kernel_compensation',
               resourceId: compensationId,
-              instanceId: currentInstanceId,
+              actor: { id: actor.id, role: actor.role },
             });
           } catch (notifyErr) {
             await audit.append({

@@ -330,18 +330,28 @@ export function createInstanceApi(input: {
     async close(id, outcome) {
       const current = await load(id);
       if (current.closedAt) return current;
-      if (current.outcome && current.outcome !== 'running') {
-        throw new KernelError('STATE_INVALID', '实例已有终态结果', {
-          details: { instanceId: id, outcome: current.outcome },
-        });
-      }
+      if (current.outcome && current.outcome !== 'running') return current;
+      // CAS：只有「还没写终态」的实例能被关单，并发下后到者拿到既有结果，不覆盖先到的终态。
       const { rows } = await queryDb<InstanceRow>(
         `UPDATE kernel_instances
-         SET outcome = $2, closed_at = NOW(), updated_at = NOW()
-         WHERE id = $1 AND tenant_id = $3
+         SET outcome = $2, closed_at = COALESCE(closed_at, NOW()), updated_at = NOW()
+         WHERE id = $1 AND tenant_id = $3 AND (outcome IS NULL OR outcome = 'running')
          RETURNING ${SELECT_COLUMNS}`,
         [id, outcome, tenantId],
       );
+      if (!rows[0]) {
+        const latest = await load(id);
+        await audit.append({
+          category: 'state_changed',
+          action: 'instance.close_skipped',
+          actor: null,
+          resourceType: 'kernel_instance',
+          resourceId: id,
+          instanceId: id,
+          payload: { requested_outcome: outcome, existing_outcome: latest.outcome },
+        });
+        return latest;
+      }
       const instance = mapInstance(rows[0]);
       // 实例结束即释放并发槽位（幂等；无槽位时为 no-op）
       await releaseInstanceSlot({ tenantId, instanceId: id }).catch((err) => {

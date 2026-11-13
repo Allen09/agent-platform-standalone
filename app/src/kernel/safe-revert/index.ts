@@ -1,6 +1,7 @@
 import { queryDb } from '@/lib/db';
 import type { KernelContext, SafeRevertDeclaration, ScenarioPack } from '../contracts';
 import { invokeHandler } from '../invoke';
+import { deliverDeclaredNotification } from '../notify/declared';
 import { newId } from '../util';
 
 /**
@@ -133,6 +134,19 @@ export async function runSafeRevert(args: {
         payload: { ...basePayload, output },
       })
       .catch(() => undefined);
+    await deliverDeclaredNotification({
+      tenantId: ctx.tenantId,
+      scenarioKey: ctx.scenarioKey,
+      instanceId,
+      declaration: declaration!.notify,
+      eventKey: 'safe_revert.completed',
+      title: `安全回退完成：${ctx.scenarioKey}`,
+      body: `目标 ${target}（触发：${trigger}）已回到安全值`,
+      payload: { ...basePayload, safe_revert_id: id },
+      resourceType: 'kernel_safe_revert',
+      resourceId: id,
+      actor: { id: ctx.actor.id, role: ctx.actor.role },
+    }).catch(() => undefined);
     return { executed: true, id, status: 'succeeded' };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -158,6 +172,19 @@ export async function runSafeRevert(args: {
         payload: { ...basePayload, error: message },
       })
       .catch(() => undefined);
+    await deliverDeclaredNotification({
+      tenantId: ctx.tenantId,
+      scenarioKey: ctx.scenarioKey,
+      instanceId,
+      declaration: declaration!.notify,
+      eventKey: 'safe_revert.failed',
+      title: `安全回退失败：${ctx.scenarioKey}`,
+      body: message,
+      payload: { ...basePayload, safe_revert_id: id, error: message },
+      resourceType: 'kernel_safe_revert',
+      resourceId: id,
+      actor: { id: ctx.actor.id, role: ctx.actor.role },
+    }).catch(() => undefined);
     return { executed: true, id, status: 'failed', error: message };
   }
 }

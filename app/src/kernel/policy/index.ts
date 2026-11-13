@@ -13,73 +13,36 @@ import type {
 } from '../contracts';
 import { KernelError } from '../errors';
 import { queryDb } from '@/lib/db';
+import { resolveRolloutRevision } from './changes';
+import { getPolicyRevisionSnapshot } from './registry';
 import { pickField, sha256, stableStringify } from '../util';
+import {
+  collectAggregateDetails,
+  collectConditionHits,
+  evaluatePolicyCondition,
+  flattenConditionLeaves,
+  ruleViolated,
+  validatePolicyCondition,
+  type AggregateDetail,
+  type ConditionEvaluation,
+  type PolicyCondition,
+} from './conditions';
 
 export type { PolicyDecision };
-
-function asNumber(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '') {
-    const n = Number(value);
-    if (Number.isFinite(n)) return n;
-  }
-  return null;
-}
-
-function equals(a: unknown, b: unknown): boolean {
-  const na = asNumber(a);
-  const nb = asNumber(b);
-  if (na !== null && nb !== null) return na === nb;
-  return stableStringify(a) === stableStringify(b);
-}
-
-function violated(rule: PolicyRule, input: Record<string, unknown>): boolean {
-  const actual = pickField(input, rule.field);
-  const expected = rule.value;
-  const op: PolicyOperator = rule.op;
-  switch (op) {
-    case 'exists':
-      return actual !== undefined && actual !== null;
-    case 'absent':
-      return actual === undefined || actual === null;
-    case 'eq':
-      return !equals(actual, expected);
-    case 'neq':
-      return equals(actual, expected);
-    case 'gt':
-    case 'gte':
-    case 'lt':
-    case 'lte': {
-      const a = asNumber(actual);
-      const b = asNumber(expected);
-      // 无法比较按违反处理（保守），并把原始值记入命中
-      if (a === null || b === null) return true;
-      if (op === 'gt') return !(a > b);
-      if (op === 'gte') return !(a >= b);
-      if (op === 'lt') return !(a < b);
-      return !(a <= b);
-    }
-    case 'in':
-      return !Array.isArray(expected) || !expected.some((v) => equals(actual, v));
-    case 'not_in':
-      return Array.isArray(expected) && expected.some((v) => equals(actual, v));
-    case 'contains':
-      if (typeof actual === 'string') return !String(expected ?? '').length || !actual.includes(String(expected));
-      if (Array.isArray(actual)) return !actual.some((v) => equals(v, expected));
-      return true;
-    default:
-      return true;
-  }
-}
+export {
+  collectAggregateDetails,
+  collectConditionHits,
+  evaluatePolicyCondition,
+  flattenConditionLeaves,
+  validatePolicyCondition,
+  type AggregateDetail,
+  type ConditionEvaluation,
+  type ConditionIssue,
+  type PolicyCondition,
+} from './conditions';
 
 const DEFAULT_SAFETY_LEVEL: SafetyLevel = 'medium';
 const DEFAULT_APPROVER: Role = 'admin';
-
-function hitMessage(rule: PolicyRule): string {
-  if (rule.message) return rule.message;
-  const expected = rule.value === undefined ? '' : ` ${stableStringify(rule.value)}`;
-  return `${rule.field} 不满足 ${rule.op}${expected}`;
-}
 
 function toArbitrationDecision(decision: PolicyDecision): PolicyArbitration['decision'] {
   if (decision === 'reject') return 'reject';
@@ -87,19 +50,27 @@ function toArbitrationDecision(decision: PolicyDecision): PolicyArbitration['dec
   return 'allow';
 }
 
+export interface PolicyEvalContext {
+  tenantId?: string | null;
+  scenarioKey?: string | null;
+  instanceId?: string | null;
+}
+
 /**
- * 三态仲裁（纯函数，生产闸门与 dry-run 共用）。
+ * 三态仲裁（生产闸门与试跑共用同一实现）。
  *
  * 语义：
  *   - applies_when 未命中 → 策略不适用于本次输入，直接放行（applicable=false）；
+ *   - 声明了 condition 时，以条件树整体命中与否为准（and/or 嵌套、时间窗 / 频率聚合）；
  *   - 命中 hard 规则 → 按策略 default 处置（缺省 reject）；
  *   - 只命中 soft 规则 → 固定转人工确认（软拦截），审批角色取规则级 > 策略级 > admin；
  *   - 无命中 → 放行。
  */
-export function arbitratePolicy(
+export async function arbitratePolicy(
   policy: ManifestPolicy,
   input: Record<string, unknown>,
-): PolicyArbitration {
+  ctx?: PolicyEvalContext,
+): Promise<PolicyArbitration> {
   const inputDigest = sha256(stableStringify(input));
   const safetyLevel = policy.safety_level ?? DEFAULT_SAFETY_LEVEL;
   const base = {
@@ -109,7 +80,7 @@ export function arbitratePolicy(
     safetyLevel,
   };
 
-  if (policy.applies_when && !violated(policy.applies_when, input)) {
+  if (policy.applies_when && !ruleViolated(policy.applies_when, input)) {
     return {
       ...base,
       decision: 'allow',
@@ -122,27 +93,51 @@ export function arbitratePolicy(
   }
 
   const hits: PolicyHit[] = [];
-  let approverFromRule: Role | null = null;
-  for (let index = 0; index < policy.rules.length; index += 1) {
-    const rule = policy.rules[index];
-    if (!violated(rule, input)) continue;
-    const severity = rule.severity ?? 'hard';
-    hits.push({
-      ruleIndex: index,
-      field: rule.field,
-      op: rule.op,
-      expected: rule.value,
-      actual: pickField(input, rule.field),
-      message: rule.message,
-      severity,
+  let evaluation: ConditionEvaluation | undefined;
+  let evaluationMatched: boolean | undefined;
+
+  if (policy.condition) {
+    const issues = validatePolicyCondition(policy.condition);
+    if (issues.length > 0) {
+      throw new KernelError('POLICY_CONDITION_INVALID', `策略条件不合法：${issues[0].message}`, {
+        details: { policyKey: policy.key, version: policy.version, issues },
+      });
+    }
+    const tenantId =
+      ctx?.tenantId ??
+      (typeof input.tenant_id === 'string' ? input.tenant_id : 't-default');
+    const scenarioKey =
+      ctx?.scenarioKey ??
+      (typeof input.scenario_key === 'string' ? input.scenario_key : 'unknown');
+    evaluation = await evaluatePolicyCondition(policy.condition, {
+      input,
+      tenantId,
+      scenarioKey,
+      instanceId: ctx?.instanceId ?? null,
     });
-    if (severity === 'soft' && !approverFromRule) {
-      approverFromRule = rule.approver_role ?? policy.approver_role ?? DEFAULT_APPROVER;
+    evaluationMatched = evaluation.matched;
+    if (evaluation.matched) hits.push(...collectConditionHits(evaluation));
+  } else {
+    for (let index = 0; index < policy.rules.length; index += 1) {
+      const rule = policy.rules[index];
+      if (!ruleViolated(rule, input)) continue;
+      hits.push({
+        ruleIndex: index,
+        field: rule.field,
+        op: rule.op,
+        expected: rule.value,
+        actual: pickField(input, rule.field),
+        message: rule.message,
+        severity: rule.severity ?? 'hard',
+        approver_role: rule.approver_role,
+      });
     }
   }
 
   const hardHits = hits.filter((hit) => (hit.severity ?? 'hard') === 'hard');
   const softHits = hits.filter((hit) => hit.severity === 'soft');
+  const approverFromRule =
+    softHits.find((hit) => hit.approver_role)?.approver_role ?? null;
 
   let decision: PolicyArbitration['decision'] = 'allow';
   let softBlocked = false;
@@ -172,13 +167,15 @@ export function arbitratePolicy(
     approvalRequiredBy,
     softBlocked,
     applicable: true,
+    ...(evaluation ? { evaluation, evaluationMatched } : {}),
   };
 }
 
 function hitMessageFromHit(hit: PolicyHit): string {
   if (hit.message) return hit.message;
   const expected = hit.expected === undefined ? '' : ` ${stableStringify(hit.expected)}`;
-  return `${hit.field} 不满足 ${hit.op}${expected}`;
+  const where = hit.path ? `（路径 ${hit.path}）` : '';
+  return `${hit.field} 不满足 ${hit.op}${expected}${where}`;
 }
 
 export type PolicyDec = PolicyResult['decision'];
@@ -186,6 +183,9 @@ export type PolicyDec = PolicyResult['decision'];
 /** 单条规则的求值明细（试跑用：命中/未命中都留在结果里） */
 export interface PolicyRuleEvaluation {
   ruleIndex: number;
+  /** condition 模式下为条件树路径；扁平规则为空 */
+  path?: string;
+  source?: 'rule' | 'condition';
   field: string;
   op: PolicyOperator;
   expected: unknown;
@@ -212,12 +212,17 @@ export interface PolicyPreview {
   decisionSource: 'no_hits_pass' | 'default';
   /** 三态仲裁（新增） */
   arbitration: PolicyArbitration;
+  /** 条件树逐节点求值结果（含未命中分支），扁平规则策略为空 */
+  evaluation?: ConditionEvaluation;
+  /** 时间窗 / 频率聚合的算法明细（query、params、行数、聚合值） */
+  aggregates?: AggregateDetail[];
 }
 
 export interface PolicyDraft {
   key: string;
   version: number;
   rules: PolicyRule[];
+  condition?: PolicyCondition;
   default?: PolicyDecision;
   applies_when?: PolicyRule;
   safety_level?: SafetyLevel;
@@ -225,27 +230,44 @@ export interface PolicyDraft {
 }
 
 /**
- * 纯函数求值（生产判定与试跑共用）。
+ * 求值（生产判定与试跑共用同一实现）。
  *
  * 语义与 evaluate 完全一致：
  *   - 无命中 → pass（不走默认分支）；
  *   - hard 命中 → policy.default ?? 'reject'；
  *   - 仅 soft 命中 → need_approval（软拦截）。
- * 试跑只是把「每条规则的求值明细」和「默认分支是否生效」一并返回，不写任何状态。
+ * 试跑只是把「每条规则 / 条件叶子的求值明细」和「默认分支是否生效」一并返回，不写任何状态。
  */
-export function previewPolicy(policy: PolicyDraft, input: Record<string, unknown>): PolicyPreview {
-  const arbitration = arbitratePolicy(policy as ManifestPolicy, input);
+export async function previewPolicy(
+  policy: PolicyDraft,
+  input: Record<string, unknown>,
+  ctx?: PolicyEvalContext,
+): Promise<PolicyPreview> {
+  const arbitration = await arbitratePolicy(policy as ManifestPolicy, input, ctx);
   const hits = arbitration.hits;
-  const rules: PolicyRuleEvaluation[] = policy.rules.map((rule, index) => ({
-    ruleIndex: index,
-    field: rule.field,
-    op: rule.op,
-    expected: rule.value,
-    actual: pickField(input, rule.field),
-    matched: violated(rule, input),
-    severity: rule.severity ?? 'hard',
-    message: rule.message,
-  }));
+  const rules: PolicyRuleEvaluation[] = policy.condition
+    ? flattenConditionLeaves(arbitration.evaluation as ConditionEvaluation).map((leaf, index) => ({
+        ruleIndex: index,
+        path: leaf.path,
+        source: 'condition' as const,
+        field: leaf.field,
+        op: leaf.op as PolicyOperator,
+        expected: leaf.expected,
+        actual: leaf.actual,
+        matched: leaf.matched,
+        severity: leaf.severity,
+      }))
+    : policy.rules.map((rule, index) => ({
+        ruleIndex: index,
+        source: 'rule' as const,
+        field: rule.field,
+        op: rule.op,
+        expected: rule.value,
+        actual: pickField(input, rule.field),
+        matched: ruleViolated(rule, input),
+        severity: rule.severity ?? 'hard',
+        message: rule.message,
+      }));
 
   const defaultDecision: PolicyDecision = policy.default ?? 'reject';
   const defaultApplied = hits.some((hit) => (hit.severity ?? 'hard') === 'hard');
@@ -263,6 +285,12 @@ export function previewPolicy(policy: PolicyDraft, input: Record<string, unknown
     defaultApplied,
     decisionSource: defaultApplied ? 'default' : 'no_hits_pass',
     arbitration,
+    ...(arbitration.evaluation
+      ? {
+          evaluation: arbitration.evaluation,
+          aggregates: collectAggregateDetails(arbitration.evaluation),
+        }
+      : {}),
   };
 }
 
@@ -272,6 +300,7 @@ interface PolicyDefRow {
   version: number;
   default_decision: PolicyDecision;
   applies_when: PolicyRule | null;
+  condition: PolicyCondition | null;
   safety_level: SafetyLevel | null;
   approver_role: Role | null;
 }
@@ -301,7 +330,7 @@ export async function loadPolicyFromDb(input: {
 }): Promise<ManifestPolicy | null> {
   const { key, version } = input;
   const { rows } = await queryDb<PolicyDefRow>(
-    `SELECT id, key, version, default_decision, applies_when, safety_level, approver_role
+    `SELECT id, key, version, default_decision, applies_when, condition, safety_level, approver_role
        FROM policy_defs
       WHERE key = $1 AND version = $2 AND status = 'active'
         AND (
@@ -322,6 +351,24 @@ export async function loadPolicyFromDb(input: {
   const def = rows[0];
   if (!def) return null;
 
+  // 灰度：活动放量且本租户被覆盖时，用新修订内容求值；否则继续读 policy_defs（旧修订）
+  const rollout = await resolveRolloutRevision(def.id, input.tenantId ?? null, key);
+  if (rollout) {
+    const snapshot = await getPolicyRevisionSnapshot(def.id, rollout.revision);
+    if (snapshot) {
+      return {
+        key: def.key,
+        version: Number(def.version),
+        default: snapshot.default_decision,
+        applies_when: snapshot.applies_when ?? undefined,
+        condition: snapshot.condition ?? undefined,
+        safety_level: snapshot.safety_level ?? undefined,
+        approver_role: snapshot.approver_role ?? undefined,
+        rules: snapshot.rules ?? [],
+      };
+    }
+  }
+
   const ruleRows = await queryDb<PolicyRuleRow>(
     `SELECT field, op, value, severity, approver_role, message
        FROM policy_rules WHERE policy_id = $1 ORDER BY ordinal ASC`,
@@ -332,6 +379,7 @@ export async function loadPolicyFromDb(input: {
     version: Number(def.version),
     default: def.default_decision,
     applies_when: def.applies_when ?? undefined,
+    condition: def.condition ?? undefined,
     safety_level: def.safety_level ?? undefined,
     approver_role: def.approver_role ?? undefined,
     rules: ruleRows.rows.map((row) => ({
@@ -411,7 +459,11 @@ export function createPolicyApi(input: {
         });
       }
 
-      const arbitration = arbitratePolicy(policy, data);
+      const arbitration = await arbitratePolicy(policy, data, {
+        tenantId,
+        scenarioKey,
+        instanceId: typeof data.instance_id === 'string' ? data.instance_id : null,
+      });
       return {
         decision:
           arbitration.decision === 'allow'
@@ -434,7 +486,12 @@ export function createPolicyApi(input: {
 }
 
 export interface PolicyBindingIssue {
-  code: 'POLICY_GATE_MISSING' | 'POLICY_BINDING_MISSING' | 'POLICY_NOT_DECLARED' | 'POLICY_SIDE_EFFECT_INVALID';
+  code:
+    | 'POLICY_GATE_MISSING'
+    | 'POLICY_BINDING_MISSING'
+    | 'POLICY_NOT_DECLARED'
+    | 'POLICY_SIDE_EFFECT_INVALID'
+    | 'POLICY_CONDITION_INVALID';
   message: string;
   tool?: string;
 }
@@ -460,6 +517,17 @@ export function validateManifestPolicyBindings(
   const policies = new Map((manifest.policies ?? []).map((p) => [`${p.key}@${p.version}`, p]));
   const declared = (key: string, version: number): boolean =>
     policies.has(`${key}@${version}`) || knownRefs.has(`${key}@${version}`);
+
+  // 条件树在准入期就拒绝：不支持的结构不进入运行期，避免「跑到一半才报错」
+  for (const policy of manifest.policies ?? []) {
+    if (!policy.condition) continue;
+    for (const issue of validatePolicyCondition(policy.condition)) {
+      issues.push({
+        code: 'POLICY_CONDITION_INVALID',
+        message: `策略 ${policy.key}@${policy.version} 条件不合法：${issue.path} ${issue.message}`,
+      });
+    }
+  }
 
   if (!manifest.gate) {
     issues.push({

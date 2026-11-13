@@ -70,6 +70,12 @@ export async function ensureScenarioVersion(input: {
   checksum: string;
   manifest: ScenarioManifest;
   approvedBy?: string;
+  /**
+   * 声明式草稿：即使该场景还没有任何 approved 版本也强制 pending。
+   * 业务人员通过模板创建的场景必须经过「草稿 → 准入 → 审批」，
+   * 不能借用「首次发现自动批准」的零配置通道绕过审批。
+   */
+  forcePending?: boolean;
 }): Promise<{ row: ScenarioVersionRow; created: boolean }> {
   const { scenarioKey, version, checksum, manifest } = input;
   const existing = await loadRow(scenarioKey, version);
@@ -107,7 +113,7 @@ export async function ensureScenarioVersion(input: {
      ) AS exists`,
     [scenarioKey],
   );
-  const autoApprove = approved.rows[0]?.exists !== true;
+  const autoApprove = !input.forcePending && approved.rows[0]?.exists !== true;
   const id = versionId(scenarioKey, version);
   const inserted = await queryDb<ScenarioVersionRow>(
     `INSERT INTO kernel_scenario_versions
@@ -293,6 +299,23 @@ export async function approveVersion(input: {
      RETURNING ${COLUMNS}`,
     [input.scenarioKey, input.version, input.actorId],
   );
+  // 首次批准的声明式场景还没有当前版本：批准即落指针，否则场景永远无法被启动。
+  // 已有当前版本时不改指针（新版本通过灰度逐步放量，避免批准即全量）。
+  const current = await queryDb(
+    `SELECT 1 FROM kernel_scenario_versions
+      WHERE scenario_key = $1 AND is_current = TRUE LIMIT 1`,
+    [input.scenarioKey],
+  );
+  if (current.rows.length === 0) {
+    const promoted = await queryDb<ScenarioVersionRow>(
+      `UPDATE kernel_scenario_versions
+       SET is_current = TRUE, updated_at = NOW()
+       WHERE scenario_key = $1 AND version = $2
+       RETURNING ${COLUMNS}`,
+      [input.scenarioKey, input.version],
+    );
+    return promoted.rows[0] ?? rows[0];
+  }
   return rows[0];
 }
 

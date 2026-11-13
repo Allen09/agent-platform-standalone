@@ -130,6 +130,8 @@ export interface AuthZApi {
 
 // ========== 策略 ==========
 
+import type { ConditionEvaluation, PolicyCondition } from './policy/conditions';
+
 export type PolicyOperator =
   | 'eq'
   | 'neq'
@@ -168,12 +170,15 @@ export interface PolicyRule {
 
 export interface PolicyHit {
   ruleIndex: number;
+  /** 条件树命中路径（all.of[0] / any.of[1] / condition.aggregate...），扁平规则为空 */
+  path?: string;
   field: string;
   op: PolicyOperator;
   expected: unknown;
   actual: unknown;
   message?: string;
   severity?: 'hard' | 'soft';
+  approver_role?: Role;
 }
 
 /**
@@ -197,6 +202,10 @@ export interface PolicyArbitration {
   softBlocked: boolean;
   /** applies_when 未命中时为 false（策略不适用于本次输入） */
   applicable: boolean;
+  /** 条件树逐节点求值明细（含聚合值算法说明）；扁平规则策略为空 */
+  evaluation?: ConditionEvaluation;
+  /** 条件树已命中但整体未命中时也保留明细，便于试跑解释 */
+  evaluationMatched?: boolean;
 }
 
 export interface PolicyResult {
@@ -337,7 +346,7 @@ export interface InstanceApi {
       context?: Record<string, unknown>;
     },
   ): Promise<InstanceRecord>;
-  close(id: string, outcome: 'succeeded' | 'failed' | 'cancelled'): Promise<InstanceRecord>;
+  close(id: string, outcome: 'succeeded' | 'failed' | 'cancelled' | 'compensated'): Promise<InstanceRecord>;
 }
 
 // ========== 审批 ==========
@@ -666,9 +675,86 @@ export interface ToolValueSchema {
  * 工具声明。只有 manifest.tools 里声明过、且场景注册了处理器的工具才能被调用，
  * 这是「超出能力声明或未授权工具的调用在内核层被拒」的判定依据。
  */
+/**
+ * 通用工具适配器声明。
+ *
+ * 只描述「调用方式 + 映射」，不含可执行代码：
+ *   - http：method/url/headers/query/body，字符串值 `:arg` 从工具入参取值；
+ *   - sql：单条参数化语句，命名参数 `:arg`；只允许访问本场景 `scn_<key>_*` 表；
+ *   - external：引用 `kernel_external_connections` 的外部连接登记（协议 + 端点 + 凭据引用），
+ *     由外部适配器契约执行读 / 写 / 探活；具体系统与厂商不进内核；
+ *   - script / message：仅声明契约，当前未启用，准入期直接给出可读拒绝原因。
+ * `output_map` 把适配器结果映射成工具出参（键 = 出参字段，值 = `body.x` / `rows.0.y` 等路径）。
+ */
+export type ToolAdapterKind = 'http' | 'sql' | 'script' | 'message' | 'external';
+
+/** 外部适配器的返回结构期望（HTTP 使用；状态码 + JSON + 关键字段类型） */
+export interface ExternalExpectSpec {
+  status?: number[];
+  json?: boolean;
+  fields?: Record<string, 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array' | 'null'>;
+}
+
+/**
+ * 外部适配器的一次请求声明。HTTP 与工业协议共用结构：
+ * 字符串值支持 `:arg` 从工具入参取值，避免把业务值写死在 manifest。
+ */
+export interface ExternalRequestSpec {
+  /** HTTP：方法 / 路径 / 查询 / 请求体 */
+  method?: string;
+  path?: string;
+  query?: Record<string, string>;
+  body?: unknown;
+  /** 工业协议：功能码 3 读 / 6 单写 / 16 多写，寄存器地址与值 */
+  function?: number;
+  address?: number;
+  count?: number;
+  values?: unknown[];
+  /** 写后回读校验（工业协议默认 true） */
+  verify?: boolean;
+  /** 回读比对：键 = 回读结果里的字段路径，值 = 入参字段名；两者不一致即判回读失败 */
+  match?: Record<string, string>;
+  /** HTTP 返回结构期望 */
+  expect?: ExternalExpectSpec;
+}
+
+export interface ToolAdapterSpec {
+  kind: ToolAdapterKind;
+  /** HTTP */
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  url?: string;
+  /** 静态头；值支持 `env:NAME` 从环境变量读取，避免把密钥写进 manifest */
+  headers?: Record<string, string>;
+  query?: Record<string, string>;
+  /** 请求体模板；`:` 前缀字符串从入参取值 */
+  body?: unknown;
+  /** 默认拒绝私网/回环地址；显式开启需在准入审批时说明用途 */
+  allow_private_host?: boolean;
+  /** SQL：单条语句，命名参数绑定，不允许拼接字符串 */
+  sql?: string;
+  /** 外部确定性系统：连接登记 key（凭据只存在登记里，且仅允许 env: 引用） */
+  connection_ref?: string;
+  operation?: 'read' | 'write' | 'health';
+  request?: ExternalRequestSpec;
+  /** 写操作的回读请求；tool.readback=true 时由声明式场景包自动注册回读处理器 */
+  readback_request?: ExternalRequestSpec;
+  /** 适配器级超时（毫秒，默认 10000，上限 60000） */
+  timeout_ms?: number;
+  /** 出参映射：键 = 工具出参字段，值 = 适配器结果路径 */
+  output_map?: Record<string, string>;
+}
+
 export interface ManifestTool {
   name: string;
   description?: string;
+  /**
+   * 通用适配器声明（可选）。
+   *
+   * 声明后由内核适配器生成工具处理器，仍然只能经统一工具出口调用：
+   * 鉴权、入参结构、策略闸门、预演、幂等、限幅、限速、重试、熔断、回读、截断、审计
+   * 一律不绕过。manifest 只描述「怎么调用 + 入参/出参映射」，不携带代码。
+   */
+  adapter?: ToolAdapterSpec;
   /** 调用该工具需要的前置动作名；必须已在 permissions.actions 中声明 */
   action?: string;
   /** 单次调用计入形态 B 预算的成本（默认 1） */
@@ -992,6 +1078,11 @@ export interface ManifestPolicy {
   key: string;
   version: number;
   rules: PolicyRule[];
+  /**
+   * 受限条件树（可选）：声明后以条件树为唯一判定源，支持 and/or 嵌套与
+   * 时间窗 / 频率聚合；rules 仅作为扁平规则的兼容形态保留。
+   */
+  condition?: PolicyCondition;
   default?: PolicyDecision;
   /** 策略不适用于本次输入时的短路条件（未命中 → 直接放行） */
   applies_when?: PolicyRule;
@@ -1019,6 +1110,11 @@ export interface ScenarioManifest {
   version: string;
   kernel_api: string;
   primary_shape: ShapeType;
+  /**
+   * 声明式场景标记：true 表示该版本由内核适配器解释执行（无代码包），
+   * bootstrap 会从 kernel_scenario_versions 读取已批准版本并按清单生成场景包。
+   */
+  declarative?: boolean;
   /**
    * 场景启动闸门：内核在创建实例之前强制求值，场景不能自行决定是否调用。
    * on_reject 必须是 manifest.states 中的状态（拒绝时实例进入该状态）。
@@ -1072,6 +1168,18 @@ export interface SafeRevertDeclaration {
   targets?: string[];
   /** 触发条件：缺省 failed + rejected */
   on?: Array<'failed' | 'rejected'>;
+  /**
+   * 异常回退的通知对象（角色或指定人）。
+   * 声明后由内核在补偿失败 / 安全回退 / 死信 / 审批超时时统一投递，
+   * 场景处理器不需要自己通知。
+   * 缺失时内核默认通知本租户管理员（并在审计里标注 default），不会静默丢弃。
+   */
+  notify?: {
+    /** 角色（admin / member / viewer），按租户内该角色成员展开 */
+    roles?: Role[];
+    /** 指定用户 id（必须在同一租户内） */
+    users?: string[];
+  };
 }
 
 export type ScenarioHandler = (

@@ -41,10 +41,17 @@ export { ensureQuotaPolicies } from './quota';
 export {
   loadPolicyFromDb,
   previewPolicy,
+  arbitratePolicy,
+  validatePolicyCondition,
+  evaluatePolicyCondition,
   type PolicyDecision,
   type PolicyDraft,
+  type PolicyEvalContext,
   type PolicyPreview,
   type PolicyRuleEvaluation,
+  type PolicyCondition,
+  type ConditionEvaluation,
+  type AggregateDetail,
 } from './policy';
 export {
   EVENT_KEY_PATTERN,

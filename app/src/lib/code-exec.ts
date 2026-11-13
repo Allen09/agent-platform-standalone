@@ -27,7 +27,8 @@
 // 用非 node: 前缀写法：edge bundle 编译 instrumentation → scheduler → engine 依赖链时，
 // node: 前缀会报 UnhandledSchemeError；对应模块已加入 next.config 的 resolve.fallback。
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
-import { mkdtemp, rm, writeFile } from 'fs/promises';
+import { existsSync, mkdirSync, rmdirSync } from 'fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
 
@@ -51,11 +52,25 @@ export interface CodeExecLimits {
   maxOutputBytes: number;
   maxCodeBytes: number;
   memoryLimitMb: number;
+  /** CPU 配额（百分比，100 = 1 核；仅 cgroup v2 可强制） */
+  cpuPercent: number;
+  /** 进程数上限（cgroup pids.max / ulimit -u） */
+  pidsMax: number;
 }
 
 /** 本环境实际能提供的沙箱能力（用于报告与运行记录，不做美化） */
+export type SandboxIsolationLevel =
+  | 'L0_none'
+  | 'L1_process'
+  | 'L2_namespace'
+  | 'L3_bubblewrap'
+  | 'L4_cgroup';
+
 export interface SandboxCapabilities {
   platform: string;
+  /** 当前实际隔离等级（L1 起；能力缺失时逐级降级，见 degraded） */
+  level: SandboxIsolationLevel;
+  levelName: string;
   processIsolation: boolean;
   tempWorkdir: boolean;
   envWhitelist: string[];
@@ -63,7 +78,26 @@ export interface SandboxCapabilities {
   networkIsolationDetail: string;
   memoryLimit: boolean;
   memoryLimitDetail: string;
+  memoryLimitMb: number;
+  cpuLimit: boolean;
+  cpuLimitDetail: string;
+  cpuPercent: number;
+  pidsLimit: boolean;
+  pidsLimitDetail: string;
+  pidsMax: number;
+  readOnlyRoot: boolean;
+  readOnlyRootDetail: string;
+  timeoutKill: boolean;
+  outputLimit: boolean;
+  scriptLimit: boolean;
   staticAnalysis: 'ast' | 'text';
+  /** 探测结果（用于解释等级来源，不是能力声明） */
+  bwrapAvailable: boolean;
+  unshareAvailable: boolean;
+  ulimitAvailable: boolean;
+  cgroupUsable: boolean;
+  /** 未生效或运行期降级的原因；空数组表示声明能力全部生效 */
+  degraded: string[];
 }
 
 export interface CodeExecSuccess {
@@ -92,7 +126,9 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024; // 1 MiB
 const DEFAULT_MAX_CODE_BYTES = 128 * 1024; // 128 KiB
-const DEFAULT_MEMORY_LIMIT_MB = 1024;
+const DEFAULT_MEMORY_LIMIT_MB = 2048;
+const DEFAULT_CPU_PERCENT = 200;
+const DEFAULT_PIDS_MAX = 64;
 const STDERR_STORE_BYTES = 64 * 1024;
 
 function envInt(name: string, fallback: number, min: number, max: number): number {
@@ -106,7 +142,11 @@ export function getCodeExecLimits(): CodeExecLimits {
     timeoutMs: envInt('CODE_EXEC_TIMEOUT_MS', DEFAULT_TIMEOUT_MS, 100, MAX_TIMEOUT_MS),
     maxOutputBytes: envInt('CODE_EXEC_MAX_OUTPUT_BYTES', DEFAULT_MAX_OUTPUT_BYTES, 1024, 16 * 1024 * 1024),
     maxCodeBytes: envInt('CODE_EXEC_MAX_CODE_BYTES', DEFAULT_MAX_CODE_BYTES, 1024, 1024 * 1024),
-    memoryLimitMb: envInt('CODE_EXEC_MEMORY_MB', DEFAULT_MEMORY_LIMIT_MB, 128, 8192),
+    // 下限 256 MiB：低于该值连 Python 基础解释器 + 常用科学计算库都可能加载失败；
+    // 具体阈值由 `scripts/sandbox-verify-linux.sh` 在目标机实测（见报告）。
+    memoryLimitMb: envInt('CODE_EXEC_MEMORY_MB', DEFAULT_MEMORY_LIMIT_MB, 256, 8192),
+    cpuPercent: envInt('CODE_EXEC_CPU_PERCENT', DEFAULT_CPU_PERCENT, 25, 800),
+    pidsMax: envInt('CODE_EXEC_PIDS_MAX', DEFAULT_PIDS_MAX, 8, 1024),
   };
 }
 
@@ -456,36 +496,131 @@ export async function validateCodeNodesInGraph(graph: unknown): Promise<string[]
 
 // ========== 沙箱能力探测 ==========
 
+const LEVEL_NAME: Record<SandboxIsolationLevel, string> = {
+  L0_none: '无 OS 级隔离',
+  L1_process: '独立进程 + 私有临时目录 + 超时杀进程树',
+  L2_namespace: 'L1 + 网络命名空间 + rlimit（内存/进程数）',
+  L3_bubblewrap: 'L2 + 只读根 + PID/IPC/UTS 命名空间 + 绑定工作目录',
+  L4_cgroup: 'L3 + cgroup v2（内存/CPU/进程数）',
+};
+
+export function isolationLevelName(level: SandboxIsolationLevel): string {
+  return LEVEL_NAME[level];
+}
+
+function probeCommand(cmd: string, args: string[], timeout = 3000): boolean {
+  try {
+    const r = spawnSync(cmd, args, { timeout, stdio: 'ignore', windowsHide: true });
+    return r.error === undefined && r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/** cgroup v2 可用性：能创建子组、且 controllers 已启用（memory/pids/cpu 文件存在） */
+function probeCgroupV2(): { usable: boolean; detail: string } {
+  if (process.platform === 'win32') {
+    return { usable: false, detail: 'Windows：无 cgroup v2' };
+  }
+  const base = process.env.CODE_EXEC_CGROUP_ROOT?.trim() || '/sys/fs/cgroup';
+  if (!existsSync(`${base}/cgroup.controllers`)) {
+    return { usable: false, detail: `cgroup v2 未启用（${base}/cgroup.controllers 不存在）` };
+  }
+  const dir = `${base}/agent-code-exec-probe-${process.pid}`;
+  try {
+    mkdirSync(dir, { recursive: true });
+    const required = ['memory.max', 'pids.max', 'cpu.max'];
+    const missing = required.filter((name) => !existsSync(`${dir}/${name}`));
+    rmdirSync(dir);
+    if (missing.length > 0) {
+      return {
+        usable: false,
+        detail: `cgroup v2 可创建子组，但 controllers 未启用：缺少 ${missing.join('/')}（需在父级 cgroup.subtree_control 启用）`,
+      };
+    }
+    return { usable: true, detail: 'cgroup v2 可创建子组且 memory/pids/cpu controllers 可用' };
+  } catch (err) {
+    try {
+      rmdirSync(dir);
+    } catch {
+      // ignore
+    }
+    return {
+      usable: false,
+      detail: `cgroup v2 子组创建失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 let capabilitiesPromise: Promise<SandboxCapabilities> | null = null;
 
 async function probeCapabilities(): Promise<SandboxCapabilities> {
   const platform = process.platform;
-  let networkIsolation = false;
-  let networkIsolationDetail = '';
-  let memoryLimit = false;
-  let memoryLimitDetail = '';
+  const limits = getCodeExecLimits();
+  const degraded: string[] = [];
+
+  let bwrapAvailable = false;
+  let unshareAvailable = false;
+  let ulimitAvailable = false;
+  let cgroup = { usable: false, detail: '' };
 
   if (platform === 'win32') {
-    networkIsolationDetail = '本机为 Windows：无 unshare -n / 网络命名空间支持，本环境无法强制断网（仅静态拒绝网络相关模块）';
-    memoryLimitDetail = '本机为 Windows：未接入 Job Object，本环境无法强制内存上限';
+    degraded.push(
+      'Windows：无命名空间/只读根/网络隔离/内存与 CPU 上限；仅进程隔离 + 静态检查 + 超时 + 输出上限生效',
+    );
   } else {
-    const unshareProbe = spawnSync('unshare', ['-n', 'true'], { timeout: 3000, stdio: 'ignore' });
-    networkIsolation = unshareProbe.error === undefined && unshareProbe.status === 0;
-    networkIsolationDetail = networkIsolation
-      ? 'Linux：unshare -n 探测成功，运行时强制网络命名空间隔离'
-      : 'Linux：unshare -n 探测失败（缺少权限或内核能力），本环境无法强制断网';
-    const ulimitProbe = spawnSync('sh', ['-c', 'ulimit -v 1024 && true'], {
-      timeout: 3000,
-      stdio: 'ignore',
-    });
-    memoryLimit = ulimitProbe.error === undefined && ulimitProbe.status === 0;
-    memoryLimitDetail = memoryLimit
-      ? 'Linux：通过 sh -c "ulimit -v" 设置地址空间上限（best-effort，本机未验证）'
-      : 'Linux：ulimit -v 探测失败，本环境无法强制内存上限';
+    bwrapAvailable = probeCommand('bwrap', [
+      '--ro-bind',
+      '/',
+      '/',
+      '--unshare-net',
+      '--die-with-parent',
+      '/bin/true',
+    ]);
+    unshareAvailable = probeCommand('unshare', ['-n', 'true']);
+    ulimitAvailable = probeCommand('sh', ['-c', 'ulimit -u 64 && ulimit -v 2097152']);
+    cgroup = probeCgroupV2();
+    if (!bwrapAvailable)
+      degraded.push('bubblewrap 不可用（未安装或无法创建命名空间）：无只读根与 PID 命名空间');
+    if (!unshareAvailable) degraded.push('unshare -n 不可用：无法强制网络命名空间隔离');
+    if (!cgroup.usable) degraded.push(`cgroup v2 限制未生效：${cgroup.detail}`);
+    if (!ulimitAvailable) degraded.push('ulimit 不可用：无法通过 rlimit 限制内存与进程数');
   }
+
+  let level: SandboxIsolationLevel = 'L1_process';
+  if (unshareAvailable) level = 'L2_namespace';
+  if (bwrapAvailable) level = 'L3_bubblewrap';
+  if (bwrapAvailable && cgroup.usable) level = 'L4_cgroup';
+
+  const networkIsolation = bwrapAvailable || unshareAvailable;
+  const readOnlyRoot = bwrapAvailable;
+  const memoryLimit = cgroup.usable || ulimitAvailable;
+  const cpuLimit = cgroup.usable;
+  const pidsLimit = cgroup.usable || ulimitAvailable;
+
+  let networkIsolationDetail = '';
+  if (bwrapAvailable) {
+    networkIsolationDetail = 'bubblewrap --unshare-net：运行时强制独立网络命名空间';
+  } else if (unshareAvailable) {
+    networkIsolationDetail = 'unshare -n 探测成功，运行时强制网络命名空间隔离';
+  } else if (platform === 'win32') {
+    networkIsolationDetail = 'Windows：本环境无法强制断网（仅静态拒绝网络相关模块）';
+  } else {
+    networkIsolationDetail = '未探测到 unshare -n / bubblewrap：本环境无法强制断网';
+  }
+
+  const memoryLimitDetail = cgroup.usable
+    ? `cgroup v2 memory.max=${limits.memoryLimitMb}MiB（RSS 口径，不限制虚拟地址空间）`
+    : ulimitAvailable
+      ? `sh -c "ulimit -v ${limits.memoryLimitMb * 1024}"（地址空间口径，best-effort）`
+      : platform === 'win32'
+        ? 'Windows：未接入 Job Object，本环境无法强制内存上限'
+        : 'ulimit / cgroup 均不可用，本环境无法强制内存上限';
 
   return {
     platform,
+    level,
+    levelName: LEVEL_NAME[level],
     processIsolation: true,
     tempWorkdir: true,
     envWhitelist: [...ENV_WHITELIST],
@@ -493,15 +628,84 @@ async function probeCapabilities(): Promise<SandboxCapabilities> {
     networkIsolationDetail,
     memoryLimit,
     memoryLimitDetail,
+    memoryLimitMb: limits.memoryLimitMb,
+    cpuLimit,
+    cpuLimitDetail: cgroup.usable
+      ? `cgroup v2 cpu.max=${limits.cpuPercent}%`
+      : '无 cgroup v2：无法强制 CPU 配额（仅靠超时兜底）',
+    cpuPercent: limits.cpuPercent,
+    pidsLimit,
+    pidsLimitDetail: cgroup.usable
+      ? `cgroup v2 pids.max=${limits.pidsMax}，并叠加 ulimit -u`
+      : ulimitAvailable
+        ? `ulimit -u ${limits.pidsMax}`
+        : '无 cgroup / ulimit：无法限制进程数',
+    pidsMax: limits.pidsMax,
+    readOnlyRoot,
+    readOnlyRootDetail: readOnlyRoot
+      ? 'bubblewrap --ro-bind / /：根文件系统只读，工作目录单独可写'
+      : '无 bubblewrap：根文件系统可写（仅静态规则与工作目录隔离）',
+    timeoutKill: true,
+    outputLimit: true,
+    scriptLimit: true,
     // Python 走解释器内 ast 扫描；解释器缺失时运行期会直接报 PYTHON_UNAVAILABLE，
     // 保存期降级为文本规则。JavaScript 无内置 AST，使用模式规则。
     staticAnalysis: interpreterAvailable(pythonExecPath()) ? 'ast' : 'text',
+    bwrapAvailable,
+    unshareAvailable,
+    ulimitAvailable,
+    cgroupUsable: cgroup.usable,
+    degraded,
   };
 }
 
 export async function getSandboxCapabilities(): Promise<SandboxCapabilities> {
   if (!capabilitiesPromise) capabilitiesPromise = probeCapabilities();
   return capabilitiesPromise;
+}
+
+/** 运行期降级：cgroup 挂载失败等只能事后确认，结果必须如实反映实际生效能力 */
+export function degradeSandbox(
+  caps: SandboxCapabilities,
+  reasons: string[],
+  effective: {
+    level: SandboxIsolationLevel;
+    networkIsolation?: boolean;
+    memoryLimit?: boolean;
+    cpuLimit?: boolean;
+    pidsLimit?: boolean;
+    readOnlyRoot?: boolean;
+  },
+): SandboxCapabilities {
+  if (reasons.length === 0) return caps;
+  const level = effective.level;
+  const networkIsolation = effective.networkIsolation ?? caps.networkIsolation;
+  const memoryLimit = effective.memoryLimit ?? false;
+  const cpuLimit = effective.cpuLimit ?? false;
+  const pidsLimit = effective.pidsLimit ?? caps.pidsLimit;
+  const readOnlyRoot = effective.readOnlyRoot ?? false;
+  return {
+    ...caps,
+    level,
+    levelName: LEVEL_NAME[level],
+    networkIsolation,
+    networkIsolationDetail: networkIsolation
+      ? `${caps.networkIsolationDetail}（运行期降级后仍生效）`
+      : `${caps.networkIsolationDetail}；运行期降级后未生效`,
+    memoryLimit,
+    memoryLimitDetail: memoryLimit
+      ? caps.memoryLimitDetail
+      : `${caps.memoryLimitDetail}；运行期未生效`,
+    cpuLimit,
+    cpuLimitDetail: cpuLimit ? caps.cpuLimitDetail : 'cgroup 运行期不可用：CPU 配额未生效（仅超时兜底）',
+    pidsLimit,
+    pidsLimitDetail: pidsLimit ? caps.pidsLimitDetail : '运行期未生效：无法限制进程数',
+    readOnlyRoot,
+    readOnlyRootDetail: readOnlyRoot
+      ? caps.readOnlyRootDetail
+      : '运行期未生效：根文件系统可写',
+    degraded: [...caps.degraded, ...reasons],
+  };
 }
 
 // ========== 子进程执行 ==========
@@ -560,27 +764,222 @@ interface RunOutcome {
   durationMs: number;
 }
 
-function buildCommand(
-  language: CodeLanguage,
-  scriptPath: string,
-  caps: SandboxCapabilities,
-  limits: CodeExecLimits,
-): { cmd: string; args: string[]; shell: boolean } {
-  const base = language === 'python' ? pythonExecPath() : jsExecPath();
-  if (process.platform === 'win32') {
-    return { cmd: base, args: [scriptPath], shell: false };
+export interface SandboxCommandPlan {
+  cmd: string;
+  args: string[];
+  shell: boolean;
+  level: SandboxIsolationLevel;
+  usesBubblewrap: boolean;
+  usesUnshare: boolean;
+  usesUlimitMemory: boolean;
+  usesUlimitPids: boolean;
+  /** 沙箱内脚本路径（bubblewrap 下是 /work/main.py） */
+  scriptPathInSandbox: string;
+  degraded: string[];
+}
+
+/**
+ * 组装执行命令（纯函数，便于用注入的能力矩阵单测）。
+ *
+ * 等级与命令的对应关系：
+ *   - L1：直接 exec 解释器（进程隔离 + 私有 cwd + env 白名单 + 超时杀进程树）；
+ *   - L2：unshare -n 包一层 + sh -c 'ulimit -v / -u; exec ...'；
+ *   - L3：bubblewrap：只读根、tmpfs /tmp、bind 工作目录、unshare net/pid/ipc/uts、die-with-parent；
+ *   - L4：L3 + cgroup v2（memory.max / cpu.max / pids.max，由 attachCgroup 在 spawn 后挂载）。
+ * 只有能力矩阵里实际可用的项才会写进命令；缺失项只降级并记录原因，不假装生效。
+ */
+export function buildSandboxCommand(input: {
+  execPath: string;
+  scriptPath: string;
+  workDir: string;
+  caps: Pick<
+    SandboxCapabilities,
+    | 'platform'
+    | 'level'
+    | 'networkIsolation'
+    | 'memoryLimit'
+    | 'cpuLimit'
+    | 'pidsLimit'
+    | 'readOnlyRoot'
+    | 'bwrapAvailable'
+    | 'unshareAvailable'
+    | 'ulimitAvailable'
+    | 'cgroupUsable'
+  >;
+  limits: CodeExecLimits;
+  /** 内存上限是否已由 cgroup 承担（承担时不再叠加 ulimit -v，避免误杀） */
+  memoryByCgroup: boolean;
+}): SandboxCommandPlan {
+  const { caps, limits } = input;
+  const degraded: string[] = [];
+  const level = caps.level;
+  if (caps.platform === 'win32' || level === 'L1_process') {
+    return {
+      cmd: input.execPath,
+      args: [input.scriptPath],
+      shell: false,
+      level: caps.platform === 'win32' ? 'L1_process' : level,
+      usesBubblewrap: false,
+      usesUnshare: false,
+      usesUlimitMemory: false,
+      usesUlimitPids: false,
+      scriptPathInSandbox: input.scriptPath,
+      degraded,
+    };
   }
-  let cmd = base;
-  let args = [scriptPath];
-  if (caps.memoryLimit) {
-    const kb = limits.memoryLimitMb * 1024;
-    cmd = 'sh';
-    args = ['-c', `ulimit -v ${kb}; exec "$0" "$@"`, base, scriptPath];
+
+  const useUlimitPids = caps.pidsLimit && caps.ulimitAvailable;
+  const useUlimitMemory = caps.memoryLimit && !input.memoryByCgroup && caps.ulimitAvailable;
+  if (caps.memoryLimit && !input.memoryByCgroup && !caps.ulimitAvailable) {
+    degraded.push('内存上限未生效：cgroup 不可用且 ulimit 不可用');
   }
-  if (caps.networkIsolation) {
-    return { cmd: 'unshare', args: ['-n', cmd, ...args], shell: false };
+  if (caps.pidsLimit && !caps.ulimitAvailable && !caps.cgroupUsable) {
+    degraded.push('进程数上限未生效：cgroup 与 ulimit 均不可用');
   }
-  return { cmd, args, shell: false };
+
+  const shellParts: string[] = [];
+  if (useUlimitMemory) shellParts.push(`ulimit -v ${limits.memoryLimitMb * 1024}`);
+  if (useUlimitPids) shellParts.push(`ulimit -u ${limits.pidsMax}`);
+  shellParts.push('exec "$0" "$@"');
+  const shellScript = shellParts.join('; ');
+
+  const usesBubblewrap = caps.bwrapAvailable && (level === 'L3_bubblewrap' || level === 'L4_cgroup');
+  if (usesBubblewrap) {
+    const sandboxScript = `/work/${path.basename(input.scriptPath)}`;
+    const args = [
+      '--die-with-parent',
+      '--unshare-net',
+      '--unshare-pid',
+      '--unshare-ipc',
+      '--unshare-uts',
+      '--ro-bind',
+      '/',
+      '/',
+      '--dev',
+      '/dev',
+      '--proc',
+      '/proc',
+      '--tmpfs',
+      '/tmp',
+      '--bind',
+      input.workDir,
+      '/work',
+      '--chdir',
+      '/work',
+      '--cap-drop',
+      'ALL',
+      '--setenv',
+      'HOME',
+      '/work',
+      '--setenv',
+      'TMPDIR',
+      '/work',
+      '--setenv',
+      'TEMP',
+      '/work',
+      '--setenv',
+      'TMP',
+      '/work',
+      '--',
+      'sh',
+      '-c',
+      shellScript,
+      input.execPath,
+      sandboxScript,
+    ];
+    return {
+      cmd: 'bwrap',
+      args,
+      shell: false,
+      level,
+      usesBubblewrap: true,
+      usesUnshare: false,
+      usesUlimitMemory: useUlimitMemory,
+      usesUlimitPids: useUlimitPids,
+      scriptPathInSandbox: sandboxScript,
+      degraded,
+    };
+  }
+
+  const inner = ['sh', '-c', shellScript, input.execPath, input.scriptPath];
+  if (caps.networkIsolation && caps.unshareAvailable) {
+    return {
+      cmd: 'unshare',
+      args: ['-n', ...inner],
+      shell: false,
+      level: level === 'L3_bubblewrap' || level === 'L4_cgroup' ? 'L2_namespace' : level,
+      usesBubblewrap: false,
+      usesUnshare: true,
+      usesUlimitMemory: useUlimitMemory,
+      usesUlimitPids: useUlimitPids,
+      scriptPathInSandbox: input.scriptPath,
+      degraded: [
+        ...degraded,
+        'bubblewrap 未生效：无只读根与 PID 命名空间，等级降为 L2',
+      ],
+    };
+  }
+
+  return {
+    cmd: 'sh',
+    args: ['-c', shellScript, input.execPath, input.scriptPath],
+    shell: false,
+    level: 'L1_process',
+    usesBubblewrap: false,
+    usesUnshare: false,
+    usesUlimitMemory: useUlimitMemory,
+    usesUlimitPids: useUlimitPids,
+    scriptPathInSandbox: input.scriptPath,
+    degraded: [...degraded, '网络命名空间不可用：等级降为 L1'],
+  };
+}
+
+// ========== cgroup v2（运行期挂载，失败如实降级） ==========
+
+export interface CgroupAttachResult {
+  ok: boolean;
+  dir: string;
+  detail: string;
+}
+
+function cgroupRoot(): string {
+  return process.env.CODE_EXEC_CGROUP_ROOT?.trim() || '/sys/fs/cgroup';
+}
+
+/** 为一次执行创建 cgroup 子组并挂入进程；任何一步失败都返回 ok=false 并清理 */
+export async function attachCgroup(pid: number, limits: CodeExecLimits): Promise<CgroupAttachResult> {
+  if (process.platform === 'win32') return { ok: false, dir: '', detail: 'Windows：无 cgroup v2' };
+  const dir = `${cgroupRoot()}/agent-code-exec/${process.pid}-${Date.now().toString(36)}`;
+  try {
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/memory.max`, String(limits.memoryLimitMb * 1024 * 1024));
+    await writeFile(`${dir}/pids.max`, String(limits.pidsMax));
+    await writeFile(`${dir}/cpu.max`, `${limits.cpuPercent * 1000} 100000`);
+    await writeFile(`${dir}/cgroup.procs`, String(pid));
+    return { ok: true, dir, detail: `cgroup v2 已挂载：${dir}` };
+  } catch (err) {
+    await cleanupCgroup(dir);
+    return {
+      ok: false,
+      dir: '',
+      detail: `cgroup v2 挂载失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export async function cleanupCgroup(dir: string): Promise<void> {
+  if (!dir) return;
+  try {
+    // cgroup v2：一次杀掉组内所有进程，再删目录
+    await writeFile(`${dir}/cgroup.kill`, '1');
+  } catch {
+    // ignore
+  }
+  try {
+    await rm(dir, { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
 }
 
 async function runChild(
@@ -589,6 +988,7 @@ async function runChild(
   workDir: string,
   stdinPayload: string,
   limits: CodeExecLimits,
+  onSpawn?: (child: ChildProcess) => void,
 ): Promise<RunOutcome> {
   const started = Date.now();
   return new Promise<RunOutcome>((resolve) => {
@@ -599,6 +999,7 @@ async function runChild(
       windowsHide: true,
       detached: process.platform !== 'win32',
     });
+    onSpawn?.(child);
 
     let stdoutBytes = 0;
     let stderrBytes = 0;
@@ -759,15 +1160,81 @@ export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecRe
   const workDir = await mkdtemp(path.join(tmpdir(), 'code-exec-'));
   const scriptPath = path.join(workDir, language === 'python' ? 'main.py' : 'main.mjs');
 
+  let cgroupDir = '';
+  let effectiveCaps = caps;
   try {
     await writeFile(scriptPath, code, 'utf8');
-    const { cmd, args } = buildCommand(language, scriptPath, caps, runLimits);
-    const outcome = await runChild(cmd, args, workDir, payload, runLimits);
+    const execPath = language === 'python' ? pythonExecPath() : jsExecPath();
+    const planFor = (c: SandboxCapabilities, memoryByCgroup: boolean): SandboxCommandPlan =>
+      buildSandboxCommand({
+        execPath,
+        scriptPath,
+        workDir,
+        caps: c,
+        limits: runLimits,
+        memoryByCgroup,
+      });
+
+    let attachPromise: Promise<CgroupAttachResult> | null = null;
+    let attachResult: CgroupAttachResult | null = null;
+    const runPlan = (plan: SandboxCommandPlan) =>
+      runChild(plan.cmd, plan.args, workDir, payload, runLimits, (child) => {
+        if (child.pid && caps.cgroupUsable && process.platform !== 'win32') {
+          attachPromise = attachCgroup(child.pid, runLimits);
+        }
+      });
+
+    const plan = planFor(caps, caps.cgroupUsable);
+    let outcome = await runPlan(plan);
+
+    if (attachPromise) {
+      const cg = await attachPromise as CgroupAttachResult;
+      attachResult = cg;
+      if (cg.ok) cgroupDir = cg.dir;
+      else {
+        effectiveCaps = degradeSandbox(caps, [cg.detail], {
+          level: caps.bwrapAvailable
+            ? 'L3_bubblewrap'
+            : caps.networkIsolation
+              ? 'L2_namespace'
+              : 'L1_process',
+          networkIsolation: caps.networkIsolation,
+          memoryLimit: false,
+          cpuLimit: false,
+          pidsLimit: caps.ulimitAvailable,
+          readOnlyRoot: caps.bwrapAvailable,
+        });
+      }
+    }
+
+    // bubblewrap 在目标机缺失/无权限时，运行期降级到 L2/L1 并如实标注
+    const toolingCodes = ['ENOENT', 'EACCES', 'EPERM'];
+    if (outcome.spawnError && plan.usesBubblewrap && toolingCodes.includes((outcome.spawnError as NodeJS.ErrnoException).code ?? '')) {
+      const fallbackLevel: SandboxIsolationLevel = caps.networkIsolation ? 'L2_namespace' : 'L1_process';
+      const fallbackCaps = degradeSandbox(
+        caps,
+        [
+          `bubblewrap 启动失败（${(outcome.spawnError as NodeJS.ErrnoException).code}）：已降级到 ${fallbackLevel}`,
+        ],
+        {
+          level: fallbackLevel,
+          networkIsolation: caps.networkIsolation,
+          memoryLimit: caps.ulimitAvailable,
+          cpuLimit: false,
+          pidsLimit: caps.ulimitAvailable,
+          readOnlyRoot: false,
+        },
+      );
+      const fallbackPlan = planFor(fallbackCaps, attachResult?.ok === true);
+      outcome = await runPlan(fallbackPlan);
+      effectiveCaps = fallbackCaps;
+    }
+
     const base = {
       stdout: outcome.stdout,
       stderr: outcome.stderr,
       durationMs: outcome.durationMs,
-      capabilities: caps,
+      capabilities: effectiveCaps,
     };
 
     if (outcome.spawnError) {
@@ -776,7 +1243,7 @@ export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecRe
         ok: false,
         code: missing ? (language === 'python' ? 'PYTHON_UNAVAILABLE' : 'JS_UNAVAILABLE') : 'CODE_EXEC_FAILED',
         message: missing
-          ? `解释器不可用：${cmd}`
+          ? `执行入口不可用：${plan.cmd}`
           : `子进程启动失败：${outcome.spawnError.message}`,
         ...base,
       };
@@ -843,6 +1310,7 @@ export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecRe
       durationMs: Date.now() - started,
     };
   } finally {
+    await cleanupCgroup(cgroupDir);
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }

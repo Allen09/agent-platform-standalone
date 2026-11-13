@@ -390,12 +390,16 @@ export function createToolsApi(input: {
     }
 
     const ctx = getCtx();
-    const arbitration = arbitratePolicy(policy, {
+    const arbitration = await arbitratePolicy(policy, {
       ...toolArgs,
       actor_id: ctx.actor.id,
       actor_role: ctx.actor.role,
       tenant_id: ctx.tenantId,
       instance_id: ctx.instanceId,
+    }, {
+      tenantId: ctx.tenantId,
+      scenarioKey: ctx.scenarioKey,
+      instanceId: ctx.instanceId,
     });
 
     // 需要人工确认时，把仍然有效的预演结果一并附上，审批卡可直接引用预期影响 / 差异 / 风险项

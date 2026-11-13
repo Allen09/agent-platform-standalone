@@ -1,4 +1,5 @@
 import { getDbPool, queryDb } from '@/lib/db';
+import { getAlertThresholds, type AlertKey } from '../alerts/defaults';
 import { createAuditApi } from '../audit';
 import { KernelError } from '../errors';
 import { newId } from '../util';
@@ -255,14 +256,18 @@ export interface CapacitySnapshot {
     rejection_rate: number;
     queue_depth: number;
     probe_failures: number;
+    approval_timeout: number;
+    compensation_failures: number;
   };
 }
 
-export const ALERT_THRESHOLDS = {
+export const ALERT_THRESHOLDS: Record<AlertKey, number> = {
   dead_letter_backlog: Number(process.env.KERNEL_ALERT_DEADLETTER_BACKLOG ?? 10),
   rejection_rate: Number(process.env.KERNEL_ALERT_REJECTION_RATE ?? 0.05),
   queue_depth: Number(process.env.KERNEL_ALERT_QUEUE_DEPTH ?? 1000),
   probe_failures: Number(process.env.KERNEL_ALERT_PROBE_FAILURES ?? 1),
+  approval_timeout: 1,
+  compensation_failures: 1,
 };
 
 /** 容量与告警聚合（严格本租户） */
@@ -270,6 +275,8 @@ export async function capacitySnapshot(
   tenantId: string,
   probe?: { failures: number },
 ): Promise<CapacitySnapshot> {
+  const thresholds = await getAlertThresholds(tenantId).catch(() => null);
+  const thresholdOf = (key: AlertKey): number => thresholds?.[key].threshold ?? ALERT_THRESHOLDS[key];
   const [statusRows, leaseRows, limitRows, instanceRows, toolRows, auditRows, rejectionRows] =
     await Promise.all([
       queryDb<{ status: string; count: string }>(
@@ -337,33 +344,33 @@ export async function capacitySnapshot(
       name: 'dead_letter_backlog',
       metric: 'kernel_jobs.status=dead',
       current: deadLetters,
-      threshold: ALERT_THRESHOLDS.dead_letter_backlog,
+      threshold: thresholdOf('dead_letter_backlog'),
       window: 'current',
-      breached: deadLetters >= ALERT_THRESHOLDS.dead_letter_backlog,
+      breached: deadLetters >= thresholdOf('dead_letter_backlog'),
     },
     {
       name: 'rejection_rate',
       metric: 'rejections / (rejections + tool.invoked)',
       current: rejectionRate,
-      threshold: ALERT_THRESHOLDS.rejection_rate,
+      threshold: thresholdOf('rejection_rate'),
       window: '1h',
-      breached: rejectionRate >= ALERT_THRESHOLDS.rejection_rate,
+      breached: rejectionRate >= thresholdOf('rejection_rate'),
     },
     {
       name: 'queue_depth',
       metric: 'kernel_jobs.status in (queued,running)',
       current: depth,
-      threshold: ALERT_THRESHOLDS.queue_depth,
+      threshold: thresholdOf('queue_depth'),
       window: 'current',
-      breached: depth >= ALERT_THRESHOLDS.queue_depth,
+      breached: depth >= thresholdOf('queue_depth'),
     },
     {
       name: 'probe_failures',
       metric: 'readiness probe failures since start',
       current: probeFailures,
-      threshold: ALERT_THRESHOLDS.probe_failures,
+      threshold: thresholdOf('probe_failures'),
       window: 'process',
-      breached: probeFailures >= ALERT_THRESHOLDS.probe_failures,
+      breached: probeFailures >= thresholdOf('probe_failures'),
     },
   ];
 
@@ -399,7 +406,14 @@ export async function capacitySnapshot(
       })),
     },
     alerts,
-    alert_thresholds: ALERT_THRESHOLDS,
+    alert_thresholds: {
+      dead_letter_backlog: thresholdOf('dead_letter_backlog'),
+      rejection_rate: thresholdOf('rejection_rate'),
+      queue_depth: thresholdOf('queue_depth'),
+      probe_failures: thresholdOf('probe_failures'),
+      approval_timeout: thresholdOf('approval_timeout'),
+      compensation_failures: thresholdOf('compensation_failures'),
+    },
   };
 }
 

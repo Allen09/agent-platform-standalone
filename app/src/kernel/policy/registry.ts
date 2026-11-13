@@ -1,4 +1,4 @@
-import { getDbPool } from '@/lib/db';
+﻿import { getDbPool, queryDb } from '@/lib/db';
 import type {
   PolicyDecision,
   PolicyOperator,
@@ -9,6 +9,7 @@ import type {
 } from '../contracts';
 import { KernelError } from '../errors';
 import { newId, sha256, stableStringify } from '../util';
+import { validatePolicyCondition, type PolicyCondition } from './conditions';
 
 /**
  * 策略库（K2 表化）。
@@ -62,6 +63,7 @@ interface PolicyDefinitionRow {
   status: PolicyStatus;
   default_decision: PolicyDecision;
   applies_when: PolicyRule | null;
+  condition: PolicyCondition | null;
   safety_level: SafetyLevel;
   approver_role: Role | null;
   description: string | null;
@@ -70,6 +72,7 @@ interface PolicyDefinitionRow {
   created_by: string | null;
   created_at: Date | string;
   updated_at: Date | string;
+  active_revision: number | null;
 }
 
 interface PolicyRuleRow {
@@ -90,10 +93,13 @@ export interface PolicyDefinition {
   status: PolicyStatus;
   defaultDecision: PolicyDecision;
   appliesWhen: PolicyRule | null;
+  condition: PolicyCondition | null;
   safetyLevel: SafetyLevel;
   approverRole: Role | null;
   description: string | null;
   revision: number;
+  /** 当前对「未被灰度覆盖流量」生效的修订号（灰度期间等于旧修订） */
+  activeRevision: number;
   checksum: string | null;
   createdBy: string | null;
   createdAt: string;
@@ -102,28 +108,31 @@ export interface PolicyDefinition {
 }
 
 /** 变更日志里的快照（回滚的事实源，不含 id/时间等运行时字段） */
-interface PolicySnapshot {
+export interface PolicySnapshot {
   status: PolicyStatus;
   default_decision: PolicyDecision;
   applies_when: PolicyRule | null;
+  condition?: PolicyCondition | null;
   safety_level: SafetyLevel;
   approver_role: Role | null;
   description: string | null;
   rules: PolicyRule[];
 }
 
-const DEF_COLUMNS = `id, key, version, scope_type, scope_key, status, default_decision, applies_when,
-  safety_level, approver_role, description, revision, checksum, created_by, created_at, updated_at`;
+const DEF_COLUMNS = `id, key, version, scope_type, scope_key, status, default_decision, applies_when, condition,
+  safety_level, approver_role, description, revision, active_revision, checksum, created_by, created_at, updated_at`;
 
 function iso(value: Date | string): string {
   return new Date(value).toISOString();
 }
 
-function snapshotOf(def: PolicyDefinition): PolicySnapshot {
+export function policySnapshotOf(def: PolicyDefinition): PolicySnapshot {
   return {
     status: def.status,
     default_decision: def.defaultDecision,
     applies_when: def.appliesWhen,
+    // 未声明条件时不写该键，保持历史 checksum 不变（stableStringify 跳过 undefined）
+    condition: def.condition ?? undefined,
     safety_level: def.safetyLevel,
     approver_role: def.approverRole,
     description: def.description,
@@ -135,6 +144,26 @@ function checksumOf(snapshot: PolicySnapshot): string {
   return sha256(stableStringify(snapshot));
 }
 
+/**
+ * 变更日志里的 after 可能带审计附加字段（例如 rollback 写了 rolled_back_to）。
+ * 这里只取策略内容的规范字段再算摘要，保证展示的 checksum 与 policy_defs.checksum 同源，
+ * 不会因为多一个审计键而让「回滚目标 checksum」与「该 revision 的真实 checksum」对不上。
+ */
+function checksumOfStoredSnapshot(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  return checksumOf({
+    status: (raw.status as PolicyStatus) ?? 'active',
+    default_decision: (raw.default_decision as PolicyDecision) ?? 'reject',
+    applies_when: (raw.applies_when as PolicyRule | null) ?? null,
+    condition: (raw.condition as PolicyCondition | null) ?? undefined,
+    safety_level: (raw.safety_level as SafetyLevel) ?? 'medium',
+    approver_role: (raw.approver_role as Role | null) ?? null,
+    description: (raw.description as string | null) ?? null,
+    rules: Array.isArray(raw.rules) ? (raw.rules as PolicyRule[]) : [],
+  });
+}
+
 function validateKey(key: string): void {
   if (!KEY_PATTERN.test(key)) {
     throw new KernelError('POLICY_DEFINITION_INVALID', `策略 key 不合法：${key}`, {
@@ -143,7 +172,7 @@ function validateKey(key: string): void {
   }
 }
 
-function validateRules(rules: PolicyRuleInput[]): PolicyRule[] {
+export function validatePolicyRules(rules: PolicyRuleInput[]): PolicyRule[] {
   // 允许 0 条规则：闸门类策略可以只声明 applies_when 与默认处置（无规则 = 不拦截）
   if (!Array.isArray(rules)) {
     throw new KernelError('POLICY_DEFINITION_INVALID', 'rules 必须是数组', {
@@ -233,10 +262,12 @@ async function mapDefinition(
     status: row.status,
     defaultDecision: row.default_decision,
     appliesWhen: row.applies_when ?? null,
+    condition: row.condition ?? null,
     safetyLevel: row.safety_level,
     approverRole: row.approver_role ?? null,
     description: row.description ?? null,
     revision: Number(row.revision),
+    activeRevision: Number(row.active_revision ?? row.revision),
     checksum: row.checksum ?? null,
     createdBy: row.created_by ?? null,
     createdAt: iso(row.created_at),
@@ -272,18 +303,92 @@ export async function listPolicyDefinitions(filter?: {
   }
 }
 
-export interface PolicyUpsertInput {
+/** 读取单条策略定义（缺省按全局作用域查找） */
+export async function getPolicyDefinition(input: {
   key: string;
+  version: number;
+  scopeType?: PolicyScopeType;
+  scopeKey?: string;
+}): Promise<PolicyDefinition | null> {
+  const { scopeType, scopeKey } = normalizeScope(input.scopeType, input.scopeKey);
+  const pool = getDbPool();
+  const client = await pool.connect();
+  try {
+    const { rows } = await client.query(
+      `SELECT ${DEF_COLUMNS} FROM policy_defs
+        WHERE key = $1 AND version = $2 AND scope_type = $3 AND scope_key = $4`,
+      [input.key, input.version, scopeType, scopeKey],
+    );
+    const row = (rows as PolicyDefinitionRow[])[0];
+    return row ? await mapDefinition(client, row) : null;
+  } finally {
+    client.release();
+  }
+}
+
+/** 读取某个修订号的快照（灰度期间新旧修订共存的事实源） */
+export async function getPolicyRevisionSnapshot(
+  policyId: string,
+  revision: number,
+): Promise<PolicySnapshot | null> {
+  const { rows } = await queryDb<{ snapshot: PolicySnapshot }>(
+    `SELECT snapshot FROM policy_revisions WHERE policy_id = $1 AND revision = $2`,
+    [policyId, revision],
+  );
+  return rows[0]?.snapshot ?? null;
+}
+
+/** 把当前内容固化成一条修订记录（灰度前的「旧修订」必须能按 revision 取回） */
+export async function ensurePolicyRevision(
+  def: PolicyDefinition,
+  revision: number,
+): Promise<void> {
+  const snapshot = policySnapshotOf(def);
+  await queryDb(
+    `INSERT INTO policy_revisions
+       (policy_id, policy_key, version, scope_type, scope_key, revision, status, snapshot, checksum, applied_at)
+     VALUES ($1,$2,$3,$4,$5,$6,'active',$7::jsonb,$8,NOW())
+     ON CONFLICT (policy_id, revision) DO NOTHING`,
+    [
+      def.id,
+      def.key,
+      def.version,
+      def.scopeType,
+      def.scopeKey,
+      revision,
+      JSON.stringify(snapshot),
+      checksumOf(snapshot),
+    ],
+  );
+}
+
+export interface PolicyUpsertInput {  key: string;
   version: number;
   scopeType?: PolicyScopeType;
   scopeKey?: string;
   status?: PolicyStatus;
   defaultDecision?: PolicyDecision;
   appliesWhen?: PolicyRule | null;
+  condition?: PolicyCondition | null;
   safetyLevel?: SafetyLevel;
   approverRole?: Role | null;
   description?: string | null;
   rules: PolicyRuleInput[];
+}
+
+/** 条件树校验：不支持的表达式在保存期就拒绝，给出可读原因 */
+function validateConditionInput(
+  raw: unknown,
+  where: Record<string, unknown>,
+): PolicyCondition | null {
+  if (raw === undefined || raw === null) return null;
+  const issues = validatePolicyCondition(raw);
+  if (issues.length > 0) {
+    throw new KernelError('POLICY_CONDITION_INVALID', `策略条件不合法：${issues[0].path} ${issues[0].message}`, {
+      details: { ...where, issues },
+    });
+  }
+  return raw as PolicyCondition;
 }
 
 /**
@@ -303,7 +408,13 @@ export async function upsertPolicyDefinition(
     });
   }
   const { scopeType, scopeKey } = normalizeScope(input.scopeType, input.scopeKey);
-  const rules = validateRules(input.rules);
+  const rules = validatePolicyRules(input.rules);
+  const condition = validateConditionInput(input.condition, {
+    key: input.key,
+    version: input.version,
+    scopeType,
+    scopeKey,
+  });
   const defaultDecision = input.defaultDecision ?? 'reject';
   if (!DECISIONS.includes(defaultDecision)) {
     throw new KernelError('POLICY_DEFINITION_INVALID', `默认处置非法：${String(defaultDecision)}`, {
@@ -336,6 +447,7 @@ export async function upsertPolicyDefinition(
       status,
       default_decision: defaultDecision,
       applies_when: input.appliesWhen ?? null,
+      condition: condition ?? undefined,
       safety_level: input.safetyLevel ?? 'medium',
       approver_role: input.approverRole ?? null,
       description: input.description ?? null,
@@ -343,19 +455,22 @@ export async function upsertPolicyDefinition(
     };
     const checksum = checksumOf(nextSnapshot);
 
+    // 直写路径（旧接口/运维导入）：内容立即生效，active_revision 跟随最新修订
     await client.query(
       `INSERT INTO policy_defs
-         (id, key, version, scope_type, scope_key, status, default_decision, applies_when,
-          safety_level, approver_role, description, revision, checksum, created_by, created_at, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,$14,NOW(),NOW())
+         (id, key, version, scope_type, scope_key, status, default_decision, applies_when, condition,
+          safety_level, approver_role, description, revision, active_revision, checksum, created_by, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,$12,$13,$14,$15,$16,NOW(),NOW())
        ON CONFLICT (key, version, scope_type, scope_key) DO UPDATE
          SET status = EXCLUDED.status,
              default_decision = EXCLUDED.default_decision,
              applies_when = EXCLUDED.applies_when,
+             condition = EXCLUDED.condition,
              safety_level = EXCLUDED.safety_level,
              approver_role = EXCLUDED.approver_role,
              description = EXCLUDED.description,
              revision = EXCLUDED.revision,
+             active_revision = EXCLUDED.active_revision,
              checksum = EXCLUDED.checksum,
              updated_at = NOW()`,
       [
@@ -367,9 +482,11 @@ export async function upsertPolicyDefinition(
         status,
         defaultDecision,
         nextSnapshot.applies_when ? JSON.stringify(nextSnapshot.applies_when) : null,
+        condition ? JSON.stringify(condition) : null,
         nextSnapshot.safety_level,
         nextSnapshot.approver_role,
         nextSnapshot.description,
+        revision,
         revision,
         checksum,
         actorId ?? null,
@@ -396,6 +513,32 @@ export async function upsertPolicyDefinition(
     }
 
     const activatedAt = new Date();
+    // 修订内容留档：灰度期间「旧修订」与「新修订」必须能同时被加载
+    await client.query(
+      `INSERT INTO policy_revisions
+         (policy_id, policy_key, version, scope_type, scope_key, revision, status, snapshot, checksum, applied_at)
+       VALUES ($1,$2,$3,$4,$5,$6,'active',$7::jsonb,$8,NOW())
+       ON CONFLICT (policy_id, revision) DO UPDATE
+         SET snapshot = EXCLUDED.snapshot, checksum = EXCLUDED.checksum,
+             status = 'active', applied_at = NOW()`,
+      [
+        id,
+        input.key,
+        input.version,
+        scopeType,
+        scopeKey,
+        revision,
+        JSON.stringify(nextSnapshot),
+        checksum,
+      ],
+    );
+    await client.query(
+      `UPDATE policy_revisions
+          SET status = 'superseded', superseded_at = NOW()
+        WHERE policy_id = $1 AND revision < $2 AND status IN ('active','gated')`,
+      [id, revision],
+    );
+
     await client.query(
       `INSERT INTO policy_change_log
          (id, policy_key, version, scope_type, scope_key, action, revision, actor_id,
@@ -410,7 +553,7 @@ export async function upsertPolicyDefinition(
         before ? 'update' : 'create',
         revision,
         actorId ?? null,
-        before ? JSON.stringify(snapshotOf(before)) : null,
+        before ? JSON.stringify(policySnapshotOf(before)) : null,
         JSON.stringify(nextSnapshot),
         requestedAt.toISOString(),
         activatedAt.toISOString(),
@@ -487,22 +630,31 @@ export async function rollbackPolicyDefinition(input: {
       });
     }
 
-    const rules = (snapshot.rules ?? []).length > 0 ? validateRules(snapshot.rules ?? []) : [];
+    const rules = (snapshot.rules ?? []).length > 0 ? validatePolicyRules(snapshot.rules ?? []) : [];
+    const condition = validateConditionInput(snapshot.condition ?? null, {
+      key: input.key,
+      version: input.version,
+      scopeType,
+      scopeKey,
+      source: 'rollback',
+    });
     const restored: PolicySnapshot = {
       status: snapshot.status ?? 'active',
       default_decision: snapshot.default_decision ?? 'reject',
       applies_when: snapshot.applies_when ?? null,
+      condition: condition ?? undefined,
       safety_level: snapshot.safety_level ?? 'medium',
       approver_role: snapshot.approver_role ?? null,
       description: snapshot.description ?? null,
       rules,
     };
     const revision = before.revision + 1;
+    const restoredChecksum = checksumOf(restored);
     await client.query(
       `UPDATE policy_defs
-          SET status = $5, default_decision = $6, applies_when = $7::jsonb,
-              safety_level = $8, approver_role = $9, description = $10,
-              revision = $11, checksum = $12, updated_at = NOW()
+          SET status = $5, default_decision = $6, applies_when = $7::jsonb, condition = $8::jsonb,
+              safety_level = $9, approver_role = $10, description = $11,
+              revision = $12, active_revision = $12, checksum = $13, updated_at = NOW()
         WHERE id = $1 AND key = $2 AND version = $3 AND scope_type = $4`,
       [
         before.id,
@@ -512,11 +664,12 @@ export async function rollbackPolicyDefinition(input: {
         restored.status,
         restored.default_decision,
         restored.applies_when ? JSON.stringify(restored.applies_when) : null,
+        condition ? JSON.stringify(condition) : null,
         restored.safety_level,
         restored.approver_role,
         restored.description,
         revision,
-        checksumOf(restored),
+        restoredChecksum,
       ],
     );
     await client.query(`DELETE FROM policy_rules WHERE policy_id = $1`, [before.id]);
@@ -541,6 +694,31 @@ export async function rollbackPolicyDefinition(input: {
 
     const activatedAt = new Date();
     await client.query(
+      `INSERT INTO policy_revisions
+         (policy_id, policy_key, version, scope_type, scope_key, revision, status, snapshot, checksum, applied_at)
+       VALUES ($1,$2,$3,$4,$5,$6,'active',$7::jsonb,$8,NOW())
+       ON CONFLICT (policy_id, revision) DO UPDATE
+         SET snapshot = EXCLUDED.snapshot, checksum = EXCLUDED.checksum,
+             status = 'active', applied_at = NOW()`,
+      [
+        before.id,
+        input.key,
+        input.version,
+        scopeType,
+        scopeKey,
+        revision,
+        JSON.stringify(restored),
+        restoredChecksum,
+      ],
+    );
+    await client.query(
+      `UPDATE policy_revisions
+          SET status = 'superseded', superseded_at = NOW()
+        WHERE policy_id = $1 AND revision < $2 AND status IN ('active','gated')`,
+      [before.id, revision],
+    );
+
+    await client.query(
       `INSERT INTO policy_change_log
          (id, policy_key, version, scope_type, scope_key, action, revision, actor_id,
           before, after, requested_at, activated_at, duration_ms)
@@ -553,7 +731,7 @@ export async function rollbackPolicyDefinition(input: {
         scopeKey,
         revision,
         input.actorId ?? null,
-        JSON.stringify(snapshotOf(before)),
+        JSON.stringify(policySnapshotOf(before)),
         JSON.stringify({ ...restored, rolled_back_to: targetRevision }),
         requestedAt.toISOString(),
         activatedAt.toISOString(),
@@ -587,6 +765,9 @@ export interface PolicyChangeRecord {
   actorId: string | null;
   before: PolicySnapshot | null;
   after: PolicySnapshot | null;
+  /** before/after 快照的内容摘要；与 policy_defs.checksum 同算法，回滚前可直接展示影响面 */
+  beforeChecksum: string | null;
+  afterChecksum: string | null;
   requestedAt: string;
   activatedAt: string;
   durationMs: number | null;
@@ -615,11 +796,17 @@ export async function importInlinePolicies(
         continue;
       }
       // 内联策略允许「无规则」：闸门只靠 applies_when 与默认处置也合法（例如画布默认闸门）
-      const rules = (policy.rules ?? []).length > 0 ? validateRules(policy.rules) : [];
+      const rules = (policy.rules ?? []).length > 0 ? validatePolicyRules(policy.rules) : [];
+      const condition = validateConditionInput(policy.condition ?? null, {
+        key: policy.key,
+        version: policy.version,
+        source: `manifest:${manifest.key}@${manifest.version}`,
+      });
       const snapshot: PolicySnapshot = {
         status: 'active',
         default_decision: policy.default ?? 'reject',
         applies_when: policy.applies_when ?? null,
+        condition: condition ?? undefined,
         safety_level: policy.safety_level ?? 'medium',
         approver_role: policy.approver_role ?? null,
         description: `migrated from ${manifest.key}@${manifest.version}`,
@@ -630,9 +817,9 @@ export async function importInlinePolicies(
       try {
         const inserted = await client.query(
           `INSERT INTO policy_defs
-             (id, key, version, scope_type, scope_key, status, default_decision, applies_when,
-              safety_level, approver_role, description, revision, checksum, created_by)
-           VALUES ($1,$2,$3,'global','*',$4,$5,$6::jsonb,$7,$8,$9,1,$10,$11)
+             (id, key, version, scope_type, scope_key, status, default_decision, applies_when, condition,
+              safety_level, approver_role, description, revision, active_revision, checksum, created_by)
+           VALUES ($1,$2,$3,'global','*',$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,1,1,$11,$12)
            ON CONFLICT (key, version, scope_type, scope_key) DO NOTHING`,
           [
             id,
@@ -641,6 +828,7 @@ export async function importInlinePolicies(
             snapshot.status,
             snapshot.default_decision,
             snapshot.applies_when ? JSON.stringify(snapshot.applies_when) : null,
+            condition ? JSON.stringify(condition) : null,
             snapshot.safety_level,
             snapshot.approver_role,
             snapshot.description,
@@ -746,6 +934,8 @@ export async function listPolicyChanges(filter: {
       actorId: row.actor_id,
       before: row.before,
       after: row.after,
+      beforeChecksum: checksumOfStoredSnapshot(row.before),
+      afterChecksum: checksumOfStoredSnapshot(row.after),
       requestedAt: iso(row.requested_at),
       activatedAt: iso(row.activated_at),
       durationMs: row.duration_ms === null ? null : Number(row.duration_ms),

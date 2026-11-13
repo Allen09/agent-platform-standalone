@@ -378,13 +378,17 @@ export async function arbitrateProposal(
   const manifest = pack.manifest;
   const policy = await selectPolicy(manifest, proposal.tool, tenantId);
 
-  const arbitration = arbitratePolicy(policy, {
+  const arbitration = await arbitratePolicy(policy, {
     ...proposal.params,
     actor_id: actor.id,
     actor_role: actor.role,
     tenant_id: tenantId,
     proposal_id: proposal.id,
     intent: proposal.intent,
+  }, {
+    tenantId,
+    scenarioKey: proposal.scenarioKey,
+    instanceId: null,
   });
 
   const nextStatus: ProposalStatus =
