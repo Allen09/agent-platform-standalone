@@ -1,0 +1,797 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
+import { AlertCircle, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react';
+
+interface ApiEnvelope<T> {
+  code: number;
+  msg?: string;
+  data: T;
+}
+
+interface InstanceRow {
+  id: string;
+  scenario_key: string;
+  scenario_version: string;
+  state: string;
+  outcome: string | null;
+  initiator_user_id: string | null;
+  org_unit_id: string | null;
+  pending_approvals: number;
+  created_at: string | null;
+  closed_at: string | null;
+}
+
+interface InstanceDetail {
+  instance: InstanceRow & { payload: Record<string, unknown>; updated_at: string | null };
+  shape_a_runs: Array<{ id: string; step_id: string; run_id: string; status: string }>;
+  shape_b: {
+    sessions: Array<{
+      id: string;
+      status: string;
+      stop_reason: string | null;
+      steps: number;
+      tool_calls: number;
+      cost_units: number;
+    }>;
+    turns: Array<{
+      id: string;
+      turn: number;
+      action: string;
+      tool_name: string | null;
+      decision: string;
+      stop_reason: string | null;
+    }>;
+  };
+  shape_d: {
+    events: Array<{
+      id: string;
+      event_key: string;
+      status: string;
+      attempts: number;
+      last_error: string | null;
+    }>;
+  };
+  audit: Array<{
+    id: string;
+    seq: number;
+    category: string;
+    action: string;
+    actor_id: string | null;
+    result: string;
+    created_at: string | null;
+  }>;
+  events: Array<{ id: string; seq: number; type: string; name: string; created_at: string | null }>;
+}
+
+interface PendingApproval {
+  id: string;
+  instance_id: string;
+  scenario_key: string;
+  run_id: string;
+  node_id: string;
+  prompt: string | null;
+  assignee_user_id: string | null;
+  draft_version: number;
+  deadline_at: string | null;
+  instance: { state: string; outcome: string | null; payload: Record<string, unknown> };
+}
+
+interface DeadEvent {
+  id: string;
+  scenario_key: string;
+  event_key: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  result: Record<string, unknown> | null;
+  created_at: string | null;
+}
+
+interface FailedJob {
+  id: string;
+  kind: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  instance_id: string | null;
+  updated_at: string | null;
+}
+
+interface QuotaItem {
+  policy_id: string;
+  scenario_key: string;
+  metric: string;
+  scope_type: string;
+  scope_key: string | null;
+  window: string;
+  window_start: string;
+  limit: number;
+  action: string;
+  used: number;
+  remaining: number;
+}
+
+type Tab = 'instances' | 'approvals' | 'dlq';
+
+function fmt(value: string | null): string {
+  if (!value) return '-';
+  return new Date(value).toLocaleString('zh-CN', { hour12: false });
+}
+
+async function getJson<T>(url: string): Promise<T> {
+  const response = await fetch(url, { cache: 'no-store' });
+  const body = (await response.json().catch(() => null)) as ApiEnvelope<T> | null;
+  if (!response.ok || !body || body.code !== 0) {
+    throw new Error(body?.msg ?? `请求失败（HTTP ${response.status}）`);
+  }
+  return body.data;
+}
+
+async function postJson<T>(url: string, payload?: unknown): Promise<T> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+  });
+  const body = (await response.json().catch(() => null)) as ApiEnvelope<T> | null;
+  if (!response.ok || !body || body.code !== 0) {
+    throw new Error(body?.msg ?? `请求失败（HTTP ${response.status}）`);
+  }
+  return body.data;
+}
+
+const STATE_OPTIONS = [
+  '',
+  'created',
+  'running',
+  'awaiting_approval',
+  'approved',
+  'succeeded',
+  'failed',
+  'cancelled',
+];
+
+export default function KernelConsolePage() {
+  const [tab, setTab] = useState<Tab>('instances');
+  const [role, setRole] = useState<string>('');
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const [instances, setInstances] = useState<InstanceRow[]>([]);
+  const [instanceTotal, setInstanceTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [stateFilter, setStateFilter] = useState('');
+  const [scenarioFilter, setScenarioFilter] = useState('');
+  const [detail, setDetail] = useState<InstanceDetail | null>(null);
+
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
+
+  const [deadEvents, setDeadEvents] = useState<DeadEvent[]>([]);
+  const [failedJobs, setFailedJobs] = useState<FailedJob[]>([]);
+
+  const [quota, setQuota] = useState<QuotaItem[]>([]);
+
+  const canWrite = role !== '' && role !== 'viewer';
+  const pageSize = 10;
+
+  useEffect(() => {
+    fetch('/api/v1/auth/me')
+      .then((r) => r.json())
+      .then((body) => {
+        if (body?.code === 0) setRole(body.data?.role ?? '');
+      })
+      .catch(() => {});
+  }, []);
+
+  const loadInstances = useCallback(async () => {
+    const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+    if (stateFilter) params.set('state', stateFilter);
+    if (scenarioFilter.trim()) params.set('scenario_key', scenarioFilter.trim());
+    const data = await getJson<{ items: InstanceRow[]; total: number }>(
+      `/api/v1/kernel/instances?${params.toString()}`,
+    );
+    setInstances(data.items);
+    setInstanceTotal(data.total);
+  }, [page, stateFilter, scenarioFilter]);
+
+  const loadApprovals = useCallback(async () => {
+    const data = await getJson<{ items: PendingApproval[] }>(
+      '/api/v1/kernel/approvals/pending?page=1&page_size=50',
+    );
+    setApprovals(data.items);
+  }, []);
+
+  const loadDlq = useCallback(async () => {
+    const [events, jobs] = await Promise.all([
+      getJson<{ items: DeadEvent[] }>('/api/v1/kernel/events?status=dead&page_size=50'),
+      getJson<{ items: FailedJob[] }>('/api/v1/kernel/jobs?status=dead,failed&page_size=50'),
+    ]);
+    setDeadEvents(events.items);
+    setFailedJobs(jobs.items);
+  }, []);
+
+  const loadQuota = useCallback(async () => {
+    const data = await getJson<{ items: QuotaItem[] }>('/api/v1/kernel/quota');
+    setQuota(data.items);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      if (tab === 'instances') {
+        await Promise.all([loadInstances(), loadQuota()]);
+      } else if (tab === 'approvals') {
+        await loadApprovals();
+      } else {
+        await loadDlq();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [tab, loadInstances, loadQuota, loadApprovals, loadDlq]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const openDetail = async (id: string) => {
+    setError(null);
+    try {
+      setDetail(await getJson<InstanceDetail>(`/api/v1/kernel/instances/${id}`));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const decide = async (approval: PendingApproval, decision: 'approved' | 'rejected') => {
+    setError(null);
+    setNotice(null);
+    try {
+      await postJson(`/api/v1/workflows/runs/${approval.run_id}/approve`, {
+        node_id: approval.node_id,
+        decision,
+        expected_version: approval.draft_version,
+      });
+      setNotice(`审批已提交：${decision === 'approved' ? '通过' : '拒绝'}（${approval.node_id}）`);
+      await loadApprovals();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const replayEvent = async (event: DeadEvent) => {
+    setError(null);
+    setNotice(null);
+    try {
+      const data = await postJson<{ replay_count: number; status: string }>(
+        `/api/v1/kernel/events/${event.id}/replay`,
+      );
+      setNotice(`事件已重投：${event.id} → ${data.status}（第 ${data.replay_count} 次重投）`);
+      await loadDlq();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const discardEvent = async (event: DeadEvent) => {
+    const reason = window.prompt('丢弃原因（写入审计）', 'operator_confirmed_unrecoverable');
+    if (reason === null) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await postJson(`/api/v1/kernel/events/${event.id}/discard`, { reason });
+      setNotice(`事件已丢弃：${event.id} → skipped`);
+      await loadDlq();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div className="p-6 space-y-4">
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold flex items-center gap-2">
+            <ShieldCheck className="h-6 w-6 text-blue-500" />
+            治理内核控制台
+          </h1>
+          <p className="text-sm text-muted-foreground mt-1">
+            实例、审批待办与死信处置；所有处置动作写内核审计，viewer 只读。
+          </p>
+        </div>
+        <Button variant="outline" onClick={() => void refresh()} disabled={loading}>
+          <RefreshCw className={`h-4 w-4 mr-2 ${loading ? 'animate-spin' : ''}`} />
+          刷新
+        </Button>
+      </div>
+
+      <div className="flex gap-2">
+        {(
+          [
+            ['instances', `实例列表${instanceTotal ? `（${instanceTotal}）` : ''}`],
+            ['approvals', `审批待办${approvals.length ? `（${approvals.length}）` : ''}`],
+            ['dlq', `死信处置${deadEvents.length ? `（${deadEvents.length}）` : ''}`],
+          ] as Array<[Tab, string]>
+        ).map(([key, label]) => (
+          <Button
+            key={key}
+            size="sm"
+            variant={tab === key ? 'default' : 'outline'}
+            onClick={() => setTab(key)}
+          >
+            {label}
+          </Button>
+        ))}
+      </div>
+
+      {notice && (
+        <div className="rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+          {notice}
+        </div>
+      )}
+      {error && (
+        <div className="rounded-md border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-800 flex items-center gap-2">
+          <AlertCircle className="h-4 w-4" />
+          {error}
+        </div>
+      )}
+
+      {tab === 'instances' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {quota.length === 0 && (
+              <Card>
+                <CardContent className="p-4 text-sm text-muted-foreground">
+                  当前配额窗口暂无用量记录
+                </CardContent>
+              </Card>
+            )}
+            {quota.map((item, index) => (
+              <Card key={`${item.policy_id}-${item.scope_key ?? index}`}>
+                <CardHeader className="pb-2">
+                  <CardTitle className="text-sm">
+                    {item.metric} · {item.window} · {item.scope_type}
+                    {item.scope_key ? `（${item.scope_key}）` : ''}
+                  </CardTitle>
+                </CardHeader>
+                <CardContent className="text-sm">
+                  <div className="text-2xl font-semibold">
+                    {item.used}
+                    <span className="text-muted-foreground text-base"> / {item.limit}</span>
+                  </div>
+                  <div className="text-xs text-muted-foreground mt-1">
+                    剩余 {item.remaining} · {item.action} · 窗口起点 {fmt(item.window_start)}
+                  </div>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-base">实例列表</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex flex-wrap gap-2">
+                <select
+                  className="h-9 rounded-md border bg-background px-3 text-sm"
+                  value={stateFilter}
+                  onChange={(event) => {
+                    setPage(1);
+                    setStateFilter(event.target.value);
+                  }}
+                >
+                  {STATE_OPTIONS.map((state) => (
+                    <option key={state || 'all'} value={state}>
+                      {state || '全部状态'}
+                    </option>
+                  ))}
+                </select>
+                <Input
+                  className="h-9 w-64"
+                  placeholder="场景 key（如 expense.claim）"
+                  value={scenarioFilter}
+                  onChange={(event) => {
+                    setPage(1);
+                    setScenarioFilter(event.target.value);
+                  }}
+                />
+              </div>
+
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>实例</TableHead>
+                    <TableHead>场景</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>结果</TableHead>
+                    <TableHead>发起人</TableHead>
+                    <TableHead>待审批</TableHead>
+                    <TableHead>创建时间</TableHead>
+                    <TableHead>操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {instances.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={8} className="text-center text-muted-foreground py-6">
+                        没有可见实例
+                      </TableCell>
+                    </TableRow>
+                  )}
+                  {instances.map((row) => (
+                    <TableRow key={row.id}>
+                      <TableCell className="font-mono text-xs">{row.id.slice(0, 14)}…</TableCell>
+                      <TableCell>{row.scenario_key}</TableCell>
+                      <TableCell>
+                        <Badge variant="outline">{row.state}</Badge>
+                      </TableCell>
+                      <TableCell>{row.outcome ?? '-'}</TableCell>
+                      <TableCell className="text-xs">{row.initiator_user_id ?? '-'}</TableCell>
+                      <TableCell>
+                        {row.pending_approvals > 0 ? (
+                          <Badge>{row.pending_approvals}</Badge>
+                        ) : (
+                          '-'
+                        )}
+                      </TableCell>
+                      <TableCell className="text-xs">{fmt(row.created_at)}</TableCell>
+                      <TableCell>
+                        <Button size="sm" variant="outline" onClick={() => void openDetail(row.id)}>
+                          详情
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted-foreground">
+                  第 {page} 页 · 共 {instanceTotal} 条
+                </span>
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={page <= 1}
+                    onClick={() => setPage((value) => Math.max(value - 1, 1))}
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={page * pageSize >= instanceTotal}
+                    onClick={() => setPage((value) => value + 1)}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {detail && (
+            <Card>
+              <CardHeader className="pb-2 flex flex-row items-center justify-between">
+                <CardTitle className="text-base">
+                  实例详情 · <span className="font-mono text-xs">{detail.instance.id}</span>
+                </CardTitle>
+                <Button size="sm" variant="ghost" onClick={() => setDetail(null)}>
+                  关闭
+                </Button>
+              </CardHeader>
+              <CardContent className="space-y-4 text-sm">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div>
+                    <div className="text-xs text-muted-foreground">状态</div>
+                    <div>{detail.instance.state}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-muted-foreground">结果</div>
+                    <div>{detail.instance.outcome ?? '-'}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-muted-foreground">发起人</div>
+                    <div className="text-xs">{detail.instance.initiator_user_id ?? '-'}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-muted-foreground">更新时间</div>
+                    <div className="text-xs">{fmt(detail.instance.updated_at)}</div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-xs text-muted-foreground mb-1">输入</div>
+                  <pre className="rounded bg-muted p-2 text-xs overflow-auto max-h-40">
+                    {JSON.stringify(detail.instance.payload, null, 2)}
+                  </pre>
+                </div>
+
+                {detail.shape_b.sessions.length > 0 && (
+                  <div>
+                    <div className="text-xs text-muted-foreground mb-1">
+                      形态 B 会话 / 轮次（{detail.shape_b.turns.length} 次决策）
+                    </div>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>会话</TableHead>
+                          <TableHead>状态</TableHead>
+                          <TableHead>停止原因</TableHead>
+                          <TableHead>步数</TableHead>
+                          <TableHead>工具调用</TableHead>
+                          <TableHead>成本</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {detail.shape_b.sessions.map((session) => (
+                          <TableRow key={session.id}>
+                            <TableCell className="font-mono text-xs">
+                              {session.id.slice(0, 12)}…
+                            </TableCell>
+                            <TableCell>{session.status}</TableCell>
+                            <TableCell>{session.stop_reason ?? '-'}</TableCell>
+                            <TableCell>{session.steps}</TableCell>
+                            <TableCell>{session.tool_calls}</TableCell>
+                            <TableCell>{session.cost_units}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div>
+                    <div className="text-xs text-muted-foreground mb-1">
+                      审计（{detail.audit.length} 条）
+                    </div>
+                    <div className="max-h-64 overflow-auto rounded border">
+                      <Table>
+                        <TableBody>
+                          {detail.audit.slice(-20).map((row) => (
+                            <TableRow key={row.id}>
+                              <TableCell className="text-xs">#{row.seq}</TableCell>
+                              <TableCell className="text-xs">{row.category}</TableCell>
+                              <TableCell className="text-xs">{row.action}</TableCell>
+                              <TableCell className="text-xs">{row.result}</TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-muted-foreground mb-1">
+                      运行事件（{detail.events.length} 条）
+                    </div>
+                    <div className="max-h-64 overflow-auto rounded border">
+                      <Table>
+                        <TableBody>
+                          {detail.events.slice(-20).map((row) => (
+                            <TableRow key={row.id}>
+                              <TableCell className="text-xs">#{row.seq}</TableCell>
+                              <TableCell className="text-xs">{row.type}</TableCell>
+                              <TableCell className="text-xs">{row.name}</TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {tab === 'approvals' && (
+        <Card>
+          <CardHeader className="pb-2">
+            <CardTitle className="text-base">我的审批待办</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>实例</TableHead>
+                  <TableHead>场景</TableHead>
+                  <TableHead>节点</TableHead>
+                  <TableHead>提示</TableHead>
+                  <TableHead>审批人</TableHead>
+                  <TableHead>截止</TableHead>
+                  <TableHead>操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {approvals.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={7} className="text-center text-muted-foreground py-6">
+                      暂无待办
+                    </TableCell>
+                  </TableRow>
+                )}
+                {approvals.map((row) => (
+                  <TableRow key={row.id}>
+                    <TableCell className="font-mono text-xs">{row.instance_id.slice(0, 14)}…</TableCell>
+                    <TableCell>{row.scenario_key}</TableCell>
+                    <TableCell className="text-xs">{row.node_id}</TableCell>
+                    <TableCell className="text-xs max-w-[280px] truncate">
+                      {row.prompt ?? '-'}
+                    </TableCell>
+                    <TableCell className="text-xs">{row.assignee_user_id ?? '-'}</TableCell>
+                    <TableCell className="text-xs">{fmt(row.deadline_at)}</TableCell>
+                    <TableCell>
+                      <div className="flex gap-2">
+                        <Button
+                          size="sm"
+                          disabled={!canWrite}
+                          onClick={() => void decide(row, 'approved')}
+                        >
+                          通过
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={!canWrite}
+                          onClick={() => void decide(row, 'rejected')}
+                        >
+                          拒绝
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            {!canWrite && (
+              <p className="text-xs text-muted-foreground mt-2">
+                当前角色为只读（viewer），只能查看待办，不能提交决策。
+              </p>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {tab === 'dlq' && (
+        <div className="space-y-4">
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-base">死信事件</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>事件</TableHead>
+                    <TableHead>场景 / 事件键</TableHead>
+                    <TableHead>尝试</TableHead>
+                    <TableHead>最近错误</TableHead>
+                    <TableHead>创建时间</TableHead>
+                    <TableHead>操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {deadEvents.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={6} className="text-center text-muted-foreground py-6">
+                        没有死信事件
+                      </TableCell>
+                    </TableRow>
+                  )}
+                  {deadEvents.map((row) => (
+                    <TableRow key={row.id}>
+                      <TableCell className="font-mono text-xs">{row.id.slice(0, 14)}…</TableCell>
+                      <TableCell className="text-xs">
+                        {row.scenario_key} / {row.event_key}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {row.attempts}/{row.max_attempts}
+                      </TableCell>
+                      <TableCell className="text-xs max-w-[320px] truncate">
+                        {row.last_error ?? '-'}
+                      </TableCell>
+                      <TableCell className="text-xs">{fmt(row.created_at)}</TableCell>
+                      <TableCell>
+                        <div className="flex gap-2">
+                          <Button
+                            size="sm"
+                            disabled={!canWrite}
+                            onClick={() => void replayEvent(row)}
+                          >
+                            <RotateCcw className="h-3.5 w-3.5 mr-1" />
+                            重投
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={!canWrite}
+                            onClick={() => void discardEvent(row)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 mr-1" />
+                            丢弃
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-base">失败 / 死信任务</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>任务</TableHead>
+                    <TableHead>类型</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>尝试</TableHead>
+                    <TableHead>错误</TableHead>
+                    <TableHead>实例</TableHead>
+                    <TableHead>更新时间</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {failedJobs.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={7} className="text-center text-muted-foreground py-6">
+                        没有失败任务
+                      </TableCell>
+                    </TableRow>
+                  )}
+                  {failedJobs.map((row) => (
+                    <TableRow key={row.id}>
+                      <TableCell className="font-mono text-xs">{row.id.slice(0, 14)}…</TableCell>
+                      <TableCell className="text-xs">{row.kind}</TableCell>
+                      <TableCell>
+                        <Badge variant="outline">{row.status}</Badge>
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {row.attempts}/{row.max_attempts}
+                      </TableCell>
+                      <TableCell className="text-xs max-w-[320px] truncate">
+                        {row.last_error ?? '-'}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {row.instance_id ? `${row.instance_id.slice(0, 12)}…` : '-'}
+                      </TableCell>
+                      <TableCell className="text-xs">{fmt(row.updated_at)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+}

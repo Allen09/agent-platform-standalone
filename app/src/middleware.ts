@@ -10,18 +10,33 @@ const PUBLIC_APIS = [
   "/api/v1/auth/logout",
   // 对外 Agent 调用端点：使用独立 API Key 鉴权（不信任平台 cookie）
   "/api/v1/external",
+  // 内部文件能力预热端点：仅注册进程内能力并返回状态，不含业务数据
+  "/api/v1/internal/file-capabilities",
+  // 健康/就绪探针：供容器与负载均衡器调用，不含租户数据
+  "/api/v1/health",
 ];
 
 // 内部审计落库路由（Edge middleware 无法直接写库，通过 rewrite 到该路由完成 403 审计）
 const INTERNAL_AUDIT_PATH = "/api/v1/internal/audit-denied";
 
 // ========== 需要 admin 角色的 API 路径（写操作） ==========
-// users / audit-logs / monitor 所有操作 admin-only；teams 多智能体团队写操作 member+（由各路由自行校验），读操作登录即可
-const ADMIN_API_PATHS = ["/api/v1/users", "/api/v1/audit-logs", "/api/v1/monitor"];
-const ADMIN_WRITE_API_PATHS: string[] = [];
+// users / audit-logs / monitor 所有操作 admin-only；diagnostics 需登录+admin（生产另需 token）
+// model-aliases 为全局别名配置：读登录即可，写操作 ADMIN_WRITE_API_PATHS 限定 admin
+const ADMIN_API_PATHS = [
+  "/api/v1/users",
+  "/api/v1/audit-logs",
+  "/api/v1/monitor",
+  "/api/v1/internal/diagnostics",
+];
+const ADMIN_WRITE_API_PATHS: string[] = ["/api/v1/model-aliases", "/api/v1/virtual-keys"];
 
 // ========== 写操作但仅需登录（不限制角色）的自助接口 ==========
 const LOGIN_ONLY_WRITE_PATHS = ["/api/v1/auth/change-password"];
+
+// ========== 角色判定下放给路由的写接口 ==========
+// 审批路由内部对 viewer 有独立判定：内核审批路径会写 approval.denied 审计后返回 403。
+// 若在中间件提前拦截，内核侧拿不到请求，越权审批就只剩一层留痕。
+const ROLE_DELEGATED_WRITE_PATHS = [/^\/api\/v1\/workflows\/runs\/[^/]+\/approve$/];
 
 // ========== 写操作方法 ==========
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -179,6 +194,15 @@ export async function middleware(req: NextRequest) {
       }
     }
 
+    // 文件接口既要服务登录态页面，也要服务对外 API Key 调用：
+    // 带 Bearer 的请求由路由自行校验 key，需绕过会话校验（否则会话不存在会被一律 401）
+    if (
+      pathname.startsWith("/api/v1/files") &&
+      (req.headers.get("authorization") || "").startsWith("Bearer ")
+    ) {
+      return NextResponse.next();
+    }
+
     if (!isLoggedIn) {
       return NextResponse.json(
         { code: 401, msg: "未登录或会话已过期", data: null },
@@ -217,7 +241,13 @@ export async function middleware(req: NextRequest) {
       });
     }
 
-    if (!isAdminPath && !isAdminWritePath && WRITE_METHODS.has(method) && !roleAtLeast(payload!.role, "member")) {
+    if (
+      !isAdminPath &&
+      !isAdminWritePath &&
+      WRITE_METHODS.has(method) &&
+      !roleAtLeast(payload!.role, "member") &&
+      !ROLE_DELEGATED_WRITE_PATHS.some((re) => re.test(pathname))
+    ) {
       return forbiddenWithAudit(
         req,
         payload!,

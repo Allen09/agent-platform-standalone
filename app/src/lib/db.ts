@@ -1,21 +1,43 @@
 import { Pool } from 'pg';
 
-let pool: Pool | null = null;
+/**
+ * 连接池必须是"进程级单例"。
+ *
+ * 之前用模块级 `let pool`，在 Next dev 下会被重复创建：instrumentation、route handler、
+ * server component 各自是独立的 webpack 模块图（HMR 后还会再生成新模块），
+ * 每个模块实例都 new 一个 max=20 的 Pool，长时间开发后连接数与内存持续上涨。
+ * 挂到 globalThis 后，无论模块被加载多少次，整个进程只有一个 Pool。
+ * application_name 带上 pid，便于在 pg_stat_activity 里按进程核对连接数。
+ */
+type GlobalWithPool = typeof globalThis & { __agentPlatformPgPool?: Pool };
 
 export function getDbPool(): Pool {
-  if (!pool) {
+  const g = globalThis as GlobalWithPool;
+  if (!g.__agentPlatformPgPool) {
     const databaseUrl = process.env.DATABASE_URL;
     if (!databaseUrl) {
       throw new Error('DATABASE_URL environment variable is not set');
     }
-    pool = new Pool({
+    g.__agentPlatformPgPool = new Pool({
       connectionString: databaseUrl,
       max: 20,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000,
+      application_name: `agent-platform:${process.pid}`,
     });
   }
-  return pool;
+  return g.__agentPlatformPgPool;
+}
+
+/** 诊断用：当前进程连接池的容量/占用（诊断接口与内存排查使用） */
+export function getDbPoolStats(): { total: number; idle: number; waiting: number; max: number } {
+  const pool = getDbPool();
+  return {
+    total: pool.totalCount,
+    idle: pool.idleCount,
+    waiting: pool.waitingCount,
+    max: 20,
+  };
 }
 
 export async function queryDb<T = unknown>(

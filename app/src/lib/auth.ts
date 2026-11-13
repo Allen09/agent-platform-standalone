@@ -12,6 +12,8 @@ export interface AuthUser {
   role: UserRole;
   status: string;
   team_id: string | null;
+  /** 租户（与组织正交，决定内核数据可见范围） */
+  tenant_id: string;
   must_change_password: boolean;
   last_login_at: string | null;
   created_at: string;
@@ -216,7 +218,7 @@ export async function getCurrentUser(req: Request): Promise<AuthUser | null> {
   if (!payload) return null;
 
   const result = await queryDb(
-    "SELECT id, email, display_name, role, status, team_id, must_change_password, last_login_at, created_at FROM public.users WHERE id = $1 AND status = 'active'",
+    "SELECT id, email, display_name, role, status, team_id, tenant_id, must_change_password, last_login_at, created_at FROM public.users WHERE id = $1 AND status = 'active'",
     [payload.uid]
   );
   const rows = result.rows as Array<Record<string, unknown>>;
@@ -230,6 +232,7 @@ export async function getCurrentUser(req: Request): Promise<AuthUser | null> {
     role: row.role as UserRole,
     status: String(row.status),
     team_id: row.team_id ? String(row.team_id) : null,
+    tenant_id: row.tenant_id ? String(row.tenant_id) : 't-default',
     must_change_password: Boolean(row.must_change_password),
     last_login_at: row.last_login_at ? String(row.last_login_at) : null,
     created_at: String(row.created_at),
