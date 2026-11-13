@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { ensureAuthSchema, getCurrentUser, requireRole } from "@/lib/auth";
+import { requireResourceWrite } from "@/lib/access";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 import { ensureTeamsSchema } from "@/lib/agents";
@@ -9,7 +10,7 @@ export const runtime = "nodejs";
 async function loadTeam(id: string) {
   const res = await queryDb(
     `SELECT t.id, t.name, t.description, t.config, t.coordinator_workflow_id,
-            t.created_at, t.updated_at,
+            t.owner_id, t.created_at, t.updated_at,
             (SELECT json_agg(json_build_object(
                 'agent_id', tm.agent_id, 'role', tm.role, 'added_at', tm.added_at,
                 'agent_name', a.name, 'agent_status', a.status, 'workflow_id', a.workflow_id))
@@ -50,6 +51,8 @@ export async function PUT(
   await ensureTeamsSchema();
 
   const { id } = await params;
+  const denied = await requireResourceWrite(user, "teams", id);
+  if (denied) return denied;
   const body = await req.json().catch(() => null);
   if (!body) return apiError("参数错误", 400, 400);
 
@@ -121,6 +124,8 @@ export async function DELETE(
   await ensureTeamsSchema();
 
   const { id } = await params;
+  const denied = await requireResourceWrite(user, "teams", id);
+  if (denied) return denied;
   if (id === "t-default") {
     return apiError("不能删除默认团队", 400, 400);
   }

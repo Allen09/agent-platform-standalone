@@ -64,6 +64,21 @@ interface PreviewResult {
   manifest: Record<string, unknown>;
   tables_ddl: string[];
   admission: Admission;
+  output_contract?: {
+    source: 'global' | 'scenario';
+    digest: string;
+    extra_fields: string[];
+    merged_schema: Record<string, unknown>;
+  };
+}
+
+interface ContractRow {
+  id: string;
+  field: string;
+  type: 'string' | 'number' | 'integer' | 'boolean' | 'object' | 'array';
+  required: boolean;
+  enumText: string;
+  description: string;
 }
 
 interface DraftItem {
@@ -84,6 +99,13 @@ interface VersionItem {
   gray_status: string;
   is_current: boolean;
   approved_at: string | null;
+  output_contract?: {
+    configured: boolean;
+    source: 'global' | 'scenario';
+    digest: string;
+    fields: string[];
+    required: string[];
+  };
 }
 
 const SHAPE_LABELS: Record<string, string> = {
@@ -121,9 +143,34 @@ async function postJson<T>(url: string, payload: unknown): Promise<T> {
   });
   const body = (await response.json().catch(() => null)) as ApiEnvelope<T> | null;
   if (!response.ok || !body || body.code !== 0) {
-    throw new Error(body?.msg ?? `请求失败（HTTP ${response.status}）`);
+    const error = new Error(body?.msg ?? `请求失败（HTTP ${response.status}）`);
+    const details = (body as { data?: { errors?: string[] } } | null)?.data;
+    if (details?.errors) (error as Error & { details?: string[] }).details = details.errors;
+    throw error;
   }
   return body.data;
+}
+
+/** 契约表格 → model_output（空表返回 undefined，表示使用平台全局契约） */
+function buildModelOutput(rows: ContractRow[]): Record<string, unknown> | undefined {
+  const active = rows.filter((row) => row.field.trim());
+  if (active.length === 0) return undefined;
+  const properties: Record<string, unknown> = {};
+  const required: string[] = [];
+  for (const row of active) {
+    const field = row.field.trim();
+    const schema: Record<string, unknown> = { type: row.type };
+    if (row.type === 'string' && row.enumText.trim()) {
+      schema.enum = row.enumText.split(',').map((item) => item.trim()).filter(Boolean);
+    }
+    if ((row.type === 'number' || row.type === 'integer') && row.enumText.trim()) {
+      schema.enum = row.enumText.split(',').map((item) => Number(item.trim())).filter((n) => Number.isFinite(n));
+    }
+    if (row.description.trim()) schema.description = row.description.trim();
+    properties[field] = schema;
+    if (row.required) required.push(field);
+  }
+  return { proposal: { properties, required, strict: true, additionalProperties: false } };
 }
 
 function defaultsOf(template: TemplateItem): Record<string, unknown> {
@@ -147,6 +194,17 @@ export default function ScenarioFactoryPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [contractRows, setContractRows] = useState<ContractRow[]>([
+    { id: 'row-1', field: '', type: 'string', required: false, enumText: '', description: '' },
+  ]);
+  const [contractErrors, setContractErrors] = useState<string[]>([]);
+  const [carriers, setCarriers] = useState<Record<string, 'code' | 'declarative'>>({});
+
+  const contractPayload = useMemo(() => buildModelOutput(contractRows), [contractRows]);
+  const payloadParams = useMemo(
+    () => (contractPayload ? { ...params, model_output: contractPayload } : params),
+    [params, contractPayload],
+  );
 
   const selectedTemplate = useMemo(
     () => templates.find((item) => item.key === selectedKey) ?? null,
@@ -195,6 +253,17 @@ export default function ScenarioFactoryPage() {
           setParams(defaultsOf(data.items[0]));
         }
         await loadDrafts();
+        const scenarios = await getJson<{ items: Array<{ key: string; carrier?: 'code' | 'declarative' }> }>(
+          '/api/v1/kernel/scenarios',
+        ).catch(() => ({ items: [] }));
+        if (cancelled) return;
+        setCarriers(
+          Object.fromEntries(
+            scenarios.items
+              .filter((item) => item.carrier)
+              .map((item) => [item.key, item.carrier as 'code' | 'declarative']),
+          ),
+        );
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
       }
@@ -210,6 +279,7 @@ export default function ScenarioFactoryPage() {
     setPreview(null);
     setNotice(null);
     setError(null);
+    setContractErrors([]);
   };
 
   const setParam = (name: string, value: unknown) => {
@@ -222,10 +292,11 @@ export default function ScenarioFactoryPage() {
     setError(null);
     setNotice(null);
     setPreview(null);
+    setContractErrors([]);
     try {
       const data = await postJson<PreviewResult>('/api/v1/kernel/scenario-templates', {
         template: selectedTemplate.key,
-        params,
+        params: payloadParams,
       });
       setPreview(data);
       setNotice(
@@ -234,6 +305,7 @@ export default function ScenarioFactoryPage() {
           .join('/')}，checksum ${shortChecksum(data.checksum)}`,
       );
     } catch (err) {
+      setContractErrors((err as { details?: string[] }).details ?? []);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -245,6 +317,7 @@ export default function ScenarioFactoryPage() {
     setBusy(true);
     setError(null);
     setNotice(null);
+    setContractErrors([]);
     try {
       const data = await postJson<{
         scenario_key: string;
@@ -252,7 +325,7 @@ export default function ScenarioFactoryPage() {
         checksum: string;
         status: string;
         tables: string[];
-      }>('/api/v1/kernel/scenario-drafts', { template: selectedTemplate.key, params });
+      }>('/api/v1/kernel/scenario-drafts', { template: selectedTemplate.key, params: payloadParams });
       setNotice(
         `草稿已保存：${data.scenario_key}@${data.version}（${data.status}，checksum ${shortChecksum(
           data.checksum,
@@ -262,6 +335,7 @@ export default function ScenarioFactoryPage() {
       await loadDrafts();
       await loadVersions(data.scenario_key);
     } catch (err) {
+      setContractErrors((err as { details?: string[] }).details ?? []);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -418,6 +492,169 @@ export default function ScenarioFactoryPage() {
                     </label>
                   ))}
                 </div>
+
+                <div className="rounded-md border p-3 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-medium">模型输出契约（可选）</div>
+                      <p className="text-[11px] text-muted-foreground">
+                        仅对工坊新建的声明式场景生效。只能新增字段或收窄全局契约（类型子集、枚举子集、更紧的边界）；
+                        intent / tool / params / reasoning / confidence 与 params 内部结构锁定，strict=true、
+                        additionalProperties=false 不可放宽。
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        setContractRows((rows) => [
+                          ...rows,
+                          {
+                            id: `row-${Date.now()}-${rows.length}`,
+                            field: '',
+                            type: 'string',
+                            required: false,
+                            enumText: '',
+                            description: '',
+                          },
+                        ])
+                      }
+                    >
+                      添加字段
+                    </Button>
+                  </div>
+                  <div className="rounded border overflow-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>字段</TableHead>
+                          <TableHead>类型</TableHead>
+                          <TableHead>必填</TableHead>
+                          <TableHead>枚举（逗号分隔）</TableHead>
+                          <TableHead>说明</TableHead>
+                          <TableHead className="text-right">操作</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {contractRows.map((row, index) => (
+                          <TableRow key={row.id}>
+                            <TableCell>
+                              <Input
+                                value={row.field}
+                                placeholder="reimbursement_type"
+                                onChange={(event) =>
+                                  setContractRows((rows) =>
+                                    rows.map((item, i) =>
+                                      i === index ? { ...item, field: event.target.value } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <select
+                                className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+                                value={row.type}
+                                onChange={(event) =>
+                                  setContractRows((rows) =>
+                                    rows.map((item, i) =>
+                                      i === index
+                                        ? { ...item, type: event.target.value as ContractRow['type'] }
+                                        : item,
+                                    ),
+                                  )
+                                }
+                              >
+                                {['string', 'number', 'integer', 'boolean', 'object', 'array'].map((type) => (
+                                  <option key={type} value={type}>
+                                    {type}
+                                  </option>
+                                ))}
+                              </select>
+                            </TableCell>
+                            <TableCell>
+                              <input
+                                type="checkbox"
+                                checked={row.required}
+                                onChange={(event) =>
+                                  setContractRows((rows) =>
+                                    rows.map((item, i) =>
+                                      i === index ? { ...item, required: event.target.checked } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <Input
+                                value={row.enumText}
+                                placeholder="travel, meal"
+                                onChange={(event) =>
+                                  setContractRows((rows) =>
+                                    rows.map((item, i) =>
+                                      i === index ? { ...item, enumText: event.target.value } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <Input
+                                value={row.description}
+                                placeholder="可选说明"
+                                onChange={(event) =>
+                                  setContractRows((rows) =>
+                                    rows.map((item, i) =>
+                                      i === index ? { ...item, description: event.target.value } : item,
+                                    ),
+                                  )
+                                }
+                              />
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() =>
+                                  setContractRows((rows) => rows.filter((_, i) => i !== index))
+                                }
+                              >
+                                删除
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                  {contractRows.every((row) => !row.field.trim()) && (
+                    <p className="text-[11px] text-muted-foreground">
+                      留空表示不配置场景契约，运行时使用平台全局契约。
+                    </p>
+                  )}
+                  {contractErrors.length > 0 && (
+                    <div className="rounded border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-800">
+                      <div className="font-medium mb-1">契约校验未通过：</div>
+                      <ul className="list-disc pl-4 space-y-0.5">
+                        {contractErrors.map((item) => (
+                          <li key={item}>{item}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {preview?.output_contract && (
+                    <details className="text-xs">
+                      <summary className="cursor-pointer text-muted-foreground">
+                        合并预览：{preview.output_contract.source === 'scenario' ? '场景契约 + 全局契约' : '平台全局契约'}
+                        （digest {preview.output_contract.digest.slice(0, 12)}…）
+                      </summary>
+                      <pre className="mt-2 max-h-72 overflow-auto rounded bg-muted p-2 text-[11px]">
+                        {JSON.stringify(preview.output_contract.merged_schema, null, 2)}
+                      </pre>
+                    </details>
+                  )}
+                </div>
+
                 <div className="flex flex-wrap gap-2">
                   <Button onClick={() => void runPreview()} disabled={busy}>
                     <FlaskConical className="h-4 w-4 mr-2" />
@@ -546,6 +783,11 @@ export default function ScenarioFactoryPage() {
             </CardTitle>
           </CardHeader>
           <CardContent>
+            {carriers[activeKey] === 'code' && (
+              <div className="mb-3 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                该场景由代码包提供，模型输出契约固定为平台全局契约（只读）；场景级契约仅对工坊新建的声明式场景开放。
+              </div>
+            )}
             <div className="rounded border overflow-auto">
               <Table>
                 <TableHeader>
@@ -555,13 +797,14 @@ export default function ScenarioFactoryPage() {
                     <TableHead>当前指针</TableHead>
                     <TableHead>灰度</TableHead>
                     <TableHead>checksum</TableHead>
+                    <TableHead>输出契约</TableHead>
                     <TableHead className="text-right">操作</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
                   {versions.length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={6} className="text-center text-muted-foreground py-5">
+                      <TableCell colSpan={7} className="text-center text-muted-foreground py-5">
                         暂无版本记录
                       </TableCell>
                     </TableRow>
@@ -579,6 +822,18 @@ export default function ScenarioFactoryPage() {
                         {row.gray_percent}% · {row.gray_status}
                       </TableCell>
                       <TableCell className="text-[11px] font-mono">{shortChecksum(row.checksum)}</TableCell>
+                      <TableCell className="text-xs">
+                        {row.output_contract?.configured ? (
+                          <span title={row.output_contract.fields.join(', ')}>
+                            场景 · {row.output_contract.fields.length} 字段 / {row.output_contract.required.length} 必填
+                            <span className="block text-[10px] text-muted-foreground font-mono">
+                              {row.output_contract.digest.slice(0, 12)}…
+                            </span>
+                          </span>
+                        ) : (
+                          '全局'
+                        )}
+                      </TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-2">
                           {row.status === 'pending' && (

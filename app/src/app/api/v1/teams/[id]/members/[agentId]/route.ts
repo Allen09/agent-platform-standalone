@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { ensureAuthSchema, getCurrentUser, requireRole } from "@/lib/auth";
+import { requireResourceWrite } from "@/lib/access";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 import { ensureTeamsSchema } from "@/lib/agents";
@@ -19,6 +20,8 @@ export async function DELETE(
   await ensureTeamsSchema();
 
   const { id, agentId } = await params;
+  const ownerDenied = await requireResourceWrite(user, "teams", id);
+  if (ownerDenied) return ownerDenied;
 
   const before = await queryDb(
     "SELECT role FROM public.team_members WHERE team_id = $1 AND agent_id = $2",
@@ -58,6 +61,8 @@ export async function PATCH(
   await ensureTeamsSchema();
 
   const { id, agentId } = await params;
+  const ownerDenied = await requireResourceWrite(user, "teams", id);
+  if (ownerDenied) return ownerDenied;
   const body = await req.json().catch(() => null);
   if (!body) return apiError("参数错误", 400, 400);
   const role = body.role === "coordinator" ? "coordinator" : "member";

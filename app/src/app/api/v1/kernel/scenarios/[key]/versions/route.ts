@@ -15,6 +15,7 @@ import {
   setVersionEnabled,
 } from '@/kernel';
 import { tenantOf } from '@/lib/kernel-console';
+import { describeProposalContract } from '@/kernel/proposal/contract';
 import { reloadKernelBootstrap } from '@/scenarios/bootstrap';
 
 export const runtime = 'nodejs';
@@ -49,6 +50,7 @@ export async function GET(
       is_current: row.is_current,
       approved_by: row.approved_by,
       approved_at: row.approved_at ? new Date(row.approved_at).toISOString() : null,
+      output_contract: describeProposalContract(row.manifest),
     })),
   });
 }

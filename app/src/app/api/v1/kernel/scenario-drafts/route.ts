@@ -102,6 +102,7 @@ export async function POST(request: Request) {
       },
     });
   } catch (err) {
-    return apiError(err instanceof Error ? err.message : '创建草稿失败', 1, 400);
+    const details = (err as { details?: unknown })?.details;
+    return apiError(err instanceof Error ? err.message : '创建草稿失败', 1, 400, details ?? null);
   }
 }

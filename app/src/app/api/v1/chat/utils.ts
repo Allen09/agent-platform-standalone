@@ -28,7 +28,7 @@ function rowToSession(row: Record<string, unknown>) {
   return {
     id: r.id as string,
     title: r.title as string,
-    model: (r.model as string) || 'deepseek-chat',
+    model: (r.model as string) || 'default-model',
     system_prompt: (r.systemPrompt as string) || '',
     created_by: (r.createdBy as string) || '',
     created_at: row.created_at ? new Date(row.created_at as string).toISOString() : '',

@@ -3,7 +3,6 @@ import {
   Bot,
   Sparkles,
   Wrench,
-  Workflow,
   MessageSquare,
   TrendingUp,
   DollarSign,
@@ -24,7 +23,6 @@ const quickLinks = [
   { label: '模型管理', href: '/models', icon: Bot, desc: '接入与管理各类大模型' },
   { label: '技能管理', href: '/skills', icon: Sparkles, desc: '创建和复用 Agent 技能' },
   { label: '工具管理', href: '/tools', icon: Wrench, desc: 'MCP 工具注册与调试' },
-  { label: 'Workflow', href: '/workflow', icon: Workflow, desc: '可视化工作流编排' },
   { label: '对话界面', href: '/chat', icon: MessageSquare, desc: '实时对话与调试' },
 ];
 
@@ -231,7 +229,7 @@ export default async function HomePage() {
           </Badge>
           <h1 className="text-3xl font-bold mb-3">智能体归一管理平台</h1>
           <p className="text-muted-foreground mb-6">
-            一站式 AI Agent 管理中台，统一接入模型、管理技能、编排工具、设计工作流，
+            一站式 AI Agent 管理中台，统一接入模型、管理技能、编排工具，
             让智能体开发与运维变得简单高效。
           </p>
           <div className="flex gap-3">
@@ -239,12 +237,6 @@ export default async function HomePage() {
               <Link href="/models">
                 开始使用
                 <ChevronRight className="h-4 w-4 ml-1" />
-              </Link>
-            </Button>
-            <Button variant="outline" asChild>
-              <Link href="/workflow">
-                <Workflow className="h-4 w-4 mr-2" />
-                创建工作流
               </Link>
             </Button>
           </div>

@@ -2,6 +2,7 @@ import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess, queryDb } from '@/lib/db';
 import { listAdmittedPacks, resolveScenarioVersion } from '@/kernel';
 import { tenantOf } from '@/lib/kernel-console';
+import { SCENARIO_PACKS } from '@/scenarios/registry';
 import { ensureKernelBooted } from '@/scenarios/bootstrap';
 
 export const runtime = 'nodejs';
@@ -40,6 +41,7 @@ export async function GET(request: Request) {
           tenant_enabled: !disabled.has(pack.key),
           resolved_version: resolved?.version ?? null,
           resolved_source: resolved?.source ?? null,
+          carrier: SCENARIO_PACKS.some((item) => item.manifest.key === pack.key) ? 'code' : 'declarative',
         };
       }),
     );

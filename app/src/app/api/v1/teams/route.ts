@@ -14,7 +14,7 @@ export async function GET(req: NextRequest) {
   await ensureTeamsSchema();
 
   const result = await queryDb(
-    `SELECT t.id, t.name, t.description, t.config, t.coordinator_workflow_id,
+    `SELECT t.id, t.name, t.description, t.config, t.coordinator_workflow_id, t.owner_id,
             t.created_at, t.updated_at,
             (SELECT COUNT(*)::int FROM public.users u WHERE u.team_id = t.id) AS member_count,
             (SELECT COUNT(*)::int FROM public.team_members tm WHERE tm.team_id = t.id) AS agent_count,
@@ -55,8 +55,8 @@ export async function POST(req: NextRequest) {
 
   const id = `t-${Math.random().toString(36).slice(2, 10)}`;
   await queryDb(
-    "INSERT INTO public.teams (id, name, description, config) VALUES ($1, $2, $3, $4::jsonb)",
-    [id, name, description, JSON.stringify(config)],
+    "INSERT INTO public.teams (id, name, description, config, owner_id) VALUES ($1, $2, $3, $4::jsonb, $5)",
+    [id, name, description, JSON.stringify(config), user.id],
   );
 
   await recordAudit({

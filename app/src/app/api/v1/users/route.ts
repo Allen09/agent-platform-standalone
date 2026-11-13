@@ -7,6 +7,7 @@ import {
   UserRole,
 } from "@/lib/auth";
 import { AUDIT, recordAudit } from "@/lib/audit";
+import { isRole } from "@/lib/access";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 
 // GET /api/v1/users
@@ -82,7 +83,7 @@ export async function POST(req: NextRequest) {
   const err = requireRole(user, "admin");
   if (err) return err;
 
-  let email: string, display_name: string, role: UserRole;
+  let email: string, display_name: string, role: UserRole = "viewer";
   let password: string | null = null;
   let team_id: string | null = null;
   let must_change_password = true;
@@ -91,7 +92,12 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     email = String(body.email || "").trim().toLowerCase();
     display_name = String(body.display_name || "").trim();
-    role = (body.role as UserRole) || "viewer";
+    // 角色白名单校验：非法值直接 400，避免脏数据落入 role 列导致权限排名为 0
+    const roleInput: unknown = body.role === undefined ? "viewer" : body.role;
+    if (!isRole(roleInput)) {
+      return apiError("角色取值非法", 400, 400);
+    }
+    role = roleInput;
     if (body.password) password = String(body.password);
     if (body.team_id) team_id = String(body.team_id);
     if (typeof body.must_change_password === "boolean") {
@@ -105,9 +111,6 @@ export async function POST(req: NextRequest) {
     return apiError("邮箱格式不正确", 400, 400);
   }
   if (!display_name) return apiError("显示名不能为空", 400, 400);
-  if (!["admin", "member", "viewer"].includes(role)) {
-    return apiError("角色取值非法", 400, 400);
-  }
 
   const existsResult = await queryDb(
     "SELECT id FROM public.users WHERE email = $1",

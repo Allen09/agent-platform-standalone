@@ -1,6 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { previewScenarioDraft } from '@/kernel/scenario/drafts';
+import { mergeProposalContract } from '@/kernel/proposal/contract';
 import { listScenarioTemplates } from '@/kernel/scenario/templates';
 
 export const runtime = 'nodejs';
@@ -38,14 +39,22 @@ export async function POST(request: Request) {
       : {};
   try {
     const preview = await previewScenarioDraft({ template: body.template, params });
+    const contract = mergeProposalContract(preview.manifest);
     return apiSuccess({
       template: body.template,
       checksum: preview.checksum,
       manifest: preview.manifest,
       tables_ddl: preview.tablesDdl,
       admission: preview.admission,
+      output_contract: {
+        source: contract.source,
+        digest: contract.digest,
+        extra_fields: contract.extraFields,
+        merged_schema: contract.schema,
+      },
     });
   } catch (err) {
-    return apiError(err instanceof Error ? err.message : '模板预检失败', 1, 400);
+    const details = (err as { details?: unknown })?.details;
+    return apiError(err instanceof Error ? err.message : '模板预检失败', 1, 400, details ?? null);
   }
 }

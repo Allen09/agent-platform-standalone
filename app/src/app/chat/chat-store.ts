@@ -30,7 +30,7 @@ interface ChatState {
   activeSessionId: string | null;
   messages: ChatMessage[];
   isStreaming: boolean;
-  models: string[]; // 网关可用模型列表
+  models: string[]; // 可用模型列表
   currentModel: string;
 
   // actions
@@ -50,12 +50,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
   activeSessionId: null,
   messages: [],
   isStreaming: false,
-  models: ['deepseek-chat'],
-  currentModel: 'deepseek-chat',
+  models: ['default-model'],
+  currentModel: 'default-model',
 
   loadModels: async () => {
     try {
-      // 1. 平台侧 models 表（仅 enabled，model_name 是发给网关的实际 model id）
+      // 1. 平台侧 models 表（仅 enabled，model_name 是发给模型服务的实际 model id）
       let platformModels: string[] = [];
       try {
         const mRes = await apiGet<Array<{ model_name: string; enabled: boolean }>>('/models');
@@ -87,7 +87,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       }
 
-      set({ models: merged.length > 0 ? merged : ['qwen3.8-27b'] });
+      set({ models: merged.length > 0 ? merged : ['default-model'] });
       // 如果当前选中已不在列表，切换到第一个
       const cur = get().currentModel;
       if (cur && !merged.includes(cur) && merged.length > 0) {
@@ -124,13 +124,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ activeSessionId: id });
     const session = get().sessions.find((s) => s.id === id);
     if (session) {
-      set({ currentModel: session.model || 'deepseek-chat' });
+      set({ currentModel: session.model || 'default-model' });
     }
     await get().loadMessages(id);
   },
 
   createSession: async (model?: string) => {
-    const useModel = model || get().currentModel || 'deepseek-chat';
+    const useModel = model || get().currentModel || 'default-model';
     try {
       const res = await apiPost<ChatSession>('/chat/sessions', {
         title: '新会话',

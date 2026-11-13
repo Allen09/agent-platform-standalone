@@ -9,15 +9,12 @@ import {
   Save,
   Plus,
   Trash2,
-  Search,
-  MoreHorizontal,
-  UserPlus,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
@@ -28,16 +25,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu';
 import { Separator } from '@/components/ui/separator';
-import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import type { ModelAlias } from '@/lib/types';
 import { apiGet } from '@/lib/api';
+import Link from 'next/link';
+import { useCurrentUser } from '@/hooks/use-current-user';
 
 export default function SystemPage() {
   const [tab, setTab] = useState('agents');
@@ -83,7 +75,7 @@ export default function SystemPage() {
                 <AgentConfig />
               </TabsContent>
               <TabsContent value="users" className="m-0">
-                <UserManagement />
+                <UsersTab />
               </TabsContent>
               <TabsContent value="settings" className="m-0">
                 <SystemSettings />
@@ -252,99 +244,28 @@ function AgentConfig() {
   );
 }
 
-function UserManagement() {
-  const users = [
-    { id: 1, name: '张三', email: 'zhangsan@example.com', role: 'admin', status: 'active', last_login: '2024-01-15 10:30' },
-    { id: 2, name: '李四', email: 'lisi@example.com', role: 'editor', status: 'active', last_login: '2024-01-14 15:20' },
-    { id: 3, name: '王五', email: 'wangwu@example.com', role: 'viewer', status: 'active', last_login: '2024-01-13 09:00' },
-    { id: 4, name: '赵六', email: 'zhaoliu@example.com', role: 'editor', status: 'disabled', last_login: '2024-01-10 14:00' },
-  ];
-
-  const roleColors: Record<string, string> = {
-    admin: 'bg-red-500/10 text-red-400 border-red-500/20',
-    editor: 'bg-blue-500/10 text-blue-400 border-blue-500/20',
-    viewer: 'bg-gray-500/10 text-gray-400 border-gray-500/20',
-  };
+function UsersTab() {
+  const { user, loading } = useCurrentUser();
+  // 本 Tab 只读：仅 admin 给一个通往唯一用户管理入口 /users 的链接
+  const isAdmin = !loading && user?.role === 'admin';
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
         <div>
-          <h3 className="text-lg font-semibold">用户管理</h3>
-          <p className="text-sm text-muted-foreground">管理系统用户和 RBAC 角色权限</p>
+          <h3 className="text-lg font-semibold">角色与权限</h3>
+          <p className="text-sm text-muted-foreground">
+            此处仅展示 RBAC 角色说明，不提供用户数据的增删改；账号管理请前往「用户管理」
+          </p>
         </div>
-        <Button>
-          <UserPlus className="h-4 w-4 mr-2" />
-          添加用户
-        </Button>
-      </div>
-
-      <div className="relative">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-        <Input placeholder="搜索用户..." className="pl-9 max-w-md" />
-      </div>
-
-      <div className="border rounded-lg overflow-hidden">
-        <table className="w-full">
-          <thead className="bg-muted/50">
-            <tr className="text-left text-sm">
-              <th className="px-4 py-3 font-medium">用户</th>
-              <th className="px-4 py-3 font-medium">角色</th>
-              <th className="px-4 py-3 font-medium">状态</th>
-              <th className="px-4 py-3 font-medium">最后登录</th>
-              <th className="px-4 py-3 font-medium w-10"></th>
-            </tr>
-          </thead>
-          <tbody>
-            {users.map((user) => (
-              <tr key={user.id} className="border-t hover:bg-muted/30">
-                <td className="px-4 py-3">
-                  <div className="flex items-center gap-3">
-                    <Avatar className="h-8 w-8">
-                      <AvatarFallback>{user.name[0]}</AvatarFallback>
-                    </Avatar>
-                    <div>
-                      <p className="text-sm font-medium">{user.name}</p>
-                      <p className="text-xs text-muted-foreground">{user.email}</p>
-                    </div>
-                  </div>
-                </td>
-                <td className="px-4 py-3">
-                  <Badge variant="outline" className={roleColors[user.role]}>
-                    {user.role === 'admin' ? '管理员' : user.role === 'editor' ? '编辑者' : '查看者'}
-                  </Badge>
-                </td>
-                <td className="px-4 py-3">
-                  <Badge
-                    variant="outline"
-                    className={user.status === 'active' ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-gray-500/10 text-gray-400 border-gray-500/20'}
-                  >
-                    {user.status === 'active' ? '正常' : '禁用'}
-                  </Badge>
-                </td>
-                <td className="px-4 py-3 text-sm text-muted-foreground">
-                  {user.last_login}
-                </td>
-                <td className="px-4 py-3">
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button variant="ghost" size="icon" className="h-8 w-8">
-                        <MoreHorizontal className="h-4 w-4" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem>编辑角色</DropdownMenuItem>
-                      <DropdownMenuItem>重置密码</DropdownMenuItem>
-                      <DropdownMenuItem className="text-red-500">
-                        {user.status === 'active' ? '禁用用户' : '启用用户'}
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        {isAdmin && (
+          <Button asChild>
+            <Link href="/users">
+              <Users className="h-4 w-4 mr-2" />
+              前往用户管理
+            </Link>
+          </Button>
+        )}
       </div>
 
       <Card className="bg-muted/30">
@@ -354,18 +275,24 @@ function UserManagement() {
             RBAC 角色说明
           </CardTitle>
         </CardHeader>
-        <CardContent className="text-sm space-y-2">
+        <CardContent className="text-sm space-y-3">
           <div className="flex items-start gap-2">
-            <Badge variant="outline" className={roleColors.admin}>管理员</Badge>
-            <span className="text-muted-foreground">拥有所有模块的完全访问权限，可管理用户和系统设置</span>
+            <Badge variant="outline" className="bg-red-500/10 text-red-400 border-red-500/20">管理员</Badge>
+            <span className="text-muted-foreground">
+              可创建、修改、删除全部资源（模型、团队、工作流、运行服务、数据源等），可管理用户与系统设置。
+            </span>
           </div>
           <div className="flex items-start gap-2">
-            <Badge variant="outline" className={roleColors.editor}>编辑者</Badge>
-            <span className="text-muted-foreground">可创建和编辑模型、技能、工具、Workflow，可进行对话</span>
+            <Badge variant="outline" className="bg-blue-500/10 text-blue-400 border-blue-500/20">成员</Badge>
+            <span className="text-muted-foreground">
+              可创建资源，并可修改自己拥有的资源；不可修改他人资源，不可管理用户与系统设置。
+            </span>
           </div>
           <div className="flex items-start gap-2">
-            <Badge variant="outline" className={roleColors.viewer}>查看者</Badge>
-            <span className="text-muted-foreground">仅可查看模型、技能、工具列表和使用对话功能</span>
+            <Badge variant="outline" className="bg-gray-500/10 text-gray-400 border-gray-500/20">查看者</Badge>
+            <span className="text-muted-foreground">
+              只读，不可创建或修改任何资源，仅可查看列表与使用对话。
+            </span>
           </div>
         </CardContent>
       </Card>

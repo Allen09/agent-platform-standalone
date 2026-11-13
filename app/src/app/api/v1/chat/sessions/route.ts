@@ -22,7 +22,7 @@ export async function POST(request: Request) {
   try {
     const body = await request.json().catch(() => ({}));
     const title = body.title || '新会话';
-    const model = body.model || 'deepseek-chat';
+    const model = body.model || 'default-model';
     const systemPrompt = body.system_prompt || '';
     const id = `chat-${Math.random().toString(36).slice(2, 10)}`;
 

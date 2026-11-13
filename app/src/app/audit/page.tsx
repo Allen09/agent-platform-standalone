@@ -77,6 +77,7 @@ const ACTION_OPTIONS: { value: string; label: string }[] = [
   { value: "workflow.*", label: "工作流操作" },
   { value: "model.*", label: "模型管理" },
   { value: "skill.*", label: "技能管理" },
+  { value: "file.*", label: "文件操作" },
   { value: "permission.denied", label: "权限拒绝" },
 ];
 
@@ -99,6 +100,7 @@ function actionBadgeClass(action: string): string {
   if (action.startsWith("workflow.")) return "bg-emerald-500/15 text-emerald-400 border-emerald-500/30";
   if (action.startsWith("model.")) return "bg-amber-500/15 text-amber-400 border-amber-500/30";
   if (action.startsWith("skill.")) return "bg-pink-500/15 text-pink-400 border-pink-500/30";
+  if (action.startsWith("file.")) return "bg-sky-500/15 text-sky-400 border-sky-500/30";
   if (action.startsWith("permission.")) return "bg-red-500/15 text-red-400 border-red-500/30";
   return "bg-slate-500/15 text-slate-400 border-slate-500/30";
 }

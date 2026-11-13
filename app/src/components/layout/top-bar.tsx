@@ -6,12 +6,6 @@ import { Bell, Search, Menu, HelpCircle, LogOut, User, Settings, KeyRound } from
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '@/components/ui/tooltip';
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -44,6 +38,7 @@ export function TopBar() {
   const pathname = usePathname();
   const router = useRouter();
   const [user, setUser] = useState<{ email: string; display_name: string; role: string } | null>(null);
+  const [hasUnread, setHasUnread] = useState(true);
 
   const currentTitle =
     pageTitles[pathname] ||
@@ -95,27 +90,60 @@ export function TopBar() {
       </div>
 
       <div className="ml-auto flex items-center gap-1">
-        <TooltipProvider>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon" className="h-9 w-9">
-                <HelpCircle className="h-4 w-4" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>帮助文档</TooltipContent>
-          </Tooltip>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="icon" className="h-9 w-9" title="帮助">
+              <HelpCircle className="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-72">
+            <DropdownMenuLabel>使用帮助</DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            <div className="px-2 py-1.5 space-y-1.5 text-xs text-muted-foreground">
+              <div className="flex items-center justify-between gap-4">
+                <span>画布缩放</span>
+                <kbd className="rounded border px-1.5 py-0.5 text-[10px]">Ctrl + 滚轮</kbd>
+              </div>
+              <div className="flex items-center justify-between gap-4">
+                <span>画布平移</span>
+                <kbd className="rounded border px-1.5 py-0.5 text-[10px]">空格 + 拖拽</kbd>
+              </div>
+              <div className="flex items-center justify-between gap-4">
+                <span>删除节点</span>
+                <kbd className="rounded border px-1.5 py-0.5 text-[10px]">选中后 Delete</kbd>
+              </div>
+              <div className="flex items-center justify-between gap-4">
+                <span>添加节点</span>
+                <span>从左侧节点库拖入</span>
+              </div>
+            </div>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem disabled className="text-xs whitespace-normal leading-snug">
+              部署文档：项目根目录 README_openEuler_远程数据库部署.md
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
 
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon" className="h-9 w-9 relative">
-                <Bell className="h-4 w-4" />
+        <DropdownMenu onOpenChange={(open) => open && setHasUnread(false)}>
+          <DropdownMenuTrigger asChild>
+            <Button variant="ghost" size="icon" className="h-9 w-9 relative" title="通知">
+              <Bell className="h-4 w-4" />
+              {hasUnread && (
                 <span className="absolute top-2 right-2 h-2 w-2 rounded-full bg-red-500" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>通知</TooltipContent>
-          </Tooltip>
+              )}
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-64">
+            <DropdownMenuLabel>通知</DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            <div className="px-3 py-4 text-center text-xs text-muted-foreground">
+              <Bell className="mx-auto mb-1.5 h-4 w-4 opacity-40" />
+              暂无新通知
+            </div>
+          </DropdownMenuContent>
+        </DropdownMenu>
 
-          <DropdownMenu>
+        <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" className="h-9 px-2 gap-2 hover:bg-slate-800/50">
                 <Avatar className="h-7 w-7 bg-slate-700">
@@ -161,7 +189,6 @@ export function TopBar() {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-        </TooltipProvider>
       </div>
     </header>
   );

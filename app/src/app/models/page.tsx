@@ -1,6 +1,8 @@
 'use client';
 
 import { useState, useEffect, useCallback } from 'react';
+import { useCurrentUser } from '@/hooks/use-current-user';
+import { canWrite, canWriteResource } from '@/lib/roles';
 import {
   Plus,
   Search,
@@ -46,7 +48,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { toast } from 'sonner';
 import type { ModelConfig, ModelProvider } from '@/lib/types';
-import { apiGet, apiDelete, apiPost } from '@/lib/api';
+import { apiGet, apiDelete, apiPost, apiPut } from '@/lib/api';
 import { ModelEditDialog } from './model-edit-dialog';
 import { AliasManager } from './alias-manager';
 import { VirtualKeyManager } from './virtual-key-manager';
@@ -68,6 +70,9 @@ const providerColors: Record<ModelProvider, string> = {
 };
 
 export default function ModelsPage() {
+  const { user } = useCurrentUser();
+  const isAdmin = user?.role === 'admin';
+  const canTestModel = canWrite(user);
   const [models, setModels] = useState<ModelConfig[]>([]);
   const [loading, setLoading] = useState(false);
   const [keyword, setKeyword] = useState('');
@@ -132,13 +137,20 @@ export default function ModelsPage() {
   };
 
   const handleToggleEnable = async (model: ModelConfig) => {
-    // 模拟切换，实际应该调用 PUT
-    setModels((prev) =>
-      prev.map((m) =>
-        m.id === model.id ? { ...m, enabled: !m.enabled } : m
-      )
-    );
-    toast.success(model.enabled ? '已禁用' : '已启用');
+    const next = !model.enabled;
+    try {
+      const res = await apiPut<ModelConfig>(`/models/${model.id}`, { enabled: next });
+      if (res.code === 0) {
+        setModels((prev) =>
+          prev.map((m) => (m.id === model.id ? { ...m, enabled: next } : m))
+        );
+        toast.success(next ? '已启用' : '已禁用');
+      } else {
+        toast.error(res.msg || '操作失败');
+      }
+    } catch (e) {
+      toast.error('操作失败：' + (e instanceof Error ? e.message : String(e)));
+    }
   };
 
   const handleTestConnection = async (model: ModelConfig) => {
@@ -229,10 +241,12 @@ export default function ModelsPage() {
         <CardHeader className="pb-0">
           <div className="flex items-center justify-between">
             <CardTitle className="text-lg">模型网关</CardTitle>
-            <Button size="sm" onClick={handleAdd}>
-              <Plus className="h-4 w-4 mr-1.5" />
-              新增模型
-            </Button>
+            {canWrite(user) && (
+              <Button size="sm" onClick={handleAdd}>
+                <Plus className="h-4 w-4 mr-1.5" />
+                新增模型
+              </Button>
+            )}
           </div>
         </CardHeader>
         <CardContent className="p-0">
@@ -245,18 +259,22 @@ export default function ModelsPage() {
                 >
                   模型列表
                 </TabsTrigger>
-                <TabsTrigger
-                  value="aliases"
-                  className="data-[state=active]:bg-transparent data-[state=active]:shadow-none relative h-9 px-1 rounded-none border-b-2 border-transparent data-[state=active]:border-blue-500"
-                >
-                  模型别名
-                </TabsTrigger>
-                <TabsTrigger
-                  value="keys"
-                  className="data-[state=active]:bg-transparent data-[state=active]:shadow-none relative h-9 px-1 rounded-none border-b-2 border-transparent data-[state=active]:border-blue-500"
-                >
-                  虚拟密钥
-                </TabsTrigger>
+                {isAdmin && (
+                  <TabsTrigger
+                    value="aliases"
+                    className="data-[state=active]:bg-transparent data-[state=active]:shadow-none relative h-9 px-1 rounded-none border-b-2 border-transparent data-[state=active]:border-blue-500"
+                  >
+                    模型别名
+                  </TabsTrigger>
+                )}
+                {isAdmin && (
+                  <TabsTrigger
+                    value="keys"
+                    className="data-[state=active]:bg-transparent data-[state=active]:shadow-none relative h-9 px-1 rounded-none border-b-2 border-transparent data-[state=active]:border-blue-500"
+                  >
+                    虚拟密钥
+                  </TabsTrigger>
+                )}
               </TabsList>
             </div>
 
@@ -364,10 +382,12 @@ export default function ModelsPage() {
                           </TableCell>
                           <TableCell>
                             <div className="flex items-center gap-2">
-                              <Switch
-                                checked={model.enabled}
-                                onCheckedChange={() => handleToggleEnable(model)}
-                              />
+                              {canWriteResource(user, model.owner_id) ? (
+                                <Switch
+                                  checked={model.enabled}
+                                  onCheckedChange={() => handleToggleEnable(model)}
+                                />
+                              ) : null}
                               <span className={`text-sm ${model.enabled ? 'text-emerald-400' : 'text-muted-foreground'}`}>
                                 {model.enabled ? '已启用' : '已禁用'}
                               </span>
@@ -390,28 +410,34 @@ export default function ModelsPage() {
                                 <DropdownMenuLabel>操作</DropdownMenuLabel>
                                 <DropdownMenuSeparator />
                                 <DropdownMenuItem
-                                  disabled={testingId === model.id}
+                                  disabled={!canTestModel || testingId === model.id}
                                   onClick={() => handleTestConnection(model)}
                                 >
                                   <Zap className={`h-4 w-4 mr-2 ${testingId === model.id ? 'animate-pulse' : ''}`} />
                                   {testingId === model.id ? '测试中...' : '测试连接'}
                                 </DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => handleEdit(model)}>
-                                  <Pencil className="h-4 w-4 mr-2" />
-                                  编辑
-                                </DropdownMenuItem>
+                                {canWriteResource(user, model.owner_id) && (
+                                  <DropdownMenuItem onClick={() => handleEdit(model)}>
+                                    <Pencil className="h-4 w-4 mr-2" />
+                                    编辑
+                                  </DropdownMenuItem>
+                                )}
                                 <DropdownMenuItem>
                                   <Settings2 className="h-4 w-4 mr-2" />
                                   高级配置
                                 </DropdownMenuItem>
-                                <DropdownMenuSeparator />
-                                <DropdownMenuItem
-                                  className="text-red-400"
-                                  onClick={() => handleDelete(model.id)}
-                                >
-                                  <Trash2 className="h-4 w-4 mr-2" />
-                                  删除
-                                </DropdownMenuItem>
+                                {canWriteResource(user, model.owner_id) && (
+                                  <>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuItem
+                                      className="text-red-400"
+                                      onClick={() => handleDelete(model.id)}
+                                    >
+                                      <Trash2 className="h-4 w-4 mr-2" />
+                                      删除
+                                    </DropdownMenuItem>
+                                  </>
+                                )}
                               </DropdownMenuContent>
                             </DropdownMenu>
                           </TableCell>

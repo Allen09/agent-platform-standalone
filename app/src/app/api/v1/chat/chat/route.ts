@@ -19,7 +19,7 @@ function genId(prefix: string) {
 // POST /api/v1/chat/chat - 流式对话（SSE）
 export async function POST(request: Request) {
   let sessionId = '';
-  let model = 'deepseek-chat';
+  let model = 'default-model';
   let userMessage = '';
 
   try {
@@ -55,7 +55,7 @@ export async function POST(request: Request) {
       );
     }
     const sessionRow = sessionRes.rows[0] as Record<string, unknown>;
-    model = body.model || (sessionRow.model as string) || 'deepseek-chat';
+    model = body.model || (sessionRow.model as string) || 'default-model';
     const systemPrompt = body.system_prompt !== undefined
       ? body.system_prompt
       : (sessionRow.system_prompt as string) || '';
@@ -96,7 +96,7 @@ export async function POST(request: Request) {
     });
 
     if (!gwResult.success || !gwResult.stream) {
-      const errMsg = gwResult.error?.message || '网关调用失败';
+      const errMsg = gwResult.error?.message || '模型服务调用失败';
       return new Response(
         `event: error\ndata: ${JSON.stringify({ message: errMsg, error_type: gwResult.error?.type })}\n\n`,
         {

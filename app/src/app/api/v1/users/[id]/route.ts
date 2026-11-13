@@ -4,9 +4,9 @@ import {
   getCurrentUser,
   requireRole,
   hashPassword,
-  UserRole,
 } from "@/lib/auth";
 import { AUDIT, recordAudit } from "@/lib/audit";
+import { isRole } from "@/lib/access";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 
 // PATCH /api/v1/users/[id]
@@ -43,10 +43,10 @@ export async function PATCH(
     vals.push(String(body.display_name));
   }
   if (body.role !== undefined) {
-    const newRole = body.role as UserRole;
-    if (!["admin", "member", "viewer"].includes(newRole)) {
+    if (!isRole(body.role)) {
       return apiError("角色取值非法", 400, 400);
     }
+    const newRole = body.role;
     if (isSelf && newRole !== "admin") {
       return apiError("不能降级自己的管理员角色", 400, 400);
     }

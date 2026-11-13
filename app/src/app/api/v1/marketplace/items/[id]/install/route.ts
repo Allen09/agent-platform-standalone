@@ -246,7 +246,7 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
 
       return NextResponse.json({
         code: 0,
-        msg: "模板实例化成功，已为你创建工作流副本",
+        msg: "模板实例化成功，副本已保存；画布入口已下线，可在治理内核实例页查看",
         data: {
           install_id: installId,
           resource_id: newWfId,
@@ -255,7 +255,7 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
           resource: "workflow_template",
           name: newName,
           node_count: (snapshot.node_count as number) || 0,
-          goto: `/workflows?id=${newWfId}`,
+          goto: `/kernel`,
         },
       });
     }

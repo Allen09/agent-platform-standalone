@@ -1,5 +1,6 @@
 import { NextRequest } from "next/server";
 import { ensureAuthSchema, getCurrentUser, requireRole } from "@/lib/auth";
+import { requireResourceWrite } from "@/lib/access";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 import { ensureTeamsSchema } from "@/lib/agents";
@@ -43,6 +44,8 @@ export async function POST(
   await ensureTeamsSchema();
 
   const { id } = await params;
+  const ownerDenied = await requireResourceWrite(user, "teams", id);
+  if (ownerDenied) return ownerDenied;
   const body = await req.json().catch(() => null);
   if (!body) return apiError("参数错误", 400, 400);
 
