@@ -1,13 +1,103 @@
 import { queryDb, assertTablesExist } from '@/lib/db';
-import { chatCompletion, chatCompletionStream } from '@/lib/litellm';
+import { chatCompletion, chatCompletionStream, type ChatContentPart } from '@/lib/litellm';
 import { safeEvalBoolean, safeEvalValue, renderTemplate } from '@/lib/safe-expr';
 import { emitWorkflowEvent } from './workflow-events';
 import { recordAudit, AUDIT } from '@/lib/audit';
+import {
+  combineParsedFiles,
+  parseMaxChars,
+  resolveFileInput,
+  resolveFileListInput,
+  getFileRow,
+  isImageMime,
+  type FileByteLoader,
+  type FileParser,
+  type FileRef,
+  type ParsedFilePart,
+} from '@/lib/file-refs';
+import { getFileCapabilities } from '@/lib/file-capability';
+import { getModel, invokeModel } from '@/lib/mechanism';
+import { resolveDataSourceInputs } from '@/lib/data-sources';
+import { executeCode, codeExecMeta } from '@/lib/code-exec';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { validateGraph, type GraphData, type GraphNode, type GraphEdge, type BranchSpec } from './workflow-graph';
 export { validateGraph };
 export type { GraphData, GraphNode, GraphEdge, BranchSpec };
 
+/**
+ * 执行持久化上下文（双轨切换）。
+ *
+ * 内核托管执行（形态 A / 画布）不再写旧 workflow_runs / workflow_node_runs：
+ * 运行记录只落 kernel_instances。图执行本身仍然复用同一套节点执行器，
+ * 通过 AsyncLocalStorage 声明「本次执行不落旧运行表」，无需把 flag 穿过每一层。
+ *
+ * 默认（没有 store）= 旧行为（落旧表），保证历史入口在清理前仍可用。
+ */
+interface PersistScope {
+  persist: boolean;
+  /** 不落旧表时，用于把节点快照交给内核 checkpoint（人类节点恢复用） */
+  onCheckpoint?: (nodeId: string, snapshot: Record<string, unknown>) => void | Promise<void>;
+}
+
+const PERSIST_SCOPE = new AsyncLocalStorage<PersistScope>();
+
+function shouldPersist(): boolean {
+  return PERSIST_SCOPE.getStore()?.persist !== false;
+}
+
+function snapshotContext(context: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(context)) as Record<string, unknown>;
+}
+
+/** 已发布且启用、未删除的机理模型 id 集合（保存工作流时用于存在性校验；查询失败降级为空集合） */
+export async function loadPublishedMechanismModelIds(): Promise<Set<string>> {
+  try {
+    const { rows } = await queryDb(
+      `SELECT id FROM mechanism_models
+       WHERE status = 'published' AND enabled = true AND deleted_at IS NULL AND kind = 'mechanism'`,
+    );
+    return new Set<string>((rows as { id: string }[]).map((r) => String(r.id)));
+  } catch {
+    return new Set<string>();
+  }
+}
+
+/** 已发布且启用的 hybrid 模型 id 集合（hybrid_model 节点专用，与机理节点隔离） */
+export async function loadPublishedHybridModelIds(): Promise<Set<string>> {
+  try {
+    const { rows } = await queryDb(
+      `SELECT id FROM mechanism_models
+       WHERE status = 'published' AND enabled = true AND deleted_at IS NULL AND kind = 'hybrid'`,
+    );
+    return new Set<string>((rows as { id: string }[]).map((r) => String(r.id)));
+  } catch {
+    return new Set<string>();
+  }
+}
+
+/**
+ * 数据源 id → 是否启用（保存工作流时校验节点引用的数据源存在且启用）。
+ * 查询失败返回 null，调用方跳过存在性校验（不影响既有工作流保存）。
+ */
+export async function loadDataSourceStates(): Promise<Map<string, boolean> | null> {
+  try {
+    const { rows } = await queryDb('SELECT id, enabled FROM mechanism_data_sources');
+    return new Map<string, boolean>(
+      (rows as { id: string; enabled: boolean }[]).map((r) => [String(r.id), Boolean(r.enabled)]),
+    );
+  } catch {
+    return null;
+  }
+}
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * LLM 节点输出上限。
+ * 思考型模型（Qwen3 等）会先输出 reasoning_content 再输出正文，
+ * 上限过小（如 1024）时会被思考占满，正文为空且 finish_reason=length。
+ */
+const LLM_MAX_TOKENS = 8192;
 
 // ========== Phase 5 批次2: 共享黑板（Blackboard） ==========
 
@@ -361,7 +451,7 @@ function genId(prefix: string): string {
 function prepConditionExpr(expr: string, context: Record<string, unknown>): string {
   if (!expr) return '';
   // 替换所有 {{path}} 占位符
-  let result = expr.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, path: string) => {
+  const result = expr.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_, path: string) => {
     const val = resolveVarPath(path, context);
     return literalize(val);
   });
@@ -466,6 +556,10 @@ interface ExecContext {
   agentInstanceId?: string | null; // 本次 agent_call 的实例标识（下钻）
   callerNodeRunId?: string | null; // agent_call 节点本身的 node_run id
   actorUserId?: string | null; // 顶层发起者（审计 actor_id）
+  /** 文件内容读取能力（由 node 运行时路由注入；引擎自身不依赖文件系统） */
+  loadFileBytes?: FileByteLoader;
+  /** 文件文本解析能力（PDF/DOCX/文本，由 node 运行时路由注入） */
+  parseFile?: FileParser;
 }
 
 interface RunCounters {
@@ -502,6 +596,7 @@ async function runAndRecord(
   const nodeRunId = genId('nrun');
   let nodeOutput: unknown = null;
   let nodeError: string | undefined;
+  let nodeExtra: Record<string, unknown> | undefined;
   let status: 'success' | 'failed' = 'success';
 
   // 发射 node_started 事件
@@ -520,9 +615,12 @@ async function runAndRecord(
   try {
     const r = await executor();
     nodeOutput = r.output;
+    nodeExtra = r.extra;
   } catch (err) {
     status = 'failed';
     nodeError = err instanceof Error ? err.message : String(err);
+    const extra = (err as { extra?: Record<string, unknown> } | null)?.extra;
+    if (extra) nodeExtra = extra;
   }
 
   const durationMs = Date.now() - nodeStart;
@@ -531,10 +629,18 @@ async function runAndRecord(
   const sPath = ctx.scope ? scopePath(ctx.scope) : null;
   const sgDepth = ctx.scope ? ctx.scope.depth : 0;
 
-  // 落库
+  // 执行元信息（code 节点的 stdout/stderr/耗时/沙箱能力）只落运行记录，不污染下游变量
+  const persistedOutput = nodeExtra === undefined
+    ? nodeOutput
+    : nodeOutput && typeof nodeOutput === 'object' && !Array.isArray(nodeOutput)
+      ? { ...(nodeOutput as Record<string, unknown>), __code_exec__: nodeExtra }
+      : { __code_exec__: nodeExtra };
+
+  // 落库（内核托管执行时不写旧运行表，运行记录只落 kernel_instances）
   const isInsideSubgraph = (ctx.scope?.kind === 'subgraph') && !!ctx.subgraphInstanceId;
   const insideAgent = !!ctx.currentAgentId && !!ctx.agentInstanceId;
-  await queryDb(
+  if (shouldPersist()) {
+    await queryDb(
     `INSERT INTO workflow_node_runs
        (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, iteration, scope_path, container_id, branch_id, subgraph_depth, parent_node_run_id, sub_workflow_id, agent_id, agent_name, caller_node_run_id, agent_instance_id)
      VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
@@ -545,7 +651,7 @@ async function runAndRecord(
       node.type,
       status,
       JSON.stringify(nodeInput),
-      JSON.stringify(nodeOutput),
+      JSON.stringify(persistedOutput),
       nodeError || null,
       nodeStartedAt,
       nodeFinishedAt,
@@ -563,6 +669,7 @@ async function runAndRecord(
       insideAgent ? ctx.agentInstanceId : null,
     ],
   );
+  }
 
   const result: NodeRunResult = {
     nodeId: node.id,
@@ -618,10 +725,24 @@ async function writeCheckpoint(
   nodeId: string,
   iteration?: number,
 ): Promise<void> {
+  const scope = PERSIST_SCOPE.getStore();
+  if (scope?.persist === false) {
+    // 内核托管：不落旧 checkpoint 表，把快照交给内核 checkpoint（人类节点恢复依赖它）
+    if (!scope.onCheckpoint) return;
+    try {
+      await scope.onCheckpoint(nodeId, snapshotContext(ctx.context));
+    } catch (e) {
+      console.warn(
+        `[checkpoint] kernel checkpoint failed for run=${ctx.runId} node=${nodeId}:`,
+        e instanceof Error ? e.message : String(e),
+      );
+    }
+    return;
+  }
   try {
     const checkpointId = `ckpt_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
     // 深拷贝 context（防止后续修改影响快照）
-    const snapshot = JSON.parse(JSON.stringify(ctx.context));
+    const snapshot = snapshotContext(ctx.context);
     await queryDb(
       `INSERT INTO workflow_checkpoints (id, run_id, node_id, iteration, state_json)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -684,7 +805,7 @@ async function streamLlmCall(
   ctx: ExecContext,
   nodeId: string,
   model: string,
-  messages: Array<{ role: string; content: string }>,
+  messages: Array<{ role: string; content: string | ChatContentPart[] }>,
   options: { temperature?: number; max_tokens?: number } = {},
 ): Promise<string> {
   const result = await chatCompletionStream(model, messages as never, { ...options, source: 'workflow', runId: ctx.runId } as never);
@@ -695,6 +816,9 @@ async function streamLlmCall(
       throw new Error(fallback.error?.message || 'LLM 调用失败');
     }
     const content = fallback.data.content || '';
+    if (!content.trim()) {
+      throw new Error('模型返回空内容（非流式回退），请检查模型输出上限或模型思考模式配置');
+    }
     // 回退情况下也发一个 chunk 表示完整内容
     emitWorkflowEvent({
       type: 'llm_chunk',
@@ -709,6 +833,8 @@ async function streamLlmCall(
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let fullContent = '';
+  let reasoningChars = 0;
+  let finishReason = '';
 
   try {
     while (true) {
@@ -729,7 +855,12 @@ async function streamLlmCall(
 
         try {
           const data = JSON.parse(dataStr);
-          const delta = data?.choices?.[0]?.delta?.content;
+          const choice = data?.choices?.[0];
+          if (choice?.finish_reason) finishReason = String(choice.finish_reason);
+          // 思考型模型先输出 reasoning_content，单独计数用于识别「正文为空」
+          const reasoningDelta = choice?.delta?.reasoning_content;
+          if (typeof reasoningDelta === 'string') reasoningChars += reasoningDelta.length;
+          const delta = choice?.delta?.content;
           if (delta && typeof delta === 'string') {
             fullContent += delta;
             emitWorkflowEvent({
@@ -744,10 +875,69 @@ async function streamLlmCall(
         }
       }
     }
+    if (!fullContent.trim()) {
+      if (reasoningChars > 0) {
+        throw new Error(
+          `模型只返回了思考内容（${reasoningChars} 字）而正文为空${finishReason === 'length' ? '，思考已占满输出上限' : ''}。请提高 LLM 节点输出上限或在模型侧关闭思考模式`,
+        );
+      }
+      throw new Error(`模型返回空内容（finish_reason=${finishReason || 'unknown'}）`);
+    }
     return fullContent;
   } finally {
     reader.releaseLock();
   }
+}
+
+// ====== LLM 节点多模态附件 ======
+
+/** 把节点配置的 attach_files 表达式求值为文件引用列表（可为单个 / 数组 / JSON 数组字符串 / 逗号分隔） */
+async function resolveAttachFiles(
+  raw: unknown,
+  context: Record<string, unknown>,
+): Promise<FileRef[]> {
+  const value = evaluateExprOrConst(raw, context);
+  if (value === undefined || value === null || value === '') return [];
+  if (Array.isArray(value) || (typeof value === 'string' && (value.trim().startsWith('[') || value.includes(',')))) {
+    return resolveFileListInput(value);
+  }
+  return [await resolveFileInput(value)];
+}
+
+/** 把图片附件转成 OpenAI 兼容的 image_url 分片；非图片类型直接报错（解析交给 file_parse 节点） */
+async function buildAttachmentParts(
+  ctx: ExecContext,
+  refs: FileRef[],
+): Promise<ChatContentPart[]> {
+  if (refs.length === 0) return [];
+  if (!ctx.loadFileBytes) {
+    throw new Error('当前运行环境无法读取文件内容，请确认服务以 node 运行时启动');
+  }
+  const parts: ChatContentPart[] = [];
+  for (const ref of refs) {
+    if (!isImageMime(ref.mime)) {
+      throw new Error(
+        `LLM 节点暂只支持图片附件：「${ref.filename}」为 ${ref.mime}，PDF/文档请先经 file_parse 节点解析为文本`,
+      );
+    }
+    const row = await getFileRow(ref.file_id);
+    if (!row) throw new Error(`文件不存在或已删除：${ref.file_id}`);
+    const payload = await ctx.loadFileBytes(row);
+    parts.push({ type: 'image_url', image_url: { url: payload.dataUrl } });
+  }
+  return parts;
+}
+
+/** 组装用户消息内容：有图片附件时使用多模态分片数组 */
+async function buildLlmUserContent(
+  ctx: ExecContext,
+  node: GraphNode,
+  renderedPrompt: string,
+): Promise<string | ChatContentPart[]> {
+  const refs = await resolveAttachFiles(node.data.attach_files, ctx.context);
+  const imageParts = await buildAttachmentParts(ctx, refs);
+  if (imageParts.length === 0) return renderedPrompt;
+  return [{ type: 'text', text: renderedPrompt }, ...imageParts];
 }
 
 async function executeLlmNode(
@@ -761,6 +951,7 @@ async function executeLlmNode(
     prompt: renderedPrompt,
     temperature: node.data.temperature,
     model_alias: node.data.model_alias,
+    attach_files: node.data.attach_files,
   };
 
   const r = await runAndRecord(ctx, node, nodeInput, async () => {
@@ -771,9 +962,10 @@ async function executeLlmNode(
     }
     const model = modelAlias;
 
+    const userContent = await buildLlmUserContent(ctx, node, renderedPrompt);
     const content = await streamLlmCall(ctx, node.id, model, [
-      { role: 'user', content: renderedPrompt },
-    ], { temperature, max_tokens: 1024 });
+      { role: 'user', content: userContent },
+    ], { temperature, max_tokens: LLM_MAX_TOKENS });
 
     return { output: { output: content } };
   });
@@ -784,6 +976,153 @@ async function executeLlmNode(
   }
   setScopeValue(ctx, node.id, r.output);
   ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
+  return 'continue';
+}
+
+// ====== 文件解析节点（PDF / DOCX / 文本 → 纯文本） ======
+async function executeFileParseNode(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
+  const source = node.data.file_source;
+  const outName = String(node.data.parse_output_name || 'text').trim() || 'text';
+  const configuredMax = Number(node.data.parse_max_chars);
+  const maxChars = Number.isFinite(configuredMax) && configuredMax > 0 ? Math.floor(configuredMax) : parseMaxChars();
+
+  // 审计用：文件 id 与解析摘要（runAndRecord 内部闭包填写）
+  let parsedFileIds: string[] = [];
+  let parsedMeta: Record<string, unknown> = {};
+
+  const r = await runAndRecord(
+    ctx,
+    node,
+    { file_source: source, output_name: outName, max_chars: maxChars },
+    async () => {
+      if (!ctx.parseFile) {
+        throw new Error('当前运行环境无法读取文件内容，请确认服务以 node 运行时启动');
+      }
+      const refs = await resolveAttachFiles(source, ctx.context);
+      if (refs.length === 0) {
+        throw new Error('未指定待解析的文件，请填写文件表达式（如 {{start_1.photo}}）');
+      }
+
+      // 逐文件解析：单个失败时给出带文件名的中文错误
+      const parts: ParsedFilePart[] = [];
+      for (const ref of refs) {
+        const row = await getFileRow(ref.file_id);
+        if (!row) throw new Error(`文件不存在或已删除：${ref.file_id}`);
+        try {
+          const parsed = await ctx.parseFile(row, { maxChars });
+          parts.push({ ...parsed });
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(`解析文件「${ref.filename}」失败：${reason}`);
+        }
+      }
+
+      // 多文件按「【文件名】\n内容」拼接，总长度受 maxChars 约束
+      const combined = combineParsedFiles(parts, maxChars);
+      parsedFileIds = refs.map((ref) => ref.file_id);
+      const first = parts[0];
+      parsedMeta = {
+        file_ids: parsedFileIds,
+        file_count: parts.length,
+        files: combined.files,
+        truncated: combined.truncated,
+        chars: combined.text.length,
+        ...(parts.length === 1
+          ? {
+              file_id: parsedFileIds[0],
+              filename: first.filename,
+              mime: first.mime,
+              kind: first.kind,
+              pages: first.pages ?? null,
+            }
+          : {}),
+      };
+
+      const output: Record<string, unknown> = {
+        [outName]: combined.text,
+        truncated: combined.truncated,
+        chars: combined.text.length,
+        file_count: parts.length,
+        files: combined.files,
+      };
+      // 单文件时保留原扁平字段，兼容既有下游引用
+      if (parts.length === 1) {
+        output.filename = first.filename;
+        output.mime = first.mime;
+        output.kind = first.kind;
+        output.pages = first.pages ?? null;
+      }
+      return { output };
+    },
+  );
+
+  // 文件解析审计（成功/失败都记，便于追溯敏感文档的读取行为）
+  await recordAudit({
+    action: AUDIT.FILE_PARSE,
+    actor: ctx.actorUserId ? { id: ctx.actorUserId } : null,
+    resourceType: 'file',
+    resourceId: parsedFileIds.length === 1 ? parsedFileIds[0] : null,
+    result: r.status === 'failed' ? 'failure' : 'success',
+    errorMsg: r.status === 'failed' ? r.error ?? null : null,
+    detail: {
+      workflow_id: ctx.workflowId,
+      run_id: ctx.runId,
+      node_id: node.id,
+      node_label: node.data.label ?? null,
+      output_name: outName,
+      max_chars: maxChars,
+      ...parsedMeta,
+    },
+  }).catch(() => undefined);
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+  const output = r.output as Record<string, unknown>;
+  setScopeValue(ctx, node.id, output);
+  // 文本同时平铺到当前作用域，下游可直接 {{text}} 引用
+  setScopeValue(ctx, outName, output[outName]);
+  ctx.lastOutput = output[outName] ?? output;
+  return 'continue';
+}
+
+// ====== 文件上传节点（把已上传文件的引用作为参数传给下游） ======
+async function executeFileUploadNode(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
+  const fileId = String(node.data.upload_file_id ?? '').trim();
+
+  const r = await runAndRecord(
+    ctx,
+    node,
+    { file_id: fileId },
+    async () => {
+      if (!fileId) {
+        throw new Error('文件上传节点未上传文件，请在节点配置面板上传');
+      }
+      const row = await getFileRow(fileId);
+      if (!row) throw new Error(`文件不存在或已删除：${fileId}`);
+      if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) {
+        throw new Error(`文件已过期：${row.filename}（上传后仅保留有限天数，请在配置面板重新上传）`);
+      }
+      return {
+        output: {
+          file_id: row.id,
+          filename: row.filename,
+          mime: row.mime,
+          size_bytes: Number(row.size_bytes),
+          sha256: row.sha256,
+          expires_at: row.expires_at,
+        },
+      };
+    },
+  );
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+  setScopeValue(ctx, node.id, r.output);
+  ctx.lastOutput = r.output;
   return 'continue';
 }
 
@@ -803,38 +1142,40 @@ async function executeHumanNode(
   // 变量替换
   const renderedPrompt = renderTemplate(approvalPrompt, ctx.context);
 
-  // 插入 waiting_human 状态的 node_run 记录
+  // 插入 waiting_human 状态的 node_run 记录（内核托管执行时跳过旧运行表）
   const nodeRunId = `nr_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
   const nodeStartedAt = new Date();
-  try {
-    await queryDb(
-      `INSERT INTO workflow_node_runs
-       (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, NULL, NULL)`,
-      [
-        nodeRunId,
-        ctx.runId,
-        node.id,
-        'human',
-        'waiting_human',
-        JSON.stringify({ approval_prompt: renderedPrompt, approval_mode: approvalMode, modify_schema: modifySchema }),
-        null,
-        null,
-        nodeStartedAt,
-      ],
-    );
-  } catch (e) {
-    console.warn('[human] insert node_run failed:', e instanceof Error ? e.message : String(e));
-  }
+  if (shouldPersist()) {
+    try {
+      await queryDb(
+        `INSERT INTO workflow_node_runs
+         (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, NULL, NULL)`,
+        [
+          nodeRunId,
+          ctx.runId,
+          node.id,
+          'human',
+          'waiting_human',
+          JSON.stringify({ approval_prompt: renderedPrompt, approval_mode: approvalMode, modify_schema: modifySchema }),
+          null,
+          null,
+          nodeStartedAt,
+        ],
+      );
+    } catch (e) {
+      console.warn('[human] insert node_run failed:', e instanceof Error ? e.message : String(e));
+    }
 
-  // 更新 run 状态为 waiting_human
-  try {
-    await queryDb(
-      `UPDATE workflow_runs SET status = 'waiting_human', waiting_node_id = $2 WHERE id = $1`,
-      [ctx.runId, node.id],
-    );
-  } catch (e) {
-    console.warn('[human] update run status failed:', e instanceof Error ? e.message : String(e));
+    // 更新 run 状态为 waiting_human
+    try {
+      await queryDb(
+        `UPDATE workflow_runs SET status = 'waiting_human', waiting_node_id = $2 WHERE id = $1`,
+        [ctx.runId, node.id],
+      );
+    } catch (e) {
+      console.warn('[human] update run status failed:', e instanceof Error ? e.message : String(e));
+    }
   }
 
   // 当前关键变量（顶层平铺变量）
@@ -898,6 +1239,153 @@ async function autoTimeoutHuman(
     nodeData,
   });
   void result;
+}
+
+// ====== 机理模型节点（进程内调用，结果写入 mechanism_model_invocations） ======
+async function executeMechanismNode(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
+  const isHybridNode = node.type === 'hybrid_model';
+  const modelId = String(node.data.mechanism_model_id ?? '').trim();
+  const versionPolicy =
+    String(node.data.version_policy ?? 'latest_published').trim() === 'pinned'
+      ? ('pinned' as const)
+      : ('latest_published' as const);
+  const pinnedRaw = node.data.pinned_version;
+  const pinnedVersion =
+    pinnedRaw === undefined || pinnedRaw === null || String(pinnedRaw).trim() === ''
+      ? undefined
+      : Number(pinnedRaw);
+  const lineRaw = String(node.data.line_id ?? '').trim();
+  const lineId = lineRaw ? (lineRaw.startsWith('{{') ? String(renderTemplate(lineRaw, ctx.context)) : lineRaw) : null;
+  const strictUnit = Boolean(node.data.strict_unit);
+
+  const mapping = (node.data.mechanism_input_mapping ?? {}) as Record<string, unknown>;
+  const inputs: Record<string, unknown> = {};
+  for (const [code, tpl] of Object.entries(mapping)) {
+    const v = evaluateExprOrConst(tpl, ctx.context);
+    // 数字字符串归一为数值，避免量纲校验把 "1500" 当作非数值
+    if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) {
+      inputs[code] = Number(v);
+    } else {
+      inputs[code] = v;
+    }
+  }
+  const paramsOverride = (node.data.mechanism_params ?? {}) as Record<string, unknown>;
+  const params: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(paramsOverride)) {
+    params[k] = evaluateExprOrConst(v, ctx.context);
+  }
+
+  // 可选数据源：运行期先拉取值铺底，节点映射/显式输入优先覆盖
+  const dataSourceId = String(node.data.mechanism_data_source_id ?? '').trim() || null;
+  const sourceQuery = (node.data.mechanism_source_query ?? {}) as Record<string, unknown>;
+  const rawSourceValues = node.data.mechanism_source_values;
+  const sourceValues =
+    rawSourceValues && typeof rawSourceValues === 'object' && !Array.isArray(rawSourceValues)
+      ? (rawSourceValues as Record<string, unknown>)
+      : {};
+  // workflow 数据源未配置 field_mapping 时按变量编码从节点上下文同名取值：
+  // 编码集合 = 节点映射/参数/自带值里的编码 ∪ 上下文中已平铺的标量键（排除 sys/env 等系统命名空间）
+  const sourceCodes = new Set<string>([
+    ...Object.keys(inputs),
+    ...Object.keys(params),
+    ...Object.keys(sourceValues),
+  ]);
+  for (const [key, value] of Object.entries(ctx.context)) {
+    if (key === 'sys' || key === 'env' || key === 'blackboard' || key === 'loop') continue;
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+      sourceCodes.add(key);
+    }
+  }
+  const codes = Array.from(sourceCodes);
+
+  const r = await runAndRecord(
+    ctx,
+    node,
+    {
+      model_id: modelId,
+      version_policy: versionPolicy,
+      pinned_version: pinnedVersion ?? null,
+      line_id: lineId,
+      strict_unit: strictUnit,
+      inputs,
+      data_source_id: dataSourceId,
+      source_query: sourceQuery,
+      source_values: sourceValues,
+    },
+    async () => {
+      if (!modelId) throw new Error(isHybridNode ? '未选择 hybrid 模型，请在配置面板中选择已发布 hybrid 模型' : '未选择机理模型，请在配置面板中选择已发布模型');
+      if (versionPolicy === 'pinned' && pinnedVersion === undefined) {
+        throw new Error('version_policy=pinned 时必须指定版本号');
+      }
+      // 节点类型与模型 kind 必须严格匹配：hybrid_model ↔ kind=hybrid，mechanism_model ↔ kind=mechanism
+      const detail = await getModel(modelId);
+      if (!detail) throw new Error(`模型不存在：${modelId}`);
+      if (isHybridNode && detail.kind !== 'hybrid') {
+        throw new Error('hybrid_model 节点必须绑定 kind=hybrid 的模型');
+      }
+      if (!isHybridNode && detail.kind === 'hybrid') {
+        throw new Error('mechanism_model 节点必须绑定 kind=mechanism 的模型，hybrid 模型请使用 hybrid_model 节点');
+      }
+      // 数据源拉取 + 合并：映射出的节点输入 > 数据源值；未选数据源时 inputs 原样传入。
+      // 传入节点上下文后，workflow provider 才能按 field_mapping（变量编码 → 上下文路径）取值。
+      const resolved = await resolveDataSourceInputs(dataSourceId, inputs, {
+        values: sourceValues,
+        context: ctx.context,
+        codes,
+        query: sourceQuery,
+        manualParams: params,
+      });
+      const res = await invokeModel({
+        modelId,
+        versionPolicy,
+        version: pinnedVersion,
+        lineId,
+        inputs: resolved.inputs,
+        params: resolved.params,
+        strictUnit,
+        source: 'workflow',
+        dataSourceId: resolved.data_source_id,
+        workflowId: ctx.workflowId && ctx.workflowId !== '__inline__' ? ctx.workflowId : null,
+        runId: ctx.rootRunId ?? ctx.runId,
+        nodeId: node.id,
+        agentId: ctx.currentAgentId ?? null,
+        actor: ctx.actorUserId ? { id: ctx.actorUserId } : null,
+      });
+      return {
+        output: {
+          ...res.result.outputs,
+          __mechanism: {
+            model_id: res.model.id,
+            version: res.version.version,
+            invocation_id: res.invocation_id,
+            data_source_id: resolved.data_source_id,
+            data_source_name: resolved.data_source_name,
+            output_meta: res.result.output_meta,
+            unit_warnings: res.result.unit_warnings,
+          },
+          ...(res.result.hybrid
+            ? {
+                __hybrid: {
+                  mode: (res.version.hybrid_plan as Record<string, unknown> | undefined)?.mode ?? null,
+                  degraded: res.result.hybrid.degraded,
+                  fallback_used: res.result.hybrid.fallback_used,
+                  llm_model: res.result.hybrid.llm_model,
+                  steps: res.result.hybrid.steps,
+                },
+              }
+            : {}),
+        },
+      };
+    },
+  );
+
+  if (r.status === 'failed') {
+    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    return 'stop';
+  }
+  setScopeValue(ctx, node.id, r.output);
+  ctx.lastOutput = r.output;
+  return 'continue';
 }
 
 async function executeToolNode(
@@ -988,32 +1476,54 @@ async function executeEndNode(
   return 'stop'; // end 节点终止
 }
 
-async function executeCodeNode(
+/**
+ * Code 节点真实执行（受限执行）。
+ * 输入上下文 = 当前作用域视图（与其它节点一致，可直接引用上游节点输出）；
+ * 脚本从 stdin 读取 {context, inputs}，stdout 输出单个 JSON 对象作为节点输出。
+ */
+async function runCodeNode(
   ctx: ExecContext,
   node: GraphNode,
+  iteration?: number,
 ): Promise<'continue' | 'stop'> {
-  const nodeInput = { code: node.data.code, code_language: node.data.code_language };
+  const language = node.data.code_language === 'python' ? 'python' : 'javascript';
+  const codeContent = String(node.data.code_content ?? '');
+  const inputs = ((node.data as Record<string, unknown>).inputs as Record<string, unknown>) ?? {};
+  const nodeInput = { code_language: language, code_content: codeContent, inputs };
+
   const r = await runAndRecord(ctx, node, nodeInput, async () => {
-    // 桩实现：code 节点暂不执行真实代码，返回空对象 + 变量赋值
-    // 支持 data.output_var / output_value 简单模拟
-    const outputVar = (node.data.output_var as string) || 'result';
-    const outputVal = node.data.output_value !== undefined ? node.data.output_value : null;
-    // 若填了 output_expr 就用表达式算
-    let value: unknown = outputVal;
-    if (typeof node.data.output_expr === 'string' && node.data.output_expr) {
-      value = evaluateExpr(node.data.output_expr, ctx.context);
+    const res = await executeCode({
+      language,
+      code: codeContent,
+      context: ctx.context,
+      inputs,
+    });
+    const meta = codeExecMeta(res);
+    if (!res.ok) {
+      const err = new Error(`[${res.code}] ${res.message}`);
+      (err as Error & { extra?: Record<string, unknown> }).extra = meta;
+      throw err;
     }
-    return { output: { [outputVar]: value, output: value } };
-  });
+    return { output: res.output, extra: meta };
+  }, iteration);
 
   if (r.status === 'failed') {
-    ctx.errors.push(`节点「${node.data.label || node.id}」执行失败：${r.error}`);
+    const prefix = iteration ? `第 ${iteration} 次迭代` : '执行';
+    ctx.errors.push(`节点「${node.data.label || node.id}」${prefix}失败：${r.error}`);
     return 'stop';
   }
   setScopeValue(ctx, node.id, r.output);
   ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
   return 'continue';
 }
+
+async function executeCodeNode(
+  ctx: ExecContext,
+  node: GraphNode,
+): Promise<'continue' | 'stop'> {
+  return runCodeNode(ctx, node);
+}
+
 
 // ====== Condition 节点 ======
 
@@ -1272,24 +1782,26 @@ async function executeLoopNode(
   const nodeRunId = genId('nrun');
   const startedAt = new Date(loopStart);
   const finishedAt = new Date();
-  await queryDb(
-    `INSERT INTO workflow_node_runs
+  if (shouldPersist()) {
+    await queryDb(
+      `INSERT INTO workflow_node_runs
        (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms)
      VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11)`,
-    [
-      nodeRunId,
-      ctx.runId,
-      node.id,
-      node.type,
-      loopStatus,
-      JSON.stringify(nodeInput),
-      JSON.stringify(finalOutput),
-      loopError || null,
-      startedAt,
-      finishedAt,
-      durationMs,
-    ],
-  );
+      [
+        nodeRunId,
+        ctx.runId,
+        node.id,
+        node.type,
+        loopStatus,
+        JSON.stringify(nodeInput),
+        JSON.stringify(finalOutput),
+        loopError || null,
+        startedAt,
+        finishedAt,
+        durationMs,
+      ],
+    );
+  }
 
   ctx.nodeResults.push({
     nodeId: node.id,
@@ -1334,15 +1846,17 @@ async function executeLlmNodeInLoop(
     }
     const model = modelAlias;
 
-    // 流式调用 LLM，逐 token 发射事件
-    const result = await chatCompletionStream(model, [{ role: 'user', content: renderedPrompt }] as never, { temperature, max_tokens: 1024, source: 'workflow', runId: ctx.runId } as never);
+    // 流式调用 LLM，逐 token 发射事件（有图片附件时走多模态消息）
+    const userContent = await buildLlmUserContent(ctx, node, renderedPrompt);
+    const result = await chatCompletionStream(model, [{ role: 'user', content: userContent }] as never, { temperature, max_tokens: LLM_MAX_TOKENS, source: 'workflow', runId: ctx.runId } as never);
     let fullContent = '';
     let finishReason = '';
+    let reasoningChars = 0;
     let promptTokens = 0, completionTokens = 0, totalTokens = 0;
 
     if (!result.success || !result.stream) {
       // 流式失败回退到非流式
-      const fallback = await chatCompletion(model, [{ role: 'user', content: renderedPrompt }] as never, { temperature, max_tokens: 1024, source: 'workflow', runId: ctx.runId } as never);
+      const fallback = await chatCompletion(model, [{ role: 'user', content: userContent }] as never, { temperature, max_tokens: LLM_MAX_TOKENS, source: 'workflow', runId: ctx.runId } as never);
       if (!fallback.success || !fallback.data) {
         throw new Error(fallback.error?.message || 'LLM 调用失败');
       }
@@ -1372,6 +1886,8 @@ async function executeLlmNodeInLoop(
             if (!dataStr || dataStr === '[DONE]') continue;
             try {
               const data = JSON.parse(dataStr);
+              const reasoningDelta = data?.choices?.[0]?.delta?.reasoning_content;
+              if (typeof reasoningDelta === 'string') reasoningChars += reasoningDelta.length;
               const delta = data?.choices?.[0]?.delta?.content;
               if (delta && typeof delta === 'string') {
                 fullContent += delta;
@@ -1399,6 +1915,14 @@ async function executeLlmNodeInLoop(
       } finally {
         reader.releaseLock();
       }
+    }
+
+    if (!fullContent.trim()) {
+      throw new Error(
+        reasoningChars > 0
+          ? `模型只返回了思考内容（${reasoningChars} 字）而正文为空${finishReason === 'length' ? '，思考已占满输出上限' : ''}。请提高 LLM 节点输出上限或在模型侧关闭思考模式`
+          : `模型返回空内容（finish_reason=${finishReason || 'unknown'}）`,
+      );
     }
 
     return {
@@ -1448,20 +1972,7 @@ async function executeCodeNodeInLoop(
   node: GraphNode,
   iteration: number,
 ): Promise<'continue' | 'stop'> {
-  const nodeInput = { code: node.data.code, code_language: node.data.code_language };
-  const r = await runAndRecord(ctx, node, nodeInput, async () => {
-    const outputVar = (node.data.output_var as string) || 'result';
-    let value: unknown = null;
-    if (typeof node.data.output_expr === 'string' && node.data.output_expr) {
-      value = evaluateExpr(node.data.output_expr, ctx.context);
-    }
-    return { output: { [outputVar]: value, output: value } };
-  }, iteration);
-
-  if (r.status === 'failed') return 'stop';
-  setScopeValue(ctx, node.id, r.output);
-  ctx.lastOutput = (r.output as Record<string, unknown>)?.output ?? r.output;
-  return 'continue';
+  return runCodeNode(ctx, node, iteration);
 }
 
 async function executeConditionNodeInLoop(
@@ -1533,11 +2044,15 @@ interface FrameParams {
   agentInstanceId?: string | null;
   callerNodeRunId?: string | null;
   actorUserId?: string | null;
+  loadFileBytes?: FileByteLoader;
+  parseFile?: FileParser;
 }
 
 // 构造一个 frame 执行上下文（context 为作用域链视图）
 function createFrame(p: FrameParams): ExecContext {
   const nodeMap = new Map(p.graph.nodes.map((n) => [n.id, n]));
+  // 未显式注入时回退到进程内注册表（保证定时/自动触发链路也能读写文件）
+  const caps = getFileCapabilities();
   return {
     graph: p.graph,
     nodeMap,
@@ -1561,6 +2076,8 @@ function createFrame(p: FrameParams): ExecContext {
     agentInstanceId: p.agentInstanceId ?? null,
     callerNodeRunId: p.callerNodeRunId ?? null,
     actorUserId: p.actorUserId ?? null,
+    loadFileBytes: p.loadFileBytes ?? caps.loadFileBytes,
+    parseFile: p.parseFile ?? caps.parseFile,
   };
 }
 
@@ -1669,6 +2186,14 @@ async function dispatchSimpleNode(ctx: ExecContext, node: GraphNode): Promise<No
       return executeToolNode(ctx, node);
     case 'code':
       return executeCodeNode(ctx, node);
+    case 'file_parse':
+      return executeFileParseNode(ctx, node);
+    case 'file_upload':
+      return executeFileUploadNode(ctx, node);
+    case 'mechanism_model':
+      return executeMechanismNode(ctx, node);
+    case 'hybrid_model':
+      return executeMechanismNode(ctx, node);
     case 'skill':
       return executeSkillNodeScoped(ctx, node);
     case 'start':
@@ -1860,6 +2385,8 @@ async function executeParallelRegion(
       agentInstanceId: ctx.agentInstanceId,
       callerNodeRunId: ctx.callerNodeRunId,
       actorUserId: ctx.actorUserId ?? null,
+      loadFileBytes: ctx.loadFileBytes,
+      parseFile: ctx.parseFile,
     };
 
     const cr = await runChain(frameP, spec.headId);
@@ -2069,48 +2596,50 @@ async function finalizeParallelNodes(
   const durationMs = Date.now() - pStart;
 
   // parallel 节点落库
-  await queryDb(
-    `INSERT INTO workflow_node_runs
+  if (shouldPersist()) {
+    await queryDb(
+      `INSERT INTO workflow_node_runs
        (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, scope_path, container_id, subgraph_depth)
      VALUES ($1,$2,$3,'parallel',$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)`,
-    [
-      genId('nrun'),
-      ctx.runId,
-      parallelNode.id,
-      joinFail ? 'failed' : 'success',
-      JSON.stringify({ branches: Object.keys(joinOutput.branches || {}) }),
-      JSON.stringify(joinOutput),
-      joinFail || null,
-      new Date(pStart),
-      finishedAt,
-      durationMs,
-      ctx.scope ? scopePath(ctx.scope) : null,
-      ctx.containerId ?? null,
-      ctx.scope ? ctx.scope.depth : 0,
-    ],
-  );
+      [
+        genId('nrun'),
+        ctx.runId,
+        parallelNode.id,
+        joinFail ? 'failed' : 'success',
+        JSON.stringify({ branches: Object.keys(joinOutput.branches || {}) }),
+        JSON.stringify(joinOutput),
+        joinFail || null,
+        new Date(pStart),
+        finishedAt,
+        durationMs,
+        ctx.scope ? scopePath(ctx.scope) : null,
+        ctx.containerId ?? null,
+        ctx.scope ? ctx.scope.depth : 0,
+      ],
+    );
 
-  // join 节点落库
-  await queryDb(
-    `INSERT INTO workflow_node_runs
+    // join 节点落库
+    await queryDb(
+      `INSERT INTO workflow_node_runs
        (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, scope_path, container_id, subgraph_depth)
      VALUES ($1,$2,$3,'join',$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)`,
-    [
-      genId('nrun'),
-      ctx.runId,
-      joinNode.id,
-      joinFail ? 'failed' : 'success',
-      JSON.stringify({ wait_type: joinNode.data.wait_type }),
-      JSON.stringify(joinOutput),
-      joinFail || null,
-      new Date(pStart),
-      finishedAt,
-      durationMs,
-      ctx.scope ? scopePath(ctx.scope) : null,
-      ctx.containerId ?? null,
-      ctx.scope ? ctx.scope.depth : 0,
-    ],
-  );
+      [
+        genId('nrun'),
+        ctx.runId,
+        joinNode.id,
+        joinFail ? 'failed' : 'success',
+        JSON.stringify({ wait_type: joinNode.data.wait_type }),
+        JSON.stringify(joinOutput),
+        joinFail || null,
+        new Date(pStart),
+        finishedAt,
+        durationMs,
+        ctx.scope ? scopePath(ctx.scope) : null,
+        ctx.containerId ?? null,
+        ctx.scope ? ctx.scope.depth : 0,
+      ],
+    );
+  }
 
   setScopeValue(ctx, joinNode.id, joinOutput);
   ctx.lastOutput = joinOutput;
@@ -2471,24 +3000,26 @@ async function executeAgentCallNode(ctx: ExecContext, node: GraphNode): Promise<
 
   // agent_call 节点本身先落一条 node_run，作为内部节点的 caller_node_run_id
   const callerNodeRunId = genId('nrun');
-  await queryDb(
-    `INSERT INTO workflow_node_runs
+  if (shouldPersist()) {
+    await queryDb(
+      `INSERT INTO workflow_node_runs
        (id, run_id, node_id, node_type, status, input, output, error, started_at, scope_path, container_id, subgraph_depth, agent_id, agent_name, agent_instance_id)
      VALUES ($1,$2,$3,'agent_call','running',$4::jsonb,NULL,NULL,$5,$6,$7,$8,$9,$10,$11)`,
-    [
-      callerNodeRunId,
-      ctx.runId,
-      node.id,
-      JSON.stringify({ agent_id: agentId, agent_name: agentRow.name, input: agentInput, share_blackboard: shareBb }),
-      new Date(sStart),
-      ctx.scope ? scopePath(ctx.scope) : null,
-      ctx.containerId ?? null,
-      agentScope.depth,
-      agentId,
-      agentRow.name,
-      agentInstanceId,
-    ],
-  );
+      [
+        callerNodeRunId,
+        ctx.runId,
+        node.id,
+        JSON.stringify({ agent_id: agentId, agent_name: agentRow.name, input: agentInput, share_blackboard: shareBb }),
+        new Date(sStart),
+        ctx.scope ? scopePath(ctx.scope) : null,
+        ctx.containerId ?? null,
+        agentScope.depth,
+        agentId,
+        agentRow.name,
+        agentInstanceId,
+      ],
+    );
+  }
 
   const frameP: FrameParams = {
     graph: agentGraph,
@@ -2623,28 +3154,30 @@ async function recordSubgraphRun(
   subWorkflowId: string,
   subgraphInstanceId: string,
 ): Promise<void> {
-  await queryDb(
-    `INSERT INTO workflow_node_runs
+  if (shouldPersist()) {
+    await queryDb(
+      `INSERT INTO workflow_node_runs
        (id, run_id, node_id, node_type, status, input, output, error, started_at, finished_at, duration_ms, scope_path, container_id, subgraph_depth, sub_workflow_id, subgraph_instance_id)
      VALUES ($1,$2,$3,'subgraph',$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
-    [
-      subgraphInstanceId,
-      ctx.runId,
-      node.id,
-      error ? 'failed' : 'success',
-      JSON.stringify(subInput),
-      output !== null ? JSON.stringify(output) : null,
-      error || null,
-      new Date(sStart),
-      finishedAt,
-      durationMs,
-      ctx.scope ? scopePath(ctx.scope) : null,
-      ctx.containerId ?? null,
-      (ctx.scope ? ctx.scope.depth : 0) + 1,
-      subWorkflowId === '__inline__' ? null : subWorkflowId,
-      subgraphInstanceId,
-    ],
-  );
+      [
+        subgraphInstanceId,
+        ctx.runId,
+        node.id,
+        error ? 'failed' : 'success',
+        JSON.stringify(subInput),
+        output !== null ? JSON.stringify(output) : null,
+        error || null,
+        new Date(sStart),
+        finishedAt,
+        durationMs,
+        ctx.scope ? scopePath(ctx.scope) : null,
+        ctx.containerId ?? null,
+        (ctx.scope ? ctx.scope.depth : 0) + 1,
+        subWorkflowId === '__inline__' ? null : subWorkflowId,
+        subgraphInstanceId,
+      ],
+    );
+  }
   emitWorkflowEvent({
     type: error ? 'node_failed' : 'node_completed',
     run_id: ctx.runId,
@@ -2668,6 +3201,63 @@ export interface StartRunResult {
   startedAt: Date;
 }
 
+interface NormalizedTriggerInput {
+  input: Record<string, unknown>;
+  errors: string[];
+}
+
+/**
+ * 归一触发输入：
+ * - file / file_list → 解析成 { file_id, filename, mime, size_bytes, sha256 } 引用对象
+ * - number / boolean / object → 按 Start 节点声明的类型转换
+ * 解析失败不抛异常，而是收集到 errors，让 run 以 failed 记录落库（与图校验一致）。
+ */
+async function normalizeTriggerInput(
+  graph: GraphData,
+  raw: Record<string, unknown>,
+): Promise<NormalizedTriggerInput> {
+  const input: Record<string, unknown> = { ...raw };
+  const errors: string[] = [];
+  const startNode = graph.nodes.find((n) => n.type === 'start');
+  const vars = startNode?.data.input_vars ?? [];
+
+  for (const v of vars) {
+    const name = v.name;
+    if (!name) continue;
+    const value = raw[name];
+    if (value === undefined || value === null || value === '') continue;
+
+    try {
+      switch (v.type) {
+        case 'file':
+          input[name] = await resolveFileInput(value);
+          break;
+        case 'file_list':
+          input[name] = await resolveFileListInput(value);
+          break;
+        case 'number': {
+          const num = Number(value);
+          if (Number.isNaN(num)) throw new Error('不是合法数字');
+          input[name] = num;
+          break;
+        }
+        case 'boolean':
+          input[name] = value === true || value === 'true' || value === 1 || value === '1';
+          break;
+        case 'object':
+          if (typeof value === 'string') input[name] = JSON.parse(value) as unknown;
+          break;
+        default:
+          break;
+      }
+    } catch (e) {
+      errors.push(`输入「${name}」无效：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  return { input, errors };
+}
+
 /**
  * 启动工作流（异步模式）：
  * - 先做图校验和初始化
@@ -2679,6 +3269,9 @@ export interface RunOptions {
   teamId?: string | null;
   runKind?: 'workflow' | 'team' | 'agent';
   actorUserId?: string | null;
+  /** 文件内容读取能力（node 运行时注入；调度器触发等无文件系统的场景可不传） */
+  loadFileBytes?: FileByteLoader;
+  parseFile?: FileParser;
 }
 
 export async function startWorkflowRun(
@@ -2691,8 +3284,12 @@ export async function startWorkflowRun(
   const runId = genId('run');
   const startedAt = new Date();
 
-  // 初始校验
-  const errors = validateGraph(graph);
+  // 触发输入归一：文件解析成引用对象、标量按类型转换
+  const normalized = await normalizeTriggerInput(graph, triggerInput);
+  triggerInput = normalized.input;
+
+  // 初始校验（图结构 + 输入解析错误一并判定）
+  const errors = validateGraph(graph).concat(normalized.errors);
   if (errors.length > 0) {
     const finishedAt = new Date();
     const errorMessage = errors.join('；');
@@ -2714,9 +3311,17 @@ export async function startWorkflowRun(
 
   // 插入运行记录（running）
   await queryDb(
-    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at, run_kind, team_id, root_run_id)
-     VALUES ($1, $2, 'running', $3::jsonb, $4, $5, $6, $1)`,
-    [runId, workflowId, JSON.stringify(triggerInput), startedAt, options.runKind || 'workflow', options.teamId ?? null],
+    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at, run_kind, team_id, root_run_id, initiated_by)
+     VALUES ($1, $2, 'running', $3::jsonb, $4, $5, $6, $1, $7)`,
+    [
+      runId,
+      workflowId,
+      JSON.stringify(triggerInput),
+      startedAt,
+      options.runKind || 'workflow',
+      options.teamId ?? null,
+      options.actorUserId ?? null,
+    ],
   );
 
   // 发射 run_started 事件
@@ -2751,8 +3356,12 @@ export async function executeWorkflow(
   const runId = genId('run');
   const startedAt = new Date();
 
-  // 初始校验
-  const errors = validateGraph(graph);
+  // 触发输入归一：文件解析成引用对象、标量按类型转换
+  const normalized = await normalizeTriggerInput(graph, triggerInput);
+  triggerInput = normalized.input;
+
+  // 初始校验（图结构 + 输入解析错误一并判定）
+  const errors = validateGraph(graph).concat(normalized.errors);
   if (errors.length > 0) {
     const finishedAt = new Date();
     const errorMessage = errors.join('；');
@@ -2783,9 +3392,17 @@ export async function executeWorkflow(
 
   // 插入运行记录
   await queryDb(
-    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at, run_kind, team_id, root_run_id)
-     VALUES ($1, $2, 'running', $3::jsonb, $4, $5, $6, $1)`,
-    [runId, workflowId, JSON.stringify(triggerInput), startedAt, options.runKind || 'workflow', options.teamId ?? null],
+    `INSERT INTO workflow_runs (id, workflow_id, status, trigger_input, started_at, run_kind, team_id, root_run_id, initiated_by)
+     VALUES ($1, $2, 'running', $3::jsonb, $4, $5, $6, $1, $7)`,
+    [
+      runId,
+      workflowId,
+      JSON.stringify(triggerInput),
+      startedAt,
+      options.runKind || 'workflow',
+      options.teamId ?? null,
+      options.actorUserId ?? null,
+    ],
   );
 
   emitWorkflowEvent({
@@ -2796,6 +3413,69 @@ export async function executeWorkflow(
   });
 
   return executeWorkflowMain(runId, workflowId, graph, triggerInput, startedAt, options);
+}
+
+/**
+ * 内核托管的图执行入口（形态 A / 画布统一使用）。
+ *
+ * 与 executeWorkflow 的差异只有两点：
+ *   1. 不写旧 workflow_runs / workflow_node_runs / workflow_checkpoints，
+ *      运行记录只落 kernel_instances（避免同一条流程两套记录）；
+ *   2. runId 由内核提供（krun_<instanceId>），SSE 事件与断点恢复都用同一个 key。
+ *
+ * 节点执行器完全复用，节点级语义（LLM / 工具 / 条件 / 循环 / 并行 / 子图）不变。
+ */
+export async function runWorkflowGraph(
+  workflowId: string,
+  graph: GraphData,
+  triggerInput: Record<string, unknown> = {},
+  options: RunOptions & {
+    runId?: string;
+    onCheckpoint?: (nodeId: string, snapshot: Record<string, unknown>) => void | Promise<void>;
+  } = {},
+): Promise<RunResult> {
+  await ensureSchema();
+  const runId = options.runId ?? genId('run');
+  const startedAt = new Date();
+
+  const normalized = await normalizeTriggerInput(graph, triggerInput);
+  triggerInput = normalized.input;
+
+  const errors = validateGraph(graph).concat(normalized.errors);
+  if (errors.length > 0) {
+    const finishedAt = new Date();
+    const errorMessage = errors.join('；');
+    emitWorkflowEvent({
+      type: 'run_failed',
+      run_id: runId,
+      workflow_id: workflowId,
+      status: 'failed',
+      error_message: errorMessage,
+      duration_ms: 0,
+    });
+    return {
+      runId,
+      status: 'failed',
+      finalOutput: null,
+      errorMessage,
+      startedAt,
+      finishedAt,
+      durationMs: 0,
+      nodeResults: [],
+    };
+  }
+
+  emitWorkflowEvent({
+    type: 'run_started',
+    run_id: runId,
+    workflow_id: workflowId,
+    trigger_input: triggerInput,
+  });
+
+  return PERSIST_SCOPE.run(
+    { persist: false, onCheckpoint: options.onCheckpoint },
+    () => executeWorkflowMain(runId, workflowId, graph, triggerInput, startedAt, options),
+  );
 }
 
 // 真正的主执行逻辑（供 startWorkflowRun 和 executeWorkflow 共用）
@@ -2840,7 +3520,7 @@ async function executeWorkflowMain(
   const ac = new AbortController();
 
   // 顶层协作 run 黑板：随顶层 run 创建，按 rootRunId 严格隔离；parallel/subgraph/agent_call 默认共用
-  const rootBlackboard = new Blackboard(runId, options.teamId ?? null, true);
+  const rootBlackboard = new Blackboard(runId, options.teamId ?? null, shouldPersist());
   rootScope.vars.blackboard = rootBlackboard.state;
 
   const frameP: FrameParams = {
@@ -2854,6 +3534,8 @@ async function executeWorkflowMain(
     teamId: options.teamId ?? null,
     rootRunId: runId,
     actorUserId: options.actorUserId ?? null,
+    loadFileBytes: options.loadFileBytes,
+    parseFile: options.parseFile,
   };
 
   const cr = await runChain(frameP, startNode.id);
@@ -2943,6 +3625,11 @@ export interface ResumeHumanParams {
   comment?: string;
   modifications?: Record<string, unknown>;
   nodeData?: GraphNode['data']; // 可选，若有则用它的 on_reject / modify_schema 做校验
+  /** 恢复执行也可能继续跑到带文件附件的 LLM 节点，需注入文件读取能力 */
+  loadFileBytes?: FileByteLoader;
+  parseFile?: FileParser;
+  /** 实际决策人（users.id / 'system' / 'system:timeout'），写入 human 节点输出与审计 */
+  approvedBy?: string;
 }
 
 export interface ResumeResult {
@@ -2952,9 +3639,257 @@ export interface ResumeResult {
   status?: string;
 }
 
+export interface ResumeHumanStateInput {
+  runId: string;
+  workflowId: string;
+  graph: GraphData;
+  humanNodeId: string;
+  /** 挂起时的作用域快照（旧链路来自 workflow_checkpoints，内核链路来自 kernel_checkpoints） */
+  stateJson: Record<string, unknown>;
+  decision: 'approved' | 'rejected';
+  comment?: string;
+  modifications?: Record<string, unknown>;
+  approvedBy?: string;
+  nodeData?: GraphNode['data'];
+  teamId?: string | null;
+  rootRunId?: string | null;
+  /** true = 旧链路（写 workflow_runs/node_runs）；false = 内核托管（只落 kernel_instances） */
+  persist: boolean;
+  onCheckpoint?: (nodeId: string, snapshot: Record<string, unknown>) => void | Promise<void>;
+  /** 后台续跑结束后的回调（内核链路用它收敛 shape_a_runs / 实例状态） */
+  onComplete?: (status: 'success' | 'failed' | 'waiting_human') => void | Promise<void>;
+  loadFileBytes?: FileByteLoader;
+  parseFile?: FileParser;
+}
+
+/**
+ * 用「已加载的图 + 快照」从 human 节点恢复。
+ *
+ * 两条链路共用：旧链路由 resumeFromHuman 从旧表读出图与快照后调用；
+ * 内核链路由形态 E 从 kernel_checkpoints 读出快照后调用（不碰旧运行表）。
+ */
+export async function resumeHumanWithState(input: ResumeHumanStateInput): Promise<ResumeResult> {
+  const { runId, humanNodeId, graph } = input;
+  const { decision, comment, modifications = {} } = input;
+  const approvedBy = input.approvedBy ?? 'system';
+
+  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  const humanNode = nodeMap.get(humanNodeId);
+  if (!humanNode) {
+    return { success: false, error: '节点不存在', runId };
+  }
+
+  const nodeData = input.nodeData ?? humanNode.data;
+  const approvalMode = (nodeData.approval_mode as string) || 'approve_reject';
+  const modifySchema = (nodeData.modify_schema as string[]) || [];
+  const onReject = (nodeData.on_reject as string) || 'abort';
+
+  // 校验 modifications 权限
+  const modKeys = Object.keys(modifications);
+  if (modKeys.length > 0) {
+    if (approvalMode !== 'approve_modify') {
+      return { success: false, error: '该审批模式不支持修改变量', runId };
+    }
+    const invalidKeys = modKeys.filter((k) => !modifySchema.includes(k));
+    if (invalidKeys.length > 0) {
+      return { success: false, error: `无权修改变量：${invalidKeys.join(', ')}`, runId };
+    }
+  }
+
+  // 构造 human 节点 output
+  let humanOutput: Record<string, unknown>;
+  if (decision === 'rejected' && onReject === 'fallback_value') {
+    const fb = humanNode.data.fallback_value;
+    humanOutput = {
+      decision,
+      comment: comment || '',
+      approved_by: approvedBy,
+      modifications: {},
+      fallback_value: fb ?? null,
+      value: fb ?? null,
+    };
+  } else {
+    humanOutput = {
+      decision,
+      comment: comment || '',
+      approved_by: approvedBy,
+      modifications,
+    };
+  }
+
+  const finishedAt = new Date();
+  const nodeStatus = decision === 'rejected' && onReject === 'abort' ? 'failed' : 'success';
+  const humanError = decision === 'rejected' && onReject === 'abort' ? '人工拒绝' : null;
+
+  if (input.persist) {
+    // 更新 node_run（从 waiting_human 变 success 或 failed）
+    try {
+      await queryDb(
+        `UPDATE workflow_node_runs
+         SET status = $3, output = $4::jsonb, error = $5, finished_at = $6,
+             duration_ms = EXTRACT(EPOCH FROM ($6 - started_at)) * 1000
+         WHERE run_id = $1 AND node_id = $2 AND status = 'waiting_human'`,
+        [runId, humanNodeId, nodeStatus, JSON.stringify(humanOutput), humanError, finishedAt],
+      );
+    } catch (e) {
+      console.warn('[resume] update node_run failed:', e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  emitWorkflowEvent({
+    type: 'human_resolved',
+    run_id: runId,
+    node_id: humanNodeId,
+    node_type: 'human',
+    decision,
+    comment: comment || '',
+    modifications,
+  });
+
+  // rejected + abort：直接失败，不再续跑
+  if (decision === 'rejected' && onReject === 'abort') {
+    if (input.persist) {
+      try {
+        await queryDb(
+          `UPDATE workflow_runs SET status = 'failed', error_message = $2, finished_at = $3,
+           duration_ms = EXTRACT(EPOCH FROM ($3 - started_at)) * 1000
+           WHERE id = $1`,
+          [runId, '人工拒绝', finishedAt],
+        );
+      } catch (e) {
+        console.warn('[resume] update run failed:', e instanceof Error ? e.message : String(e));
+      }
+    }
+    emitWorkflowEvent({ type: 'run_failed', run_id: runId, error: '人工拒绝' });
+    await input.onComplete?.('failed');
+    return { success: true, runId, status: 'failed' };
+  }
+
+  // 从快照重建根作用域，应用 modifications 与 human 输出
+  const rootScope = rebuildRootScope(input.stateJson);
+  for (const [k, v] of Object.entries(modifications)) {
+    rootScope.vars[k] = v;
+  }
+  rootScope.vars[humanNodeId] = humanOutput;
+
+  // 历史 nodeResults（旧链路从旧表读；内核链路不回放旧表）
+  let nodeResults: NodeRunResult[] = [];
+  if (input.persist) {
+    const historyRuns = await queryDb(
+      `SELECT * FROM workflow_node_runs WHERE run_id = $1 ORDER BY started_at ASC`,
+      [runId],
+    );
+    nodeResults = (historyRuns.rows as Array<Record<string, unknown>>).map((row) => ({
+      nodeId: row.node_id as string,
+      nodeType: row.node_type as string,
+      status: row.status as NodeRunResult['status'],
+      input: (row.input as Record<string, unknown>) ?? {},
+      output: (row.output as Record<string, unknown>) ?? null,
+      error: row.error as string | null | undefined,
+      durationMs: (row.duration_ms as number) ?? 0,
+      iteration: row.iteration as number | undefined,
+    }));
+    await queryDb(
+      `UPDATE workflow_runs SET status = 'running', waiting_node_id = NULL WHERE id = $1`,
+      [runId],
+    );
+  }
+  void nodeResults;
+
+  const startedAt = new Date();
+  const counters: RunCounters = { parallel: 0, branches: 0, subgraph: 0, agentCall: 0, blackboardOps: 0 };
+  const ac = new AbortController();
+  const resumeBb = new Blackboard(runId, input.teamId ?? null, input.persist);
+  rootScope.vars.blackboard = resumeBb.state;
+
+  // 后台继续执行（不阻塞审批接口）
+  setImmediate(() => {
+    void PERSIST_SCOPE.run(
+      { persist: input.persist, onCheckpoint: input.onCheckpoint },
+      async () => {
+        let finalStatus: 'success' | 'failed' | 'waiting_human' = 'success';
+        try {
+          const base: FrameParams = {
+            graph,
+            runId,
+            workflowId: input.workflowId,
+            scope: rootScope,
+            counters,
+            abortSignal: ac.signal,
+            blackboard: resumeBb,
+            teamId: input.teamId ?? null,
+            rootRunId: input.rootRunId ?? runId,
+            loadFileBytes: input.loadFileBytes,
+            parseFile: input.parseFile,
+          };
+          const outEdges = graph.edges.filter((e) => e.source === humanNodeId);
+          if (outEdges.length === 0) {
+            await finalizeRun(base, startedAt);
+          } else {
+            const starts = unique(
+              outEdges
+                .map((e) => (e.sourceHandle === 'false' || e.sourceHandle === 'reject' ? null : e.target))
+                .filter((v): v is string => Boolean(v)),
+            );
+            const cr = await runBranches(base, starts);
+            if (cr.terminal === 'wait') finalStatus = 'waiting_human';
+            else if (cr.terminal === 'stop' && cr.error) finalStatus = 'failed';
+            await applyTerminal(base, cr, startedAt);
+          }
+        } catch (err) {
+          finalStatus = 'failed';
+          console.error('[resume] background continue error:', err);
+          if (input.persist) {
+            try {
+              await queryDb(
+                `UPDATE workflow_runs SET status = 'failed', error_message = $2, finished_at = NOW(),
+                 duration_ms = EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000
+                 WHERE id = $1`,
+                [runId, err instanceof Error ? err.message : String(err)],
+              );
+            } catch {
+              // 忽略
+            }
+          }
+          emitWorkflowEvent({
+            type: 'run_failed',
+            run_id: runId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          if (input.persist) {
+            // 旧链路：形态 A 的绑定记录跟随本次恢复的 run 终态收敛
+            try {
+              await queryDb(
+                `UPDATE shape_a_runs s
+                   SET status = COALESCE(r.status, s.status), updated_at = NOW()
+                   FROM workflow_runs r
+                  WHERE r.id = s.run_id AND s.run_id = $1`,
+                [runId],
+              );
+            } catch (syncErr) {
+              console.warn('[resume] shape_a_runs sync failed:', syncErr);
+            }
+          }
+          try {
+            await input.onComplete?.(finalStatus);
+          } catch (cbErr) {
+            console.warn('[resume] onComplete failed:', cbErr);
+          }
+        }
+      },
+    );
+  });
+
+  return { success: true, runId, status: 'running' };
+}
+
 /**
  * 从 human 节点的检查点恢复并继续执行
  * 幂等：如果节点已经被处理（非 waiting_human），直接返回当前状态
+ *
+ * 说明：这是旧链路（workflow_runs / workflow_node_runs）的恢复实现，
+ * 保留用于历史数据回放；内核托管执行走 resumeHumanWithState（不碰旧表）。
  */
 export async function resumeFromHuman(
   runId: string,
@@ -2963,6 +3898,8 @@ export async function resumeFromHuman(
 ): Promise<ResumeResult> {
   await ensureSchema();
   const { decision, comment, modifications = {} } = params;
+  // 决策人：内核审批传入真实用户；旧画布/超时链路回退 system，保持既有输出兼容
+  const approvedBy = params.approvedBy ?? 'system';
 
   // 1. 校验 run 存在且状态正确
   const runRes = await queryDb(
@@ -3043,7 +3980,7 @@ export async function resumeFromHuman(
     humanOutput = {
       decision,
       comment: comment || '',
-      approved_by: 'system',
+      approved_by: approvedBy,
       modifications: {},
       // 直接暴露 fallback_value 作为输出，方便后继引用
       fallback_value: fb ?? null,
@@ -3053,7 +3990,7 @@ export async function resumeFromHuman(
     humanOutput = {
       decision,
       comment: comment || '',
-      approved_by: 'system', // 简化，实际应该从用户上下文取
+      approved_by: approvedBy,
       modifications,
     };
   }
@@ -3160,6 +4097,8 @@ export async function resumeFromHuman(
         blackboard: resumeBb,
         teamId: (run.team_id as string | null) ?? null,
         rootRunId: (run.root_run_id as string | null) ?? runId,
+        loadFileBytes: params.loadFileBytes,
+        parseFile: params.parseFile,
       };
       // human 节点已完成，从其各出边继续推进；无后继则正常收尾
       const outEdges = graph.edges.filter((e) => e.source === humanNodeId);
@@ -3185,6 +4124,20 @@ export async function resumeFromHuman(
         );
       } catch {
         // 忽略
+      }
+    } finally {
+      // 形态 A 的绑定记录跟随本次恢复的 run 终态收敛。
+      // 恢复是后台异步续跑，入口处只能拿到 running，必须在续跑结束后回写。
+      try {
+        await queryDb(
+          `UPDATE shape_a_runs s
+             SET status = COALESCE(r.status, s.status), updated_at = NOW()
+             FROM workflow_runs r
+            WHERE r.id = s.run_id AND s.run_id = $1`,
+          [runId],
+        );
+      } catch (syncErr) {
+        console.warn('[resume] shape_a_runs sync failed:', syncErr);
       }
     }
   });

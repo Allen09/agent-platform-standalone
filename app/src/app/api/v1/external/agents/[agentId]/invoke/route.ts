@@ -7,7 +7,7 @@ import {
   resolveWorkflowGraph,
 } from "@/lib/agents";
 import { AUDIT, recordAudit } from "@/lib/audit";
-import { executeWorkflow } from "@/app/api/v1/workflows/engine";
+import { actorFromUser, runCanvasWorkflow } from "@/app/api/v1/workflows/canvas-runner";
 import type { GraphData } from "@/app/api/v1/workflows/engine";
 
 export const runtime = "nodejs";
@@ -140,8 +140,42 @@ export async function POST(
     : DEFAULT_TIMEOUT_MS;
 
   try {
+    const ownerRes = await queryDb<{ owner_id: string | null }>(
+      `SELECT owner_id FROM workflows WHERE id = $1 LIMIT 1`,
+      [workflowId],
+    );
+    const runActor = await actorFromUser(ownerRes.rows[0]?.owner_id ?? null, {
+      id: "system:external",
+      role: "member",
+    });
+
     const result = await Promise.race([
-      executeWorkflow(workflowId, graph as GraphData, body),
+      runCanvasWorkflow({
+        workflowId,
+        graph: graph as GraphData,
+        triggerInput: body,
+        actor: runActor,
+        detached: false,
+      }).then((r) => {
+        if (!r.ok) {
+          throw new Error(
+            r.issues.length > 0
+              ? `画布导出未通过内核准入：${r.issues.map((i) => i.message).join("；")}`
+              : (r.errorMessage ?? "场景启动被策略拒绝"),
+          );
+        }
+        return {
+          runId: r.runId ?? "",
+          status:
+            r.status === "failed"
+              ? "failed"
+              : r.status === "waiting_human"
+                ? "waiting_human"
+                : "success",
+          finalOutput: r.finalOutput,
+          errorMessage: r.errorMessage,
+        };
+      }),
       new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error("执行超时")), timeoutMs),
       ),

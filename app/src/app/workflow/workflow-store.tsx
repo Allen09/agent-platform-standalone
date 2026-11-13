@@ -152,7 +152,7 @@ interface WorkflowState {
   loadRunDetail: (runId: string) => Promise<boolean>;
 
   // 工作流列表管理（新建/切换/重命名/删除）
-  workflowList: Array<{ id: string; name: string; description: string; updated_at: string }>;
+  workflowList: Array<{ id: string; name: string; description: string; owner_id?: string | null; updated_at: string }>;
   loadWorkflowList: () => Promise<void>;
   createWorkflow: (name: string, description?: string) => Promise<string | null>;
   switchWorkflow: (id: string) => Promise<boolean>;
@@ -242,6 +242,10 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
       join: '汇聚 Join',
       agent_call: '调用 Agent',
       blackboard: '共享黑板',
+      file_parse: '文件解析',
+      file_upload: '文件上传',
+      mechanism_model: '机理模型',
+      hybrid_model: 'Hybrid 组合',
     };
 
     const baseData: Partial<NodeData> = {
@@ -297,7 +301,13 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         break;
       case 'code':
         typeData.code_language = 'javascript';
-        typeData.code_content = '// 在这里编写代码\n// 使用 input 变量作为输入\n// 返回 output 作为输出\nconst output = input + " 已处理";\nreturn output;';
+        typeData.code_content =
+          '// stdin: {"context": {...}, "inputs": {...}}\n' +
+          '// stdout 必须输出单个 JSON 对象（成为节点输出）\n' +
+          "let raw = '';\n" +
+          'for await (const chunk of process.stdin) raw += chunk;\n' +
+          'const payload = JSON.parse(raw);\n' +
+          'process.stdout.write(JSON.stringify({ echo: payload.inputs }));';
         break;
       case 'subgraph':
         typeData.subgraph_collapsed = false;
@@ -332,6 +342,9 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
         typeData.blackboard_key = '';
         typeData.value_expr = '';
         typeData.default_value = null;
+        break;
+      case 'file_upload':
+        typeData.upload_file_id = '';
         break;
     }
 

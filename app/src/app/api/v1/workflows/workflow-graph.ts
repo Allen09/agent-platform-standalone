@@ -66,11 +66,22 @@ export interface BranchSpec {
  */
 export function validateGraph(
   graph: GraphData,
-  opts: { currentWorkflowId?: string; knownWorkflowIds?: Set<string>; knownAgentIds?: Set<string> } = {},
+  opts: {
+    currentWorkflowId?: string;
+    knownWorkflowIds?: Set<string>;
+    knownAgentIds?: Set<string>;
+    knownMechanismModelIds?: Set<string>;
+    knownHybridModelIds?: Set<string>;
+    /** 数据源 id → 是否启用；null/undefined 表示跳过存在性校验（如查询失败） */
+    knownDataSourceEnabled?: Map<string, boolean>;
+  } = {},
 ): string[] {
   const currentWorkflowId = opts.currentWorkflowId ?? '';
   const knownWorkflowIds = opts.knownWorkflowIds ?? new Set<string>();
   const knownAgentIds = opts.knownAgentIds ?? new Set<string>();
+  const knownMechanismModelIds = opts.knownMechanismModelIds ?? new Set<string>();
+  const knownHybridModelIds = opts.knownHybridModelIds ?? new Set<string>();
+  const knownDataSourceEnabled = opts.knownDataSourceEnabled;
   const { nodes, edges } = graph;
   const errors: string[] = [];
 
@@ -168,7 +179,7 @@ export function validateGraph(
       if (exitOut.length > 1) errors.push(`Loop 节点「${node.data.label || node.id}」exit 出边只能有 1 条`);
       if (loopBackIn.length === 0) errors.push(`Loop 节点「${node.data.label || node.id}」缺少 loop_back 回边（循环体末节点应连回 loop 节点的 loop_back）`);
       if (loopBackIn.length > 1) errors.push(`Loop 节点「${node.data.label || node.id}」loop_back 回边只能有 1 条`);
-    } else if (type === 'llm' || type === 'tool' || type === 'code' || type === 'llm_node' || type === 'tool_node') {
+    } else if (type === 'llm' || type === 'tool' || type === 'code' || type === 'llm_node' || type === 'tool_node' || type === 'file_parse' || type === 'file_upload' || type === 'mechanism_model' || type === 'hybrid_model') {
       // 普通处理节点：入度任意（支持合并），出度最多 1
       if (out > 1) errors.push(`节点「${node.data.label || node.id}」有 ${out} 条出边，普通节点最多 1 条出边`);
       // LLM 节点必须配置模型别名
@@ -185,6 +196,7 @@ export function validateGraph(
   const supportedTypes = new Set([
     'start', 'end', 'llm', 'tool', 'condition', 'loop', 'code', 'human',
     'parallel', 'join', 'subgraph', 'skill', 'agent_call', 'blackboard',
+    'file_parse', 'file_upload', 'mechanism_model', 'hybrid_model',
   ]);
   for (const node of nodes) {
     if (!supportedTypes.has(node.type)) {
@@ -408,6 +420,95 @@ export function validateGraph(
       if ((action === 'set' || action === 'append' || action === 'merge') && !hasValue) {
         errors.push(`Blackboard 节点「${node.data.label || node.id}」action=${action} 必须提供 value_expr`);
       }
+    }
+  }
+
+  // ====== 机理模型节点结构校验 ======
+  const versionPolicies = new Set(['latest_published', 'pinned']);
+  for (const node of nodes) {
+    if (node.type !== 'mechanism_model') continue;
+    const label = node.data.label || node.id;
+    const modelId = String(node.data.mechanism_model_id ?? '').trim();
+    if (!modelId) {
+      errors.push(`机理模型节点「${label}」未选择模型`);
+    } else if (knownHybridModelIds.has(modelId)) {
+      errors.push(`机理模型节点「${label}」绑定的是 kind=hybrid 模型，只能使用 hybrid_model 节点：${modelId}`);
+    } else if (knownMechanismModelIds.size > 0 && !knownMechanismModelIds.has(modelId)) {
+      errors.push(`机理模型节点「${label}」引用的模型不存在或未发布：${modelId}`);
+    }
+    const policy = String(node.data.version_policy ?? 'latest_published').trim();
+    if (!versionPolicies.has(policy)) {
+      errors.push(`机理模型节点「${label}」version_policy 仅支持 latest_published/pinned，当前：${policy}`);
+    }
+    if (policy === 'pinned') {
+      const pinned = String(node.data.pinned_version ?? '').trim();
+      if (!pinned) {
+        errors.push(`机理模型节点「${label}」version_policy=pinned 时必须指定 pinned_version`);
+      }
+    }
+    const mapping = node.data.mechanism_input_mapping;
+    if (mapping !== undefined && mapping !== null) {
+      if (typeof mapping !== 'object' || Array.isArray(mapping)) {
+        errors.push(`机理模型节点「${label}」mechanism_input_mapping 必须为对象`);
+      }
+    }
+  }
+
+  // ====== hybrid 模型节点结构校验（与 mechanism_model 节点独立） ======
+  for (const node of nodes) {
+    if (node.type !== 'hybrid_model') continue;
+    const label = node.data.label || node.id;
+    const modelId = String(node.data.mechanism_model_id ?? '').trim();
+    if (!modelId) {
+      errors.push(`hybrid 模型节点「${label}」未选择模型`);
+    } else if (knownMechanismModelIds.has(modelId)) {
+      errors.push(`hybrid 模型节点「${label}」绑定的是 kind=mechanism 模型，只能使用 mechanism_model 节点：${modelId}`);
+    } else if (knownHybridModelIds.size > 0 && !knownHybridModelIds.has(modelId)) {
+      errors.push(`hybrid 模型节点「${label}」引用的模型不存在、未发布或不是 hybrid：${modelId}`);
+    }
+    const policy = String(node.data.version_policy ?? 'latest_published').trim();
+    if (!versionPolicies.has(policy)) {
+      errors.push(`hybrid 模型节点「${label}」version_policy 仅支持 latest_published/pinned，当前：${policy}`);
+    }
+    if (policy === 'pinned' && !String(node.data.pinned_version ?? '').trim()) {
+      errors.push(`hybrid 模型节点「${label}」version_policy=pinned 时必须指定 pinned_version`);
+    }
+  }
+
+  // ====== 机理 / hybrid 节点数据源结构校验（必须存在且启用） ======
+  for (const node of nodes) {
+    if (node.type !== 'mechanism_model' && node.type !== 'hybrid_model') continue;
+    const label = node.data.label || node.id;
+    const kindLabel = node.type === 'hybrid_model' ? 'hybrid 模型节点' : '机理模型节点';
+    const dsId = String(node.data.mechanism_data_source_id ?? '').trim();
+    if (dsId && knownDataSourceEnabled) {
+      const enabled = knownDataSourceEnabled.get(dsId);
+      if (enabled === undefined) {
+        errors.push(`${kindLabel}「${label}」引用的数据源不存在：${dsId}`);
+      } else if (!enabled) {
+        errors.push(`${kindLabel}「${label}」引用的数据源已停用：${dsId}`);
+      }
+    }
+    const sourceQuery = node.data.mechanism_source_query;
+    if (sourceQuery !== undefined && sourceQuery !== null) {
+      if (typeof sourceQuery !== 'object' || Array.isArray(sourceQuery)) {
+        errors.push(`${kindLabel}「${label}」mechanism_source_query 必须为对象`);
+      }
+    }
+    const sourceValues = node.data.mechanism_source_values;
+    if (sourceValues !== undefined && sourceValues !== null) {
+      if (typeof sourceValues !== 'object' || Array.isArray(sourceValues)) {
+        errors.push(`${kindLabel}「${label}」mechanism_source_values 必须是 JSON 对象（变量编码 → 值）`);
+      }
+    }
+  }
+
+  // ====== 文件上传节点：必须已上传文件 ======
+  for (const node of nodes) {
+    if (node.type !== 'file_upload') continue;
+    const fileId = String(node.data.upload_file_id ?? '').trim();
+    if (!fileId) {
+      errors.push(`文件上传节点「${node.data.label || node.id}」未上传文件，请在配置面板上传后再保存`);
     }
   }
 

@@ -3,6 +3,7 @@ import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { AUDIT, recordAudit } from '@/lib/audit';
 import { validateCron, computeNextRun, previewNextRuns, type ScheduleRow } from '@/lib/scheduler';
+import { registerFileCapabilities } from '@/lib/file-runtime';
 
 export const runtime = 'nodejs';
 
@@ -32,6 +33,7 @@ export async function GET(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  registerFileCapabilities();
   try {
     const { id } = await params;
     const res = await queryDb<ScheduleRow>(
@@ -54,6 +56,7 @@ export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  registerFileCapabilities();
   try {
     const { id } = await params;
     const user = await getCurrentUser(request);

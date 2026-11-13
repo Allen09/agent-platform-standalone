@@ -323,3 +323,121 @@ test("validateGraph: Subgraph 引用已知工作流通过", () => {
     [],
   );
 });
+
+// ============ hybrid_model 节点 ============
+
+function hybridGraph(type: "hybrid_model" | "mechanism_model", modelId: string): GraphData {
+  return graph(
+    [
+      node("s", "start"),
+      node("h", type, {
+        mechanism_model_id: modelId,
+        version_policy: "latest_published",
+      }),
+      node("e", "end"),
+    ],
+    [edge("e1", "s", "h"), edge("e2", "h", "e")],
+  );
+}
+
+test("validateGraph: hybrid_model 属于受支持节点类型", () => {
+  const errs = validateGraph(hybridGraph("hybrid_model", "hyb_1"), {
+    knownHybridModelIds: new Set(["hyb_1"]),
+  });
+  assert.deepEqual(errs, []);
+});
+
+test("validateGraph: hybrid_model 绑定机理模型被拒绝", () => {
+  const errs = validateGraph(hybridGraph("hybrid_model", "mech_1"), {
+    knownMechanismModelIds: new Set(["mech_1"]),
+    knownHybridModelIds: new Set(["hyb_1"]),
+  });
+  assert.ok(errs.some((e) => e.includes("只能使用 mechanism_model 节点")), errs.join(";"));
+});
+
+test("validateGraph: mechanism_model 绑定 hybrid 模型被拒绝", () => {
+  const errs = validateGraph(hybridGraph("mechanism_model", "hyb_1"), {
+    knownMechanismModelIds: new Set(["mech_1"]),
+    knownHybridModelIds: new Set(["hyb_1"]),
+  });
+  assert.ok(errs.some((e) => e.includes("只能使用 hybrid_model 节点")), errs.join(";"));
+});
+
+test("validateGraph: hybrid_model 引用未发布 hybrid 模型被拒绝", () => {
+  const errs = validateGraph(hybridGraph("hybrid_model", "hyb_ghost"), {
+    knownHybridModelIds: new Set(["hyb_1"]),
+  });
+  assert.ok(errs.some((e) => e.includes("引用的模型不存在、未发布或不是 hybrid")), errs.join(";"));
+});
+
+// ============ 机理 / hybrid 节点数据源校验 ============
+
+function dataSourceGraph(
+  type: "hybrid_model" | "mechanism_model",
+  dataSourceId: string,
+  extra: Record<string, unknown> = {},
+): GraphData {
+  return graph(
+    [
+      node("s", "start"),
+      node("m", type, {
+        mechanism_model_id: type === "hybrid_model" ? "hyb_1" : "mech_1",
+        version_policy: "latest_published",
+        mechanism_data_source_id: dataSourceId,
+        ...extra,
+      }),
+      node("e", "end"),
+    ],
+    [edge("e1", "s", "m"), edge("e2", "m", "e")],
+  );
+}
+
+test("validateGraph: 数据源不存在被拒绝", () => {
+  const errs = validateGraph(dataSourceGraph("mechanism_model", "ds_missing"), {
+    knownMechanismModelIds: new Set(["mech_1"]),
+    knownDataSourceEnabled: new Map([["ds_on", true]]),
+  });
+  assert.ok(errs.some((e) => e.includes("引用的数据源不存在：ds_missing")), errs.join(";"));
+});
+
+test("validateGraph: 数据源已停用被拒绝", () => {
+  const errs = validateGraph(dataSourceGraph("mechanism_model", "ds_off"), {
+    knownMechanismModelIds: new Set(["mech_1"]),
+    knownDataSourceEnabled: new Map([["ds_off", false]]),
+  });
+  assert.ok(errs.some((e) => e.includes("引用的数据源已停用：ds_off")), errs.join(";"));
+});
+
+test("validateGraph: 启用中的数据源通过（hybrid 节点同样生效）", () => {
+  const errs = validateGraph(dataSourceGraph("hybrid_model", "ds_on", { mechanism_source_query: { batch_no: "B1" } }), {
+    knownHybridModelIds: new Set(["hyb_1"]),
+    knownDataSourceEnabled: new Map([["ds_on", true]]),
+  });
+  assert.deepEqual(errs, []);
+});
+
+test("validateGraph: mechanism_source_query 必须为对象", () => {
+  const errs = validateGraph(dataSourceGraph("mechanism_model", "", { mechanism_source_query: "bad" }), {
+    knownMechanismModelIds: new Set(["mech_1"]),
+    knownDataSourceEnabled: new Map<string, boolean>(),
+  });
+  assert.ok(errs.some((e) => e.includes("mechanism_source_query 必须为对象")), errs.join(";"));
+});
+
+test("validateGraph: mechanism_source_values 必须是 JSON 对象（数组/字符串被拒绝，对象通过）", () => {
+  for (const bad of [[1, 2], "{\"temperature\":1600}"]) {
+    const errs = validateGraph(dataSourceGraph("mechanism_model", "ds_on", { mechanism_source_values: bad }), {
+      knownMechanismModelIds: new Set(["mech_1"]),
+      knownDataSourceEnabled: new Map([["ds_on", true]]),
+    });
+    assert.ok(errs.some((e) => e.includes("mechanism_source_values 必须是 JSON 对象")), errs.join(";"));
+  }
+  const okErrs = validateGraph(
+    dataSourceGraph("hybrid_model", "ds_on", { mechanism_source_values: { temperature: 1600 } }),
+    {
+      knownHybridModelIds: new Set(["hyb_1"]),
+      knownDataSourceEnabled: new Map([["ds_on", true]]),
+    },
+  );
+  assert.deepEqual(okErrs, []);
+});

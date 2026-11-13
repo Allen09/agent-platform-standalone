@@ -1,0 +1,326 @@
+﻿{
+  "key": "expense.reimburse",
+  "version": "1.0.0",
+  "kernel_api": ">=1.0.0 <2.0.0",
+  "primary_shape": "A",
+  "entry": "on_enter",
+  "approval_handler": "on_approval",
+  "flows": [
+    {
+      "key": "default",
+      "default": true,
+      "steps": [{ "step": "fill", "prepare": "on_enter" }],
+      "finalize": "on_fill_finalize",
+      "description": "默认路径：业务准备 → 形态 A 确定性编排 → 停在人工审批"
+    },
+    {
+      "key": "bounded",
+      "when": { "field": "mode", "equals": "bounded" },
+      "steps": [{ "step": "agent_review" }],
+      "description": "形态 B：有界自主预审"
+    },
+    {
+      "key": "event",
+      "when": { "field": "mode", "equals": "event" },
+      "steps": [{ "step": "event_reactor" }],
+      "description": "形态 D：外部发票事件驱动"
+    },
+    {
+      "key": "batch",
+      "when": { "field": "mode", "equals": "batch" },
+      "steps": [{ "step": "batch_recheck" }],
+      "description": "形态 F：批量复核"
+    },
+    {
+      "key": "compensate",
+      "when": { "field": "mode", "equals": "compensate" },
+      "handler": "on_compensation_review",
+      "steps": [{ "step": "reimburse_hold" }, { "step": "reimburse_voucher" }],
+      "description": "形态 C：长事务正向 + 反向补偿（由组合处理器驱动声明中的两步）"
+    },
+    {
+      "key": "verify_post",
+      "when": { "field": "mode", "equals": "verify_post" },
+      "steps": [{ "step": "verify", "prepare": "on_enter" }, { "step": "reimburse_hold" }],
+      "finalize": "on_verify_post_finalize",
+      "description": "跨形态组合 A→C：确定性核验后写入可补偿的预算占用"
+    }
+  ],
+  "shapes": [
+    {
+      "id": "fill",
+      "type": "A",
+      "workflow_id": "wf-expense-fill",
+      "approval_step": "mgr",
+      "assignee": "org_manager",
+      "timeout_seconds": 172800,
+      "on_timeout": "reject",
+      "on_success": "approved",
+      "description": "提交报销单，确定性编排到审批节点"
+    },
+    {
+      "id": "verify",
+      "type": "A",
+      "workflow_id": "wf-expense-verify",
+      "description": "确定性核验（无人工节点），供跨形态 A→C 组合使用"
+    },
+    {
+      "id": "mgr",
+      "type": "E",
+      "assignee": "org_manager",
+      "timeout_seconds": 172800,
+      "on_timeout": "reject",
+      "on_approve": "approved",
+      "on_reject": "rejected",
+      "description": "部门经理审批"
+    },
+    {
+      "id": "agent_review",
+      "type": "B",
+      "handler": "on_bounded_review",
+      "on_success": "pending_manager",
+      "description": "智能预审（有界自主循环）：读票、校验、查重、比对标准、草拟单据、沙箱计算指纹"
+    },
+    {
+      "id": "event_reactor",
+      "type": "D",
+      "handler": "on_event_reactor",
+      "on_success": "pending_manager",
+      "description": "外部发票事件驱动（幂等去重、乱序丢弃、超标走审批）"
+    },
+    {
+      "id": "batch_recheck",
+      "type": "F",
+      "handler": "on_batch_recheck",
+      "on_success": "archived",
+      "description": "批量复核发票要素（允许部分成功、失败条目可单独重试）"
+    },
+    {
+      "id": "reimburse_hold",
+      "type": "C",
+      "handler": "on_hold_budget",
+      "compensate": "undo_budget_hold",
+      "on_success": "compensated",
+      "description": "占用预算额度（真实账本行，补偿时释放）"
+    },
+    {
+      "id": "reimburse_voucher",
+      "type": "C",
+      "handler": "on_post_voucher",
+      "compensate": "undo_voucher_post",
+      "on_success": "compensated",
+      "description": "登记报销凭证（真实账本行，补偿时冲销）"
+    }
+  ],
+  "tools": [
+    {
+      "name": "expense.invoice_read",
+      "action": "expense.read",
+      "mode": "read",
+      "cost": 1,
+      "timeout_ms": 8000,
+      "max_result_bytes": 16384,
+      "description": "读取并标准化发票要素",
+      "input_schema": {
+        "type": "object",
+        "required": ["invoice_no", "amount_cents"],
+        "properties": {
+          "invoice_no": { "type": ["string", "null"] },
+          "amount_cents": { "type": "number" },
+          "invoice_date": { "type": ["string", "null"] },
+          "seller": { "type": ["string", "null"] },
+          "currency": { "type": "string" },
+          "category": { "type": "string" }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": { "ok": { "type": "boolean" } }
+      }
+    },
+    {
+      "name": "expense.invoice_validate",
+      "action": "expense.read",
+      "mode": "read",
+      "cost": 1,
+      "timeout_ms": 8000,
+      "max_result_bytes": 16384,
+      "description": "校验发票要素与报销单的一致性",
+      "input_schema": {
+        "type": "object",
+        "required": ["invoice", "claim_amount_cents"],
+        "properties": {
+          "invoice": {
+            "type": "object",
+            "required": ["invoice_no", "amount_cents"],
+            "properties": {
+              "invoice_no": { "type": ["string", "null"] },
+              "amount_cents": { "type": "number" },
+              "invoice_date": { "type": ["string", "null"] },
+              "seller": { "type": ["string", "null"] },
+              "currency": { "type": "string" },
+              "category": { "type": "string" }
+            }
+          },
+          "claim_amount_cents": { "type": "number" }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": { "ok": { "type": "boolean" } }
+      }
+    },
+    {
+      "name": "expense.duplicate_check",
+      "action": "expense.read",
+      "mode": "read",
+      "cost": 1,
+      "timeout_ms": 8000,
+      "max_result_bytes": 16384,
+      "description": "按发票号检测历史重复报销",
+      "input_schema": {
+        "type": "object",
+        "required": ["invoice_no"],
+        "properties": {
+          "invoice_no": { "type": ["string", "null"] },
+          "employee_user_id": { "type": "string" }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": { "ok": { "type": "boolean" } }
+      }
+    },
+    {
+      "name": "expense.standard_check",
+      "action": "expense.read",
+      "mode": "read",
+      "cost": 1,
+      "timeout_ms": 8000,
+      "max_result_bytes": 16384,
+      "description": "按费用类别比对报销标准",
+      "input_schema": {
+        "type": "object",
+        "required": ["category", "amount_cents"],
+        "properties": {
+          "category": { "type": "string" },
+          "amount_cents": { "type": "number" }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": { "ok": { "type": "boolean" } }
+      }
+    },
+    {
+      "name": "expense.draft_voucher",
+      "action": "expense.submit",
+      "mode": "write",
+      "cost": 2,
+      "timeout_ms": 8000,
+      "max_result_bytes": 16384,
+      "description": "生成报销单草稿",
+      "input_schema": {
+        "type": "object",
+        "required": ["claim_id", "invoice_no", "amount_cents", "category", "over_standard", "standard_cents"],
+        "properties": {
+          "claim_id": { "type": "string" },
+          "invoice_no": { "type": ["string", "null"] },
+          "amount_cents": { "type": "number" },
+          "category": { "type": "string" },
+          "over_standard": { "type": "boolean" },
+          "standard_cents": { "type": ["number", "null"] }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": { "ok": { "type": "boolean" } }
+      }
+    }
+  ],
+  "capabilities": [
+    "identity",
+    "authz",
+    "policy",
+    "audit",
+    "instances",
+    "quota",
+    "trace",
+    "approval",
+    "jobs",
+    "cache",
+    "tools",
+    "sandbox",
+    "compensation"
+  ],
+  "permissions": {
+    "resource_types": ["expense_claim"],
+    "actions": [
+      { "name": "expense.submit", "mode": "write" },
+      { "name": "expense.approve", "mode": "write" },
+      { "name": "expense.read", "mode": "read" }
+    ],
+    "org_scope": true,
+    "org_field": "org_unit_id"
+  },
+  "policies": [
+    {
+      "key": "expense.rules",
+      "version": 1,
+      "rules": [
+        { "field": "amount_cents", "op": "gt", "value": 0, "message": "报销金额必须大于 0" },
+        { "field": "amount_cents", "op": "lte", "value": 5000000, "message": "单笔报销不得超过 50000 元" }
+      ],
+      "default": "reject"
+    }
+  ],
+  "quotas": [
+    { "metric": "runs", "scope": "user", "window": "day", "limit": 50, "action": "reject" }
+  ],
+  "audit_events": [
+    { "category": "created", "action": "expense.claim.created" },
+    { "category": "state_changed", "action": "expense.claim.status_changed" },
+    { "category": "denied", "action": "expense.denied" },
+    { "category": "decision", "action": "expense.policy_evaluated" },
+    { "category": "decision", "action": "expense.pre_review.completed" },
+    { "category": "error", "action": "expense.pre_review.stopped" },
+    { "category": "decision", "action": "shape_d.event_consumed" },
+    { "category": "decision", "action": "shape_d.event_duplicate" },
+    { "category": "decision", "action": "shape_d.event_skipped" },
+    { "category": "decision", "action": "shape_d.approval_required" },
+    { "category": "decision", "action": "shape_d.reactor_stopped" },
+    { "category": "denied", "action": "shape_d.event_denied" },
+    { "category": "denied", "action": "shape_d.event_rejected" },
+    { "category": "error", "action": "shape_d.event_failed" },
+    { "category": "decision", "action": "shape_f.batch_stopped" },
+    { "category": "denied", "action": "shape_f.batch_rejected" },
+    { "category": "error", "action": "shape_f.item_failed" },
+    { "category": "created", "action": "expense.ledger.posted" },
+    { "category": "compensated", "action": "expense.ledger.reversed" },
+    { "category": "compensated", "action": "expense.claim.compensated" },
+    { "category": "state_changed", "action": "expense.combo.a_to_c.completed" },
+    { "category": "state_changed", "action": "expense.compensation.forward_completed" },
+    { "category": "error", "action": "expense.compensation.forward_failed" },
+    { "category": "manual_intervention", "action": "expense.compensation.approval_opened" }
+  ],
+  "states": [
+    "draft",
+    "pending_manager",
+    "approved",
+    "rejected",
+    "archived",
+    "compensating",
+    "compensated",
+    "compensation_failed"
+  ],
+  "initial_state": "draft",
+  "terminal_states": ["approved", "rejected", "archived", "compensated"],
+  "tables": ["scn_expense_reimburse_claims", "scn_expense_reimburse_ledger"],
+  "metrics": ["runs", "amount_cents"]
+}
+

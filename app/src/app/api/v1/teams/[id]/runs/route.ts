@@ -3,7 +3,8 @@ import { ensureAuthSchema, getCurrentUser, requireRole } from "@/lib/auth";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { apiError, apiSuccess, queryDb } from "@/lib/db";
 import { ensureTeamsSchema } from "@/lib/agents";
-import { startWorkflowRun, type GraphData } from "../../../workflows/engine";
+import { runCanvasWorkflow } from "../../../workflows/canvas-runner";
+import type { GraphData } from "../../../workflows/engine";
 
 export const runtime = "nodejs";
 
@@ -61,24 +62,42 @@ export async function POST(
     return apiError("协调工作流为空，无法执行", 400, 400);
   }
 
-  const result = await startWorkflowRun(team.coordinator_workflow_id, graph, triggerInput, {
-    teamId: team.id,
-    runKind: "team",
-    actorUserId: user.id,
+  const result = await runCanvasWorkflow({
+    workflowId: team.coordinator_workflow_id,
+    graph,
+    triggerInput,
+    actor: {
+      id: user.id,
+      role: user.role,
+      teamId: team.id,
+      tenantId: user.tenant_id,
+      email: user.email,
+    },
+    detached: true,
   });
+
+  if (!result.ok) {
+    return apiError(
+      `画布导出未通过内核准入：${result.issues.map((i) => i.message).join("；")}`,
+      400,
+      400,
+    );
+  }
 
   await recordAudit({
     action: AUDIT.TEAM_RUN,
     actor: { id: user.id, email: user.email, role: user.role },
     request: req,
     resourceType: "team_run",
-    resourceId: result.runId,
-    result: result.status === "running" ? "success" : "failure",
+    resourceId: result.runId ?? team.coordinator_workflow_id,
+    result: result.status === "failed" ? "failure" : "success",
     detail: {
       team_id: team.id,
       team_name: team.name,
       workflow_id: team.coordinator_workflow_id,
       trigger_input: triggerInput,
+      instance_id: result.instanceId,
+      manifest_checksum: result.manifestChecksum,
     },
     errorMsg: result.status === "failed" ? result.errorMessage : null,
   });
@@ -86,13 +105,14 @@ export async function POST(
   return apiSuccess(
     {
       run_id: result.runId,
+      instance_id: result.instanceId,
       team_id: team.id,
       workflow_id: team.coordinator_workflow_id,
       status: result.status,
-      started_at: result.startedAt.toISOString(),
-      error_message: result.status === "failed" ? result.errorMessage : undefined,
+      started_at: new Date().toISOString(),
+      error_message: result.errorMessage,
     },
-    result.status === "running" ? "团队协作运行已开始" : "运行失败",
+    "团队协作运行已开始",
   );
 }
 
@@ -111,14 +131,18 @@ export async function GET(
   const limit = Math.min(Number(url.searchParams.get("limit") ?? "50"), 200);
 
   const res = await queryDb(
-    `SELECT r.id, r.workflow_id, r.status, r.trigger_input, r.final_output, r.error_message,
-            r.started_at, r.finished_at, r.duration_ms, r.run_kind, r.root_run_id,
-            r.parallel_count, r.total_branch_count, r.subgraph_count
-       FROM public.workflow_runs r
-      WHERE r.team_id = $1
-      ORDER BY r.started_at DESC
-      LIMIT $2`,
-    [id, limit],
-  );
+    `SELECT c.run_id AS id, c.workflow_id, c.status, NULL::jsonb AS trigger_input, NULL::jsonb AS final_output,
+            c.error_message, c.started_at, c.finished_at,
+            CASE WHEN c.finished_at IS NULL THEN NULL
+                 ELSE (EXTRACT(EPOCH FROM (c.finished_at - c.started_at)) * 1000)::int END AS duration_ms,
+            'team' AS run_kind, c.run_id AS root_run_id,
+            NULL::int AS parallel_count, NULL::int AS total_branch_count, NULL::int AS subgraph_count
+       FROM public.scn_canvas_workflow_runs c
+       JOIN public.teams t ON t.coordinator_workflow_id = c.workflow_id AND t.id = $1
+      WHERE c.tenant_id = $2
+      ORDER BY c.started_at DESC
+      LIMIT $3`,
+    [id, user.tenant_id ?? user.team_id ?? 't-default', limit],
+  ).catch(() => ({ rows: [] }));
   return apiSuccess(res.rows);
 }

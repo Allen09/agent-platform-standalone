@@ -16,6 +16,9 @@ import {
   Combine,
   MessagesSquare,
   ClipboardList,
+  FileText,
+  Upload,
+  Gauge,
 } from 'lucide-react';
 import {
   Accordion,
@@ -46,6 +49,16 @@ const categories = [
       { type: 'llm' as NodeType, icon: Bot, label: 'LLM 模型', color: 'text-violet-400', bg: 'bg-violet-500/10' },
       { type: 'skill' as NodeType, icon: Sparkles, label: '技能加载', color: 'text-purple-400', bg: 'bg-purple-500/10' },
       { type: 'tool' as NodeType, icon: Wrench, label: 'MCP 工具', color: 'text-amber-400', bg: 'bg-amber-500/10' },
+      { type: 'file_upload' as NodeType, icon: Upload, label: '文件上传', color: 'text-teal-400', bg: 'bg-teal-500/10' },
+      { type: 'file_parse' as NodeType, icon: FileText, label: '文件解析', color: 'text-blue-400', bg: 'bg-blue-500/10' },
+    ],
+  },
+  {
+    id: 'mechanism',
+    label: '行业机理',
+    items: [
+      { type: 'mechanism_model' as NodeType, icon: Gauge, label: '机理模型', color: 'text-emerald-400', bg: 'bg-emerald-500/10' },
+      { type: 'hybrid_model' as NodeType, icon: Sparkles, label: 'Hybrid 组合', color: 'text-violet-400', bg: 'bg-violet-500/10' },
     ],
   },
   {
@@ -86,7 +99,7 @@ export default function NodePalette({ onDragStart }: NodePaletteProps) {
       </div>
 
       <div className="flex-1 overflow-y-auto">
-        <Accordion type="multiple" defaultValue={['basic', 'ai', 'control', 'human', 'advanced']} className="px-2">
+        <Accordion type="multiple" defaultValue={['basic', 'ai', 'mechanism', 'control', 'human', 'advanced']} className="px-2">
           {categories.map((cat) => (
             <AccordionItem key={cat.id} value={cat.id} className="border-none">
               <AccordionTrigger className="py-2 text-[11px] font-medium text-slate-400 hover:text-slate-200 hover:no-underline">

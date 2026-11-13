@@ -7,6 +7,8 @@ export interface WorkflowListItem {
   id: string;
   name: string;
   description: string;
+  owner_id?: string | null;
+  owner_name?: string | null;
   updated_at: string;
 }
 
@@ -199,6 +201,8 @@ export async function fetchWorkflowList(): Promise<WorkflowListItem[] | null> {
     id: String(r.id),
     name: String(r.name || '未命名'),
     description: String(r.description || ''),
+    owner_id: (r.owner_id as string | null) ?? null,
+    owner_name: (r.owner_name as string | null) ?? null,
     updated_at: String(r.updated_at || ''),
   }));
 }

@@ -23,6 +23,9 @@ import {
   Combine,
   MessagesSquare,
   ClipboardList,
+  FileText,
+  Upload,
+  Gauge,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { NodeData } from '@/lib/types';
@@ -100,6 +103,22 @@ const typeConfig = {
     bg: 'bg-indigo-500/10',
     textColor: 'text-indigo-400',
   },
+  file_parse: {
+    icon: FileText,
+    label: '文件解析',
+    color: 'from-blue-500 to-cyan-500',
+    border: 'border-blue-500/50',
+    bg: 'bg-blue-500/10',
+    textColor: 'text-blue-400',
+  },
+  file_upload: {
+    icon: Upload,
+    label: '文件上传',
+    color: 'from-teal-500 to-emerald-500',
+    border: 'border-teal-500/50',
+    bg: 'bg-teal-500/10',
+    textColor: 'text-teal-400',
+  },
   subgraph: {
     icon: Layers,
     label: '子图',
@@ -139,6 +158,22 @@ const typeConfig = {
     border: 'border-yellow-500/50',
     bg: 'bg-yellow-500/10',
     textColor: 'text-yellow-400',
+  },
+  mechanism_model: {
+    icon: Gauge,
+    label: '机理模型',
+    color: 'from-emerald-500 to-green-500',
+    border: 'border-emerald-500/50',
+    bg: 'bg-emerald-500/10',
+    textColor: 'text-emerald-400',
+  },
+  hybrid_model: {
+    icon: Gauge,
+    label: 'Hybrid 组合',
+    color: 'from-violet-500 to-fuchsia-500',
+    border: 'border-violet-500/50',
+    bg: 'bg-violet-500/10',
+    textColor: 'text-violet-400',
   },
 };
 
@@ -245,6 +280,11 @@ function CustomNode({ data, type, selected, id }: NodeProps<NodeData>) {
         {type === 'blackboard' && (
           <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground truncate">
             {data.action || 'set'}{data.blackboard_key ? ` · ${data.blackboard_key}` : ''}
+          </div>
+        )}
+        {type === 'file_upload' && (
+          <div className="mt-2 px-2 py-1 rounded bg-muted/50 text-[10px] font-mono text-muted-foreground truncate">
+            {data.upload_file_id ? data.upload_filename || data.upload_file_id : '未上传文件'}
           </div>
         )}
         {type === 'human' && (

@@ -1,11 +1,12 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { AUDIT, recordAudit } from '@/lib/audit';
-import { startWorkflowRun, type GraphData } from '../../engine';
+import type { GraphData } from '../../engine';
+import { runCanvasWorkflow } from '../../canvas-runner';
 
 export const runtime = 'nodejs';
 
-// POST /api/v1/workflows/:id/run - 触发工作流执行（异步，立即返回 running）
+// POST /api/v1/workflows/:id/run - 触发工作流执行（内核托管，异步返回 running）
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -13,52 +14,111 @@ export async function POST(
   try {
     const { id } = await params;
     const body = await request.json().catch(() => ({}));
-    const triggerInput = body.input ?? body.inputs ?? {};
+    const triggerInput = (body.input ?? body.inputs ?? {}) as Record<string, unknown>;
 
-    // 读取工作流
-    const wfRes = await queryDb('SELECT * FROM workflows WHERE id = $1', [id]);
+    const actor = await getCurrentUser(request).catch(() => null);
+    if (!actor) return apiError('未登录', 401, 401);
+
+    const wfRes = await queryDb<{ name: string; graph_json: GraphData }>(
+      'SELECT name, graph_json FROM workflows WHERE id = $1',
+      [id],
+    );
     if (wfRes.rows.length === 0) {
       return apiError('工作流不存在', 404, 404);
     }
-    const wf = wfRes.rows[0] as Record<string, unknown>;
-    const graphJson = wf.graph_json as unknown;
-    const graph = graphJson as GraphData;
+    const wf = wfRes.rows[0];
+    const graph = wf.graph_json;
 
-    if (!graph.nodes || !Array.isArray(graph.nodes) || graph.nodes.length === 0) {
+    if (!graph || !Array.isArray(graph.nodes) || graph.nodes.length === 0) {
       return apiError('工作流为空，无法执行', 1, 400);
     }
 
-    // 异步启动：立即返回 run_id 和 running 状态
-    // 执行过程通过事件总线推送，前端可通过 SSE 订阅 /runs/{runId}/events
-    const actor = await getCurrentUser(request).catch(() => null);
-    const result = await startWorkflowRun(id, graph, triggerInput, actor ? { actorUserId: actor.id } : {});
-    await queryDb(`UPDATE workflow_runs SET trigger_source = 'manual' WHERE id = $1`, [result.runId]);
+    const startedAt = new Date().toISOString();
+    const result = await runCanvasWorkflow({
+      workflowId: id,
+      graph,
+      name: wf.name,
+      triggerInput,
+      actor: {
+        id: actor.id,
+        role: actor.role,
+        teamId: actor.team_id,
+        tenantId: actor.tenant_id,
+        email: actor.email,
+      },
+      detached: true,
+    });
 
-    if (actor) {
+    // 导出/准入失败：给出具体原因，不静默降级到旧引擎
+    if (!result.ok && result.status !== 'rejected') {
+      return Response.json(
+        {
+          code: 1,
+          msg: `画布导出未通过内核准入：${result.issues.map((i) => i.message).join('；')}`,
+          data: {
+            error_code: 'CANVAS_MANIFEST_INVALID',
+            manifest_checksum: result.manifestChecksum,
+            issues: result.issues,
+          },
+        },
+        { status: 400 },
+      );
+    }
+
+    // 启动闸门拒绝：实例已进入 gate.on_reject 并关单
+    if (result.gateDecision === 'reject') {
       await recordAudit({
         action: AUDIT.WORKFLOW_RUN,
         actor: { id: actor.id, email: actor.email, role: actor.role },
         request,
         resourceType: 'workflow_run',
-        resourceId: result.runId,
-        result: result.status === 'running' ? 'success' : 'failure',
-        detail: {
-          workflow_id: id,
-          trigger_input: triggerInput,
-        },
-        errorMsg: result.status === 'failed' ? result.errorMessage : null,
+        resourceId: result.runId ?? id,
+        result: 'failure',
+        detail: { workflow_id: id, instance_id: result.instanceId, gate: 'scenario_start' },
+        errorMsg: result.errorMessage ?? '策略拒绝',
       });
+      return Response.json(
+        {
+          code: 1,
+          msg: result.errorMessage ?? '场景启动被策略拒绝',
+          data: {
+            error_code: 'POLICY_REJECTED',
+            run_id: result.runId,
+            instance_id: result.instanceId,
+            state: result.state,
+            manifest_checksum: result.manifestChecksum,
+          },
+        },
+        { status: 403 },
+      );
     }
+
+    await recordAudit({
+      action: AUDIT.WORKFLOW_RUN,
+      actor: { id: actor.id, email: actor.email, role: actor.role },
+      request,
+      resourceType: 'workflow_run',
+      resourceId: result.runId ?? id,
+      result: 'success',
+      detail: {
+        workflow_id: id,
+        instance_id: result.instanceId,
+        trigger_input: triggerInput,
+        manifest_checksum: result.manifestChecksum,
+      },
+    });
 
     return apiSuccess(
       {
         run_id: result.runId,
+        instance_id: result.instanceId,
         status: result.status,
         trigger_input: triggerInput,
-        started_at: result.startedAt.toISOString(),
-        error_message: result.status === 'failed' ? result.errorMessage : undefined,
+        started_at: startedAt,
+        manifest_checksum: result.manifestChecksum,
+        error_message: result.errorMessage,
       },
-      result.status === 'running' ? '已开始执行' : '执行失败',
+      '已开始执行',
     );
   } catch (err) {
     console.error('[workflows/:id/run POST] error:', err);

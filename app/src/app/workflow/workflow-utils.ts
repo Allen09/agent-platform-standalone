@@ -249,5 +249,27 @@ export function validateWorkflowGraph(nodes: Node<NodeData>[], edges: Edge[]): s
     }
   }
 
+  // 文件上传节点必须已上传文件（工作流只保存 file_id，不保存内容）
+  for (const node of nodes) {
+    if (node.type === 'file_upload' && !String(node.data.upload_file_id ?? '').trim()) {
+      errors.push(`文件上传节点 "${node.data.label}" (${node.id}) 未上传文件`);
+    }
+  }
+
+  // 机理模型节点：必须选择模型；pinned 策略必须指定版本
+  for (const node of nodes) {
+    if (node.type !== 'mechanism_model' && node.type !== 'hybrid_model') continue;
+    const label = node.type === 'hybrid_model' ? 'hybrid 模型节点' : '机理模型节点';
+    if (!String(node.data.mechanism_model_id ?? '').trim()) {
+      errors.push(`${label} "${node.data.label}" (${node.id}) 未选择模型`);
+    }
+    if (node.data.version_policy === 'pinned') {
+      const v = Number(node.data.pinned_version);
+      if (!Number.isFinite(v) || v <= 0) {
+        errors.push(`${label} "${node.data.label}" (${node.id}) 版本策略为 pinned 时需指定版本号`);
+      }
+    }
+  }
+
   return errors;
 }

@@ -2,6 +2,7 @@ import { apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { AUDIT, recordAudit } from '@/lib/audit';
 import { runScheduleNow } from '@/lib/scheduler';
+import { registerFileCapabilities } from '@/lib/file-runtime';
 
 export const runtime = 'nodejs';
 
@@ -11,6 +12,7 @@ export async function POST(
   { params }: { params: Promise<{ id: string; sid: string }> },
 ) {
   try {
+    registerFileCapabilities();
     const { id, sid } = await params;
     const user = await getCurrentUser(request);
     if (!user) return apiError('未登录', 401, 401);

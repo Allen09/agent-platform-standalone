@@ -2,6 +2,7 @@ import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { AUDIT, recordAudit } from '@/lib/audit';
 import { validateCron, computeNextRun, type ScheduleRow } from '@/lib/scheduler';
+import { registerFileCapabilities } from '@/lib/file-runtime';
 
 export const runtime = 'nodejs';
 
@@ -10,6 +11,7 @@ export async function PATCH(
   request: Request,
   { params }: { params: Promise<{ id: string; sid: string }> },
 ) {
+  registerFileCapabilities();
   try {
     const { id, sid } = await params;
     const user = await getCurrentUser(request);

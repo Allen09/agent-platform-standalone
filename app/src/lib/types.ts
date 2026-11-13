@@ -47,6 +47,8 @@ export interface ModelConfig {
   enabled: boolean;
   today_calls: number;
   today_cost: number;
+  owner_id?: string | null;
+  owner_name?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -184,7 +186,11 @@ export type NodeType =
   | 'parallel'
   | 'join'
   | 'agent_call'
-  | 'blackboard';
+  | 'blackboard'
+  | 'file_parse'
+  | 'file_upload'
+  | 'mechanism_model'
+  | 'hybrid_model';
 
 export type ErrorStrategy = 'abort' | 'retry' | 'fallback' | 'fail_branch';
 
@@ -225,9 +231,42 @@ export interface NodeData {
   skill_ids?: string[];
   prompt?: string;
   temperature?: number;
+  /** 图片附件表达式（引用 Start 节点 file/file_list 变量，如 {{start_1.photo}}） */
+  attach_files?: string;
+  /** 文件解析节点：待解析文件表达式（如 {{start_1.photo}}） */
+  file_source?: string;
+  /** 文件解析节点：解析文本写入的变量名，默认 text */
+  parse_output_name?: string;
+  /** 文件解析节点：最大输出字符数，默认 20 万 */
+  parse_max_chars?: number;
+  /** 文件上传节点：已上传文件的引用（运行期由本节点输出给下游） */
+  upload_file_id?: string;
+  upload_filename?: string;
+  upload_mime?: string;
+  upload_size_bytes?: number;
+  /** 文件过期时间（ISO），超期后节点运行会报错，需重新上传 */
+  upload_expires_at?: string;
   // Tool 节点
   tool_id?: string;
   param_mapping?: Record<string, string>;
+
+  // Mechanism Model 机理模型节点
+  mechanism_model_id?: string;
+  version_policy?: 'latest_published' | 'pinned';
+  pinned_version?: number;
+  line_id?: string;
+  /** 输入变量 code → 表达式（如 {{start_1.temperature}}） */
+  mechanism_input_mapping?: Record<string, string>;
+  /** 参数覆盖：参数 code → 表达式或常量 */
+  mechanism_params?: Record<string, string | number>;
+  /** 可选数据源：运行期先拉取并铺底，映射/显式输入优先覆盖 */
+  mechanism_data_source_id?: string;
+  /** 数据源请求参数（GET query / POST body，留空不传） */
+  mechanism_source_query?: Record<string, unknown>;
+  /** 数据源自带值（变量编码 → 值）；仅 manual/workflow 数据源生效，作为上下文取值的兜底 */
+  mechanism_source_values?: Record<string, unknown>;
+  /** 严格量纲校验：true 时单位不匹配直接失败 */
+  strict_unit?: boolean;
 
   // --- Phase 2 新增节点类型 ---
   // Skill 节点
@@ -310,7 +349,7 @@ export interface ParallelBranch {
 
 export interface InputVar {
   name: string;
-  type: 'string' | 'number' | 'boolean' | 'object';
+  type: 'string' | 'number' | 'boolean' | 'object' | 'file' | 'file_list';
   required: boolean;  default_value?: string | number | boolean | Record<string, unknown>;
 }
 

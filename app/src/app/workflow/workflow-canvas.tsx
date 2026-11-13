@@ -24,7 +24,9 @@ import { ConfigPanel } from './config-panel';
 import CustomNode from './custom-node';
 import { SchedulePanel } from './schedule-panel';
 import { useWorkflowStore } from './workflow-store';
-import type { NodeData, NodeType } from '@/lib/types';
+import { useCurrentUser } from '@/hooks/use-current-user';
+import { canWrite, canWriteResource } from '@/lib/roles';
+import type { NodeData, NodeType, InputVar } from '@/lib/types';
 import {
   Play,
   Save,
@@ -54,6 +56,7 @@ import {
   Trash2,
   FileEdit,
   ChevronDown,
+  Paperclip,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
@@ -171,9 +174,15 @@ const nodeTypes: NodeTypes = {
   loop: CustomNode,
   human: CustomNode,
   code: CustomNode,
+  file_parse: CustomNode,
+  file_upload: CustomNode,
   subgraph: CustomNode,
   parallel: CustomNode,
   join: CustomNode,
+  agent_call: CustomNode,
+  blackboard: CustomNode,
+  mechanism_model: CustomNode,
+  hybrid_model: CustomNode,
 };
 
 function WorkflowCanvasInner() {
@@ -235,6 +244,13 @@ function WorkflowCanvasInner() {
     workflowId,
   } = useWorkflowStore();
 
+  const { user, loading: userLoading } = useCurrentUser();
+  const currentWorkflowOwner = workflowList.find((w) => w.id === workflowId)?.owner_id;
+  // viewer 只读；member 仅能写自己创建的工作流；admin 不受限
+  const canRunWorkflow = canWrite(user);
+  const canManageWorkflow = canWriteResource(user, currentWorkflowOwner);
+  const initializedRef = useRef(false);
+
   const [nodes, setNodes] = useState<Node<NodeData>[]>(storeNodes);
   const [edges, setEdges] = useState<Edge[]>(storeEdges);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
@@ -245,6 +261,13 @@ function WorkflowCanvasInner() {
   const [approvalLoading, setApprovalLoading] = useState(false);
   const [runDialogOpen, setRunDialogOpen] = useState(false);
   const [runInput, setRunInput] = useState('');
+  // Start 节点声明的入参：文本类按字符串收集，文件类先上传拿 file_id
+  const [runVarValues, setRunVarValues] = useState<Record<string, string>>({});
+  const [runFiles, setRunFiles] = useState<
+    Record<string, Array<{ file_id: string; filename: string; mime: string; size_bytes: number }>>
+  >({});
+  const [uploadingVar, setUploadingVar] = useState<string | null>(null);
+  const [runFormError, setRunFormError] = useState('');
   const [showMiniMap, setShowMiniMap] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
     const v = window.localStorage.getItem('wf_show_minimap');
@@ -293,21 +316,23 @@ function WorkflowCanvasInner() {
     }
   }, [showMiniMap]);
 
-  // 页面 mount 时加载工作流列表并自动打开第一个
+  // 页面 mount 时加载工作流列表并自动打开第一个（viewer 不自动创建）
   useEffect(() => {
+    if (userLoading || initializedRef.current) return;
+    initializedRef.current = true;
     (async () => {
       await loadWorkflowList();
       const list = useWorkflowStore.getState().workflowList;
       if (list.length > 0) {
         await switchWorkflow(list[0].id);
-      } else {
-        // 没有任何工作流，自动创建一个
+      } else if (canWrite(user)) {
+        // 没有任何工作流时，只有具备写权限的角色才自动创建一个
         const newId = await createWorkflow('未命名工作流');
         if (newId) await switchWorkflow(newId);
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [userLoading, user]);
 
   // 同步 store 到本地
   useEffect(() => {
@@ -391,13 +416,22 @@ function WorkflowCanvasInner() {
         start: '开始', end: '结束', llm: 'LLM 节点', tool: '工具节点',
         skill: '技能节点', condition: '条件分支', loop: '循环控制',
         human: '人工审批', code: '代码节点', subgraph: '子图',
+        file_parse: '文件解析', file_upload: '文件上传',
+        mechanism_model: '机理模型',
+        hybrid_model: 'Hybrid 组合',
       };
 
       const newNode: Node<NodeData> = {
         id,
         type,
         position,
-        data: { label: labelMap[type] || type, error_strategy: 'abort' },
+        data: {
+          label: labelMap[type] || type,
+          error_strategy: 'abort',
+          ...(type === 'mechanism_model' || type === 'hybrid_model'
+            ? { mechanism_model_id: '', version_policy: 'latest_published' as const, mechanism_input_mapping: {} }
+            : {}),
+        },
       };
 
       const next = [...nodes, newNode];
@@ -438,21 +472,118 @@ function WorkflowCanvasInner() {
     }
   }, [saveVersion, versionSummary, addLog]);
 
+  // Start 节点声明的入参（画布本地 nodes 与 store 同步）
+  const startInputVars: InputVar[] = nodes.find((n) => n.type === 'start')?.data.input_vars ?? [];
+
   // 执行 - 打开输入弹窗
   const handleExecute = useCallback(() => {
     setRunInput('你好，请介绍一下自己');
+    setRunVarValues({});
+    setRunFiles({});
+    setRunFormError('');
     setRunDialogOpen(true);
   }, []);
 
+  // 文件入参：先上传拿到 file_id，运行触发时只传引用
+  const handleRunFileChange = useCallback(
+    async (name: string, type: InputVar['type'], fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0) return;
+      setUploadingVar(name);
+      setRunFormError('');
+      try {
+        const uploaded: Array<{ file_id: string; filename: string; mime: string; size_bytes: number }> = [];
+        for (const file of Array.from(fileList)) {
+          const fd = new FormData();
+          fd.append('file', file);
+          const res = await fetch('/api/v1/files', { method: 'POST', body: fd });
+          const json = await res.json().catch(() => null);
+          if (!res.ok || !json || json.code !== 0 || !json.data) {
+            throw new Error((json && json.msg) || `上传失败（HTTP ${res.status}）`);
+          }
+          uploaded.push(json.data);
+        }
+        setRunFiles((prev) => {
+          if (type === 'file') return { ...prev, [name]: [uploaded[uploaded.length - 1]] };
+          return { ...prev, [name]: [...(prev[name] ?? []), ...uploaded] };
+        });
+      } catch (e) {
+        setRunFormError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setUploadingVar(null);
+      }
+    },
+    [],
+  );
+
+  // 组装触发输入：文件引用 / 数字 / 布尔 / 对象按声明类型转换
+  const buildRunInputs = useCallback((): Record<string, unknown> | null => {
+    if (startInputVars.length === 0) return { query: runInput };
+
+    const inputs: Record<string, unknown> = {};
+    for (const v of startInputVars) {
+      if (v.type === 'file') {
+        const f = runFiles[v.name]?.[0];
+        if (f) inputs[v.name] = f.file_id;
+        else if (v.required) {
+          setRunFormError(`请上传「${v.name}」对应的文件`);
+          return null;
+        }
+        continue;
+      }
+      if (v.type === 'file_list') {
+        const list = runFiles[v.name] ?? [];
+        if (list.length > 0) inputs[v.name] = list.map((f) => f.file_id);
+        else if (v.required) {
+          setRunFormError(`请上传「${v.name}」对应的文件`);
+          return null;
+        }
+        continue;
+      }
+
+      const raw = runVarValues[v.name];
+      if (raw === undefined || raw === '') {
+        if (v.required) {
+          setRunFormError(`请填写「${v.name}」`);
+          return null;
+        }
+        if (v.default_value !== undefined && v.default_value !== null) inputs[v.name] = v.default_value;
+        continue;
+      }
+
+      if (v.type === 'number') {
+        const num = Number(raw);
+        if (Number.isNaN(num)) {
+          setRunFormError(`「${v.name}」需要是数字`);
+          return null;
+        }
+        inputs[v.name] = num;
+      } else if (v.type === 'boolean') {
+        inputs[v.name] = raw === 'true';
+      } else if (v.type === 'object') {
+        try {
+          inputs[v.name] = JSON.parse(raw);
+        } catch {
+          setRunFormError(`「${v.name}」需要是合法 JSON`);
+          return null;
+        }
+      } else {
+        inputs[v.name] = raw;
+      }
+    }
+    return inputs;
+  }, [startInputVars, runFiles, runVarValues, runInput]);
+
   const confirmRun = useCallback(async () => {
+    const inputs = buildRunInputs();
+    if (!inputs) return;
     setRunDialogOpen(false);
     clearLogs();
     resetNodeStatuses();
     setRightTab('result');
-    await runWorkflowRemote({ query: runInput });
+    await runWorkflowRemote(inputs);
     // 刷新历史
     loadRunsRemote();
-  }, [runWorkflowRemote, clearLogs, resetNodeStatuses, runInput, loadRunsRemote]);
+  }, [buildRunInputs, runWorkflowRemote, clearLogs, resetNodeStatuses, loadRunsRemote]);
 
   // 历史面板打开时刷新
   useEffect(() => {
@@ -563,14 +694,16 @@ function WorkflowCanvasInner() {
 
                 {/* 操作项 */}
                 <div className="py-1">
-                  <button
-                    onClick={() => { setWfMenuOpen(false); setNewWfName(''); setNewWfDialogOpen(true); }}
-                    className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-sm cursor-pointer hover:bg-slate-800/60 transition-colors"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    <span>新建工作流</span>
-                  </button>
-                  {workflowId && (
+                  {canWrite(user) && (
+                    <button
+                      onClick={() => { setWfMenuOpen(false); setNewWfName(''); setNewWfDialogOpen(true); }}
+                      className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-sm cursor-pointer hover:bg-slate-800/60 transition-colors"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>新建工作流</span>
+                    </button>
+                  )}
+                  {workflowId && canManageWorkflow && (
                     <>
                       <button
                         onClick={() => { setWfMenuOpen(false); setRenameName(workflowName || ''); setRenameDialogOpen(true); }}
@@ -642,23 +775,27 @@ function WorkflowCanvasInner() {
           <Clock className="h-3.5 w-3.5 mr-1.5" />
           历史
         </Button>
-        <SchedulePanel />
-        <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleSaveRemote}>
-          <Save className="h-3.5 w-3.5 mr-1.5" />
-          保存
-        </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-8 text-xs text-violet-300 border-violet-500/40 hover:bg-violet-500/10"
-          onClick={() => {
-            location.href = "/marketplace?kind=workflow_template&publish=1";
-          }}
-        >
-          <PackageOpen className="h-3.5 w-3.5 mr-1.5" />
-          发布为模板
-        </Button>
-        {isRunning ? (
+        {canManageWorkflow && <SchedulePanel />}
+        {canManageWorkflow && (
+          <Button variant="outline" size="sm" className="h-8 text-xs" onClick={handleSaveRemote}>
+            <Save className="h-3.5 w-3.5 mr-1.5" />
+            保存
+          </Button>
+        )}
+        {canManageWorkflow && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8 text-xs text-violet-300 border-violet-500/40 hover:bg-violet-500/10"
+            onClick={() => {
+              location.href = "/marketplace?kind=workflow_template&publish=1";
+            }}
+          >
+            <PackageOpen className="h-3.5 w-3.5 mr-1.5" />
+            发布为模板
+          </Button>
+        )}
+        {!canRunWorkflow ? null : isRunning ? (
           <Button size="sm" className="h-8 text-xs bg-amber-600 hover:bg-amber-700" disabled>
             <Pause className="h-3.5 w-3.5 mr-1.5 animate-pulse" />
             执行中...
@@ -759,17 +896,19 @@ function WorkflowCanvasInner() {
                 <div className="flex items-center justify-between px-3 py-2 border-b border-slate-800">
                   <span className="text-sm font-medium">版本历史</span>
                   <div className="flex items-center gap-1">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="h-6 text-[10px]"
-                      onClick={() => {
-                        setDiffPair(null, null);
-                        setSaveDialogOpen(true);
-                      }}
-                    >
-                      <Save className="h-3 w-3 mr-1" />保存
-                    </Button>
+                    {canManageWorkflow && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 text-[10px]"
+                        onClick={() => {
+                          setDiffPair(null, null);
+                          setSaveDialogOpen(true);
+                        }}
+                      >
+                        <Save className="h-3 w-3 mr-1" />保存
+                      </Button>
+                    )}
                     <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => setVersionPanelOpen(false)}>
                       <X className="h-3.5 w-3.5" />
                     </Button>
@@ -863,7 +1002,7 @@ function WorkflowCanvasInner() {
                                 >
                                   <GitCompare className="h-3 w-3" />
                                 </Button>
-                                {!isCurrent && (
+                                {!isCurrent && canManageWorkflow && (
                                   <Button
                                     variant="ghost"
                                     size="icon"
@@ -900,7 +1039,10 @@ function WorkflowCanvasInner() {
                 </div>
                 <div className="flex-1 overflow-y-auto">
                   {executionHistory.length === 0 ? (
-                    <div className="p-4 text-center text-xs text-slate-500">暂无执行记录</div>
+                    <div className="p-4 text-center text-xs text-slate-500">
+                      历史运行已按策略清理
+                      <div className="mt-1 text-[10px] text-slate-600">新的执行记录由内核实例承载</div>
+                    </div>
                   ) : (
                     <div className="divide-y divide-slate-800">
                       {executionHistory.map((r) => (
@@ -1142,25 +1284,29 @@ function WorkflowCanvasInner() {
                         </div>
 
                         <div className="flex gap-2">
-                          <Button
-                            size="sm"
-                            className="flex-1 h-8 text-xs bg-emerald-600 hover:bg-emerald-500"
-                            disabled={approvalLoading}
-                            onClick={() => handleApprove('approved')}
-                          >
-                            <ThumbsUp className="h-3.5 w-3.5 mr-1.5" />
-                            批准
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="destructive"
-                            className="flex-1 h-8 text-xs"
-                            disabled={approvalLoading}
-                            onClick={() => handleApprove('rejected')}
-                          >
-                            <ThumbsDown className="h-3.5 w-3.5 mr-1.5" />
-                            拒绝
-                          </Button>
+                          {canRunWorkflow && (
+                            <>
+                              <Button
+                                size="sm"
+                                className="flex-1 h-8 text-xs bg-emerald-600 hover:bg-emerald-500"
+                                disabled={approvalLoading}
+                                onClick={() => handleApprove('approved')}
+                              >
+                                <ThumbsUp className="h-3.5 w-3.5 mr-1.5" />
+                                批准
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="destructive"
+                                className="flex-1 h-8 text-xs"
+                                disabled={approvalLoading}
+                                onClick={() => handleApprove('rejected')}
+                              >
+                                <ThumbsDown className="h-3.5 w-3.5 mr-1.5" />
+                                拒绝
+                              </Button>
+                            </>
+                          )}
                         </div>
                       </div>
                     );
@@ -1217,20 +1363,115 @@ function WorkflowCanvasInner() {
               输入初始参数，将作为 Start 节点的输入传递给工作流。
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-4 py-2">
-            <div>
-              <Label className="text-xs">query (输入文本)</Label>
-              <Textarea
-                value={runInput}
-                onChange={(e) => setRunInput(e.target.value)}
-                className="mt-1 h-28 text-sm resize-none font-mono"
-                placeholder="输入你想发送给工作流的文本..."
-              />
-            </div>
+          <div className="space-y-4 py-2 max-h-[60vh] overflow-y-auto pr-1">
+            {startInputVars.length === 0 ? (
+              <div>
+                <Label className="text-xs">query (输入文本)</Label>
+                <Textarea
+                  value={runInput}
+                  onChange={(e) => setRunInput(e.target.value)}
+                  className="mt-1 h-28 text-sm resize-none font-mono"
+                  placeholder="输入你想发送给工作流的文本..."
+                />
+              </div>
+            ) : (
+              startInputVars.map((v) => (
+                <div key={v.name}>
+                  <Label className="text-xs flex items-center gap-1.5">
+                    <span className="font-mono">{v.name}</span>
+                    <span className="text-[10px] text-slate-500 font-normal">
+                      {v.type}
+                      {v.required ? ' · 必填' : ''}
+                    </span>
+                  </Label>
+
+                  {v.type === 'file' || v.type === 'file_list' ? (
+                    <div className="mt-1 space-y-1.5">
+                      <input
+                        type="file"
+                        multiple={v.type === 'file_list'}
+                        disabled={uploadingVar === v.name}
+                        onChange={(e) => {
+                          void handleRunFileChange(v.name, v.type, e.target.files);
+                          e.target.value = '';
+                        }}
+                        className="block w-full text-xs text-slate-300 file:mr-2 file:rounded file:border-0 file:bg-slate-700 file:px-2 file:py-1 file:text-xs file:text-slate-200"
+                      />
+                      {uploadingVar === v.name && (
+                        <div className="flex items-center gap-1 text-[10px] text-slate-400">
+                          <Loader2 className="h-3 w-3 animate-spin" /> 上传中...
+                        </div>
+                      )}
+                      {(runFiles[v.name] ?? []).length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {(runFiles[v.name] ?? []).map((f) => (
+                            <span
+                              key={f.file_id}
+                              className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300"
+                            >
+                              <Paperclip className="h-3 w-3" />
+                              {f.filename}
+                              <button
+                                type="button"
+                                className="text-slate-500 hover:text-red-400"
+                                onClick={() =>
+                                  setRunFiles((prev) => ({
+                                    ...prev,
+                                    [v.name]: (prev[v.name] ?? []).filter((x) => x.file_id !== f.file_id),
+                                  }))
+                                }
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : v.type === 'number' ? (
+                    <Input
+                      type="number"
+                      value={runVarValues[v.name] ?? ''}
+                      onChange={(e) => setRunVarValues((p) => ({ ...p, [v.name]: e.target.value }))}
+                      className="mt-1 h-8 text-sm bg-slate-900 border-slate-700"
+                      placeholder={String(v.default_value ?? '')}
+                    />
+                  ) : v.type === 'boolean' ? (
+                    <select
+                      value={runVarValues[v.name] ?? String(v.default_value ?? 'false')}
+                      onChange={(e) => setRunVarValues((p) => ({ ...p, [v.name]: e.target.value }))}
+                      className="mt-1 h-8 w-full rounded-md border border-slate-700 bg-slate-900 px-2 text-sm text-slate-200"
+                    >
+                      <option value="true">true</option>
+                      <option value="false">false</option>
+                    </select>
+                  ) : v.type === 'object' ? (
+                    <Textarea
+                      value={runVarValues[v.name] ?? ''}
+                      onChange={(e) => setRunVarValues((p) => ({ ...p, [v.name]: e.target.value }))}
+                      className="mt-1 h-20 text-xs font-mono resize-none bg-slate-900 border-slate-700"
+                      placeholder='{"key": "value"}'
+                    />
+                  ) : (
+                    <Textarea
+                      value={runVarValues[v.name] ?? ''}
+                      onChange={(e) => setRunVarValues((p) => ({ ...p, [v.name]: e.target.value }))}
+                      className="mt-1 h-20 text-sm resize-none font-mono bg-slate-900 border-slate-700"
+                      placeholder={String(v.default_value ?? '')}
+                    />
+                  )}
+                </div>
+              ))
+            )}
+            {runFormError && (
+              <div className="rounded border border-red-800/60 bg-red-900/20 px-2 py-1 text-[11px] text-red-300">
+                {runFormError}
+              </div>
+            )}
           </div>
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={() => setRunDialogOpen(false)}>取消</Button>
-            <Button size="sm" onClick={confirmRun} disabled={isRunning} className="bg-emerald-600 hover:bg-emerald-700">
+            <Button size="sm" onClick={confirmRun} disabled={isRunning || !canRunWorkflow} className="bg-emerald-600 hover:bg-emerald-700">
               {isRunning ? '运行中...' : '开始运行'}
             </Button>
           </DialogFooter>

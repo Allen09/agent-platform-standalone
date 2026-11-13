@@ -1,0 +1,61 @@
+{
+  "key": "canvas.workflow",
+  "version": "1.0.1",
+  "kernel_api": ">=1.0.0 <2.0.0",
+  "primary_shape": "A",
+  "entry": "canvas_entry",
+  "flows": [
+    {
+      "key": "default",
+      "default": true,
+      "steps": [{ "step": "graph" }],
+      "description": "画布工作流：内核按图调度（图形定义在 workflows 表，不在运行记录里）"
+    }
+  ],
+  "shapes": [
+    {
+      "id": "graph",
+      "type": "A",
+      "workflow_id": "canvas-template",
+      "description": "占位形态 A：运行时由 workflows/:id/run 用真实 workflow_id 替换"
+    }
+  ],
+  "capabilities": [
+    "instances",
+    "identity",
+    "authz",
+    "audit",
+    "trace",
+    "approval",
+    "jobs"
+  ],
+  "permissions": {
+    "resource_types": ["canvas_workflow"],
+    "actions": [
+      { "name": "canvas.run", "mode": "write" },
+      { "name": "canvas.read", "mode": "read" }
+    ],
+    "org_scope": false
+  },
+  "policies": [
+    {
+      "key": "canvas.gate",
+      "version": 1,
+      "rules": [],
+      "default": "pass",
+      "safety_level": "low"
+    }
+  ],
+  "gate": { "policy": "canvas.gate", "version": 1 },
+  "quotas": [],
+  "audit_events": [
+    { "category": "created", "action": "canvas.run.created" },
+    { "category": "state_changed", "action": "canvas.run.state_changed" },
+    { "category": "denied", "action": "canvas.run.denied" },
+    { "category": "decision", "action": "canvas.run.decision" }
+  ],
+  "states": ["draft", "running", "waiting_human", "completed", "failed", "cancelled"],
+  "initial_state": "draft",
+  "terminal_states": ["completed", "failed", "cancelled"],
+  "tables": ["scn_canvas_workflow_runs"]
+}

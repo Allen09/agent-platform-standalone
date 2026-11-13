@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import {
   Settings,
   FileText,
@@ -13,6 +13,8 @@ import {
   AlertTriangle,
   RotateCcw,
   Shield,
+  Upload,
+  Loader2,
 } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Button } from '@/components/ui/button';
@@ -55,6 +57,32 @@ function safeParseJSON(text: string, fallback: Record<string, unknown>): Record<
   }
 }
 
+/** 文件上传节点展示用：字节数转可读文本 */
+function formatBytes(bytes?: number): string {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '0B';
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
+  const mb = n / 1024 / 1024;
+  return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)}MB`;
+}
+
+/** 文件上传节点的上传限制/清理机制提示（默认值与后端 env 默认一致，取到接口后覆盖） */
+interface UploadMeta {
+  ttlDays: number;
+  maxUploadMb: number;
+  ownerCount: number;
+  ownerBytes: number;
+  totalBytes: number;
+}
+
+function fmtLimitBytes(bytes: number): string {
+  return bytes > 0 ? `${Math.round(bytes / 1024 / 1024)}MB` : '不限';
+}
+
+/** 允许上传的扩展名（与后端 files.ts 白名单一致） */
+const UPLOAD_ACCEPT = '.png,.jpg,.jpeg,.gif,.webp,.pdf,.txt,.md,.markdown,.csv,.json,.docx,.xlsx';
+
 export function ConfigPanel() {
   const {
     selectedNodeId,
@@ -90,7 +118,7 @@ export function ConfigPanel() {
     }).catch(() => {});
   }, []);
 
-  // 加载所有已发布的技能，供 Skill 节点 Select 使用
+  // 加载所有已发布技能，供 Skill 节点 Select 使用
   const [skills, setSkills] = useState<Skill[]>([]);
   useEffect(() => {
     apiGet<{ list: Skill[] }>('/skills').then((res) => {
@@ -101,11 +129,157 @@ export function ConfigPanel() {
     }).catch(() => {});
   }, []);
 
+  // 机理模型节点：可选已发布模型
+  interface MechanismOption {
+    id: string;
+    code: string;
+    name: string;
+    process_code?: string;
+    published_version?: number | null;
+    kind?: string;
+  }
+  const [mechanismModels, setMechanismModels] = useState<MechanismOption[]>([]);
+  useEffect(() => {
+    apiGet<{ list: MechanismOption[] }>('/mechanism-models?status=published&page_size=100')
+      .then((res) => {
+        if (res.code === 0) setMechanismModels(res.data?.list ?? []);
+      })
+      .catch(() => {});
+  }, []);
+
+  // 机理 / hybrid 节点：可选数据源（仅启用中）
+  interface DataSourceOption {
+    id: string;
+    name: string;
+    provider: string;
+    enabled?: boolean;
+  }
+  const [dataSources, setDataSources] = useState<DataSourceOption[]>([]);
+  useEffect(() => {
+    apiGet<DataSourceOption[]>('/mechanism-data-sources')
+      .then((res) => {
+        if (res.code === 0) setDataSources((res.data ?? []).filter((d) => d.enabled !== false));
+      })
+      .catch(() => {});
+  }, []);
+
+  // 机理模型节点：pinned 策略下的已发布版本
+  interface MechanismVersionOption {
+    id: string;
+    version: number;
+    status: string;
+  }
+  const selectedMechanismId = String(node?.data.mechanism_model_id ?? '');
+  const [mechanismVersions, setMechanismVersions] = useState<MechanismVersionOption[]>([]);
+  useEffect(() => {
+    if (!selectedMechanismId) {
+      setMechanismVersions([]);
+      return;
+    }
+    apiGet<MechanismVersionOption[]>(`/mechanism-models/${selectedMechanismId}/versions`)
+      .then((res) => {
+        if (res.code === 0) {
+          setMechanismVersions((res.data ?? []).filter((v) => v.status === 'published'));
+        }
+      })
+      .catch(() => setMechanismVersions([]));
+  }, [selectedMechanismId]);
+
+  // 文件上传节点：上传限制/清理机制提示数据（取 /files 的 meta 与配额，取不到时用后端默认值）
+  const [uploadMeta, setUploadMeta] = useState<UploadMeta>({
+    ttlDays: 7,
+    maxUploadMb: 20,
+    ownerCount: 500,
+    ownerBytes: 1024 * 1024 * 1024,
+    totalBytes: 10240 * 1024 * 1024,
+  });
+  useEffect(() => {
+    apiGet<{
+      meta?: { ttl_days?: number; max_upload_mb?: number };
+      quota?: { limits?: { ownerBytes?: number; ownerCount?: number; totalBytes?: number } };
+    }>('/files', { page_size: 1 })
+      .then((res) => {
+        if (res.code !== 0 || !res.data) return;
+        const meta = res.data.meta;
+        const limits = res.data.quota?.limits;
+        setUploadMeta((prev) => ({
+          ttlDays: Number(meta?.ttl_days) > 0 ? Number(meta?.ttl_days) : prev.ttlDays,
+          maxUploadMb: Number(meta?.max_upload_mb) > 0 ? Number(meta?.max_upload_mb) : prev.maxUploadMb,
+          ownerCount: Number.isFinite(limits?.ownerCount) ? Number(limits?.ownerCount) : prev.ownerCount,
+          ownerBytes: Number.isFinite(limits?.ownerBytes) ? Number(limits?.ownerBytes) : prev.ownerBytes,
+          totalBytes: Number.isFinite(limits?.totalBytes) ? Number(limits?.totalBytes) : prev.totalBytes,
+        }));
+      })
+      .catch(() => {});
+  }, []);
+
+  // 文件上传节点的上传状态
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      if (!selectedNodeId) return;
+      setIsUploading(true);
+      setUploadError('');
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const res = await fetch('/api/v1/files', { method: 'POST', body: fd });
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json || json.code !== 0 || !json.data) {
+          throw new Error((json && json.msg) || `上传失败（HTTP ${res.status}）`);
+        }
+        const f = json.data as {
+          file_id: string;
+          filename: string;
+          mime: string;
+          size_bytes: number;
+          expires_at?: string;
+        };
+        updateNodeData(selectedNodeId, {
+          upload_file_id: f.file_id,
+          upload_filename: f.filename,
+          upload_mime: f.mime,
+          upload_size_bytes: f.size_bytes,
+          upload_expires_at: f.expires_at,
+        });
+      } catch (e) {
+        setUploadError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setIsUploading(false);
+      }
+    },
+    [selectedNodeId, updateNodeData],
+  );
+
+  const clearUploadedFile = useCallback(() => {
+    if (!selectedNodeId) return;
+    updateNodeData(selectedNodeId, {
+      upload_file_id: undefined,
+      upload_filename: undefined,
+      upload_mime: undefined,
+      upload_size_bytes: undefined,
+      upload_expires_at: undefined,
+    });
+    setUploadError('');
+  }, [selectedNodeId, updateNodeData]);
+
   const handleDelete = useCallback(() => {
     if (selectedNodeId && confirm('确定删除此节点？')) {
       deleteNode(selectedNodeId);
     }
   }, [selectedNodeId, deleteNode]);
+
+  // 数据源自带值：保留原始文本，非法 JSON 时给出明确错误而不是静默回退
+  const [sourceValuesText, setSourceValuesText] = useState('');
+  const [sourceValuesError, setSourceValuesError] = useState('');
+  useEffect(() => {
+    const raw = (node?.data as Record<string, unknown> | undefined)?.mechanism_source_values;
+    setSourceValuesText(safeStringify(raw ?? {}));
+    setSourceValuesError('');
+  }, [selectedNodeId]);
 
   const handleDuplicate = useCallback(() => {
     if (selectedNodeId) {
@@ -166,8 +340,40 @@ export function ConfigPanel() {
   }
 
   const nodeType = node.type;
+  // 机理节点与 hybrid 节点互斥选择：mechanism_model 只列普通机理模型，hybrid_model 只列 hybrid 模型
+  const visibleMechanismModels = mechanismModels.filter((m) =>
+    nodeType === 'hybrid_model' ? m.kind === 'hybrid' : (m.kind ?? 'mechanism') === 'mechanism',
+  );
   const data = node.data;
   const status = data._status || 'idle';
+  // 数据源自带值仅 manual/workflow 生效；http 等由远端拉取，输入框隐藏并给出说明
+  const nodeDataSourceId = String(data.mechanism_data_source_id ?? '').trim();
+  const nodeDataSourceProvider = dataSources.find((d) => d.id === nodeDataSourceId)?.provider ?? '';
+  const sourceValuesEnabled =
+    nodeDataSourceProvider === 'manual' || nodeDataSourceProvider === 'workflow';
+
+  const handleSourceValuesChange = (text: string) => {
+    setSourceValuesText(text);
+    const t = text.trim();
+    if (!t) {
+      setSourceValuesError('');
+      updateNodeData(node.id, { mechanism_source_values: {} });
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(t);
+    } catch {
+      setSourceValuesError('必须是合法 JSON');
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      setSourceValuesError('必须是 JSON 对象（变量编码 → 值）');
+      return;
+    }
+    setSourceValuesError('');
+    updateNodeData(node.id, { mechanism_source_values: parsed as Record<string, unknown> });
+  };
 
   return (
     <div className="w-full bg-slate-900/50 flex flex-col h-full">
@@ -267,6 +473,8 @@ export function ConfigPanel() {
                           <SelectItem value="number">number</SelectItem>
                           <SelectItem value="boolean">boolean</SelectItem>
                           <SelectItem value="object">object</SelectItem>
+                          <SelectItem value="file">file</SelectItem>
+                          <SelectItem value="file_list">file_list</SelectItem>
                         </SelectContent>
                       </Select>
                     </div>
@@ -310,6 +518,172 @@ export function ConfigPanel() {
               </div>
             )}
 
+            {/* 文件上传节点 */}
+            {nodeType === 'file_upload' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">上传文件</Label>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept={UPLOAD_ACCEPT}
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) void handleUploadFile(f);
+                    }}
+                  />
+                  {data.upload_file_id ? (
+                    <div className="mt-1.5 p-2.5 rounded-md bg-slate-800/60 border border-slate-700/60 space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <FileText className="h-3.5 w-3.5 text-teal-400 shrink-0" />
+                        <span className="text-xs text-slate-200 truncate flex-1">
+                          {data.upload_filename || '已上传文件'}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-6 w-6 text-red-400 hover:text-red-300 hover:bg-red-500/10"
+                          onClick={clearUploadedFile}
+                          title="移除引用（不会删除服务器文件）"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </Button>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10px] text-slate-500 font-mono">
+                        <span>{data.upload_mime || '-'}</span>
+                        <span>·</span>
+                        <span>{formatBytes(data.upload_size_bytes)}</span>
+                        {data.upload_expires_at && (
+                          <>
+                            <span>·</span>
+                            <span>到期 {String(data.upload_expires_at).slice(0, 10)}</span>
+                          </>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        title="点击复制 file_id"
+                        onClick={() => navigator.clipboard?.writeText(String(data.upload_file_id))}
+                        className="block w-full text-left text-[10px] font-mono text-slate-500 hover:text-slate-300 truncate"
+                      >
+                        file_id: {data.upload_file_id}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[10px] text-slate-500 mt-1.5">尚未上传文件，运行时会报错</p>
+                  )}
+                  <div className="mt-2 flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 text-xs gap-1"
+                      disabled={isUploading}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      {isUploading ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Upload className="h-3 w-3" />
+                      )}
+                      {isUploading ? '上传中…' : data.upload_file_id ? '更换文件' : '选择文件并上传'}
+                    </Button>
+                    {data.upload_file_id && (
+                      <span className="text-[10px] text-slate-500">替换后旧文件仍保留在 /files 页面</span>
+                    )}
+                  </div>
+                  {uploadError && <p className="text-[10px] text-red-400 mt-1">{uploadError}</p>}
+                  <p className="text-[10px] text-slate-500 mt-1.5">
+                    节点输出 file_id（另含 filename / mime / size_bytes / expires_at），下游用{' '}
+                    {'{{'}<span className="font-mono text-slate-400">节点ID</span>.file_id{'}}'} 引用，
+                    例如「文件解析」的待解析文件或 LLM 节点的图片附件
+                  </p>
+                </div>
+
+                <div className="rounded-md border border-amber-500/25 bg-amber-500/5 p-2.5 space-y-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5" /> 上传限制
+                  </div>
+                  <ul className="text-[10px] text-slate-400 leading-relaxed space-y-1 list-disc pl-3.5">
+                    <li>
+                      允许格式：PNG / JPEG / GIF / WEBP / PDF / TXT / MD / CSV / JSON / DOCX / XLSX
+                      （按文件真实内容校验，扩展名仅作参考）
+                    </li>
+                    <li>
+                      单文件上限 {uploadMeta.maxUploadMb}MB；单个用户配额{' '}
+                      {uploadMeta.ownerCount === 0 ? '不限' : `${uploadMeta.ownerCount} 个`} /{' '}
+                      {fmtLimitBytes(uploadMeta.ownerBytes)}，平台总量 {fmtLimitBytes(uploadMeta.totalBytes)}
+                      （0 表示不限）
+                    </li>
+                    <li>仅 member 及以上角色可上传，超出限制会返回 413 并记入审计</li>
+                  </ul>
+
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-300 pt-1">
+                    <RotateCcw className="h-3.5 w-3.5" /> 清理机制
+                  </div>
+                  <ul className="text-[10px] text-slate-400 leading-relaxed space-y-1 list-disc pl-3.5">
+                    <li>
+                      文件默认保留 {uploadMeta.ttlDays} 天（FILE_TTL_DAYS），到期由后台清理任务自动回收
+                    </li>
+                    <li>
+                      工作流只保存 file_id，不保存文件内容；文件被清理或过期后，本节点运行会报「文件已过期」，需重新上传
+                    </li>
+                    <li>
+                      「移除文件」仅解除节点引用，服务器文件请到 /files 页面删除；管理员可在该页执行过期/孤儿文件清理
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            )}
+
+            {/* 文件解析节点 */}
+            {nodeType === 'file_parse' && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">待解析文件</Label>
+                  <Input
+                    value={data.file_source || ''}
+                    onChange={(e) => updateNodeData(node.id, { file_source: e.target.value })}
+                    className="h-8 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5"
+                    placeholder="{{start_1.photo}}"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    引用 Start 节点类型为 file 的变量；支持 PDF / DOCX / XLSX / 纯文本；可传数组或逗号分隔的多个
+                    file_id，多个文件按「【文件名】」依次拼接
+                  </p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">输出变量名</Label>
+                  <Input
+                    value={data.parse_output_name || 'text'}
+                    onChange={(e) => updateNodeData(node.id, { parse_output_name: e.target.value })}
+                    className="h-8 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5"
+                    placeholder="text"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    解析文本写入该变量，下游可直接 {'{{'}text{'}}'} 引用；节点输出另含
+                    filename / mime / kind / pages / chars / truncated（多文件时含 files 与 file_count）
+                  </p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">最大字符数</Label>
+                  <Input
+                    type="number"
+                    value={String(data.parse_max_chars ?? '')}
+                    onChange={(e) =>
+                      updateNodeData(node.id, {
+                        parse_max_chars: e.target.value === '' ? undefined : Number(e.target.value),
+                      })
+                    }
+                    className="h-8 text-xs bg-slate-800 border-slate-700 mt-1.5"
+                    placeholder="200000"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">多个文件时按总长度截断并标记 truncated，默认 20 万字符</p>
+                </div>
+              </div>
+            )}
+
             {/* LLM 节点 */}
             {nodeType === 'llm' && (
               <div className="space-y-4">
@@ -349,6 +723,19 @@ export function ConfigPanel() {
                   <p className="text-[10px] text-slate-500 mt-1">
                     支持 {'{{'}<span className="font-mono text-slate-400">节点ID</span>.字段{'}}'} 变量引用
                     ；节点ID 即节点左上角的英文标识（如 start、llm_xxx）
+                  </p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">图片附件</Label>
+                  <Input
+                    value={String(data.attach_files ?? '')}
+                    onChange={(e) => updateNodeData(node.id, { attach_files: e.target.value })}
+                    className="h-8 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5"
+                    placeholder="{{start_1.photo}}"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    引用 Start 节点中类型为 file / file_list 的变量；仅支持图片（PNG/JPEG/GIF/WEBP），
+                    会以多模态消息发送给模型
                   </p>
                 </div>
                 <div>
@@ -415,6 +802,221 @@ export function ConfigPanel() {
                   <Button variant="ghost" size="sm" className="h-6 text-xs gap-1 mt-2 w-full">
                     <Plus className="h-3 w-3" /> 添加参数映射
                   </Button>
+                </div>
+              </div>
+            )}
+
+            {/* 机理模型节点 */}
+            {(nodeType === 'mechanism_model' || nodeType === 'hybrid_model') && (
+              <div className="space-y-4">
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">
+                    {nodeType === 'hybrid_model' ? 'Hybrid 模型（大模型 + 机理）' : '机理模型'}
+                  </Label>
+                  <Select
+                    value={data.mechanism_model_id || ''}
+                    onValueChange={(v) => updateNodeData(node.id, { mechanism_model_id: v })}
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue placeholder={visibleMechanismModels.length === 0 ? '暂无已发布模型' : (nodeType === 'hybrid_model' ? '选择 hybrid 模型' : '选择机理模型')} />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {visibleMechanismModels.length === 0 ? (
+                        <SelectItem value="__none__" disabled>暂无已发布模型</SelectItem>
+                      ) : (
+                        visibleMechanismModels.map((m) => (
+                          <SelectItem key={m.id} value={m.id}>
+                            <span className="font-mono text-xs">{m.code}</span>
+                            <span className="ml-2 text-[10px] text-slate-500">
+                              {m.name}
+                              {m.process_code ? ` · ${m.process_code}` : ''}
+                            </span>
+                          </SelectItem>
+                        ))
+                      )}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    {nodeType === 'hybrid_model'
+                      ? 'hybrid 节点只显示已发布的 hybrid 模型；执行会按版本内编排先机理后 LLM 或先 LLM 后机理试算'
+                      : '仅显示已发布且启用的普通机理模型；保存工作流时会再次校验模型存在且已发布'}
+                  </p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">版本策略</Label>
+                  <Select
+                    value={data.version_policy || 'latest_published'}
+                    onValueChange={(v) =>
+                      updateNodeData(node.id, { version_policy: v as 'latest_published' | 'pinned' })
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="latest_published">跟随最新发布版（应用灰度）</SelectItem>
+                      <SelectItem value="pinned">固定版本</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                {data.version_policy === 'pinned' && (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">固定版本</Label>
+                    <Select
+                      value={String(data.pinned_version ?? '')}
+                      onValueChange={(v) => updateNodeData(node.id, { pinned_version: Number(v) })}
+                    >
+                      <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                        <SelectValue placeholder="选择已发布版本" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {mechanismVersions.length === 0 ? (
+                          <SelectItem value="__none__" disabled>暂无已发布版本</SelectItem>
+                        ) : (
+                          mechanismVersions.map((v) => (
+                            <SelectItem key={v.id} value={String(v.version)}>
+                              v{v.version}
+                            </SelectItem>
+                          ))
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">数据源（可选）</Label>
+                  <Select
+                    value={String(data.mechanism_data_source_id ?? '') || '__none__'}
+                    onValueChange={(v) => {
+                      // 切换数据源时清空自带值，避免沿用上一个 provider 的取值
+                      updateNodeData(node.id, {
+                        mechanism_data_source_id: v === '__none__' ? '' : v,
+                        mechanism_source_values: {},
+                      });
+                      setSourceValuesText('');
+                      setSourceValuesError('');
+                    }}
+                  >
+                    <SelectTrigger className="h-8 text-sm bg-slate-800 border-slate-700 mt-1.5">
+                      <SelectValue placeholder="不使用数据源" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__none__">不使用数据源</SelectItem>
+                      {dataSources.length === 0 ? (
+                        <SelectItem value="__none_enabled__" disabled>暂无启用中的数据源</SelectItem>
+                      ) : (
+                        dataSources.map((d) => (
+                          <SelectItem key={d.id} value={d.id}>
+                            <span className="text-xs">{d.name}</span>
+                            <span className="ml-2 text-[10px] text-slate-500">{d.provider}</span>
+                          </SelectItem>
+                        ))
+                      )}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    选中后运行期先拉取数据源值铺底；输入变量映射/参数覆盖优先于数据源值
+                  </p>
+                </div>
+                {String(data.mechanism_data_source_id ?? '').trim() !== '' && (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">数据源查询参数（JSON，可选）</Label>
+                    <Textarea
+                      value={safeStringify(data.mechanism_source_query ?? {})}
+                      onChange={(e) =>
+                        updateNodeData(node.id, {
+                          mechanism_source_query: safeParseJSON(e.target.value, {}) as Record<string, unknown>,
+                        })
+                      }
+                      className="h-16 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                      placeholder={'{"batch_no": "B2026-1104-01"}'}
+                    />
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      作为数据源请求参数（GET 拼 query，POST 作为请求体）；留空则不传
+                    </p>
+                  </div>
+                )}
+                {nodeDataSourceId !== '' && sourceValuesEnabled && (
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">数据源自带值（JSON，可选）</Label>
+                    <Textarea
+                      value={sourceValuesText}
+                      onChange={(e) => handleSourceValuesChange(e.target.value)}
+                      data-testid="mechanism-source-values"
+                      className="h-16 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                      placeholder={'{"temperature": 1600, "heat_loss_coef": 0.05}'}
+                    />
+                    {sourceValuesError ? (
+                      <p className="text-[10px] text-red-400 mt-1" data-testid="mechanism-source-values-error">
+                        {sourceValuesError}
+                      </p>
+                    ) : (
+                      <p className="text-[10px] text-slate-500 mt-1">
+                        变量编码 → 值；workflow 数据源优先按 field_mapping 从节点上下文取值，取不到时用它兜底
+                      </p>
+                    )}
+                  </div>
+                )}
+                {nodeDataSourceId !== '' && !sourceValuesEnabled && (
+                  <p className="text-[10px] text-slate-500" data-testid="mechanism-source-values-disabled-hint">
+                    该数据源由远端拉取，此处不生效
+                  </p>
+                )}
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">输入变量映射（JSON）</Label>
+                  <Textarea
+                    value={safeStringify(data.mechanism_input_mapping ?? {})}
+                    onChange={(e) =>
+                      updateNodeData(node.id, {
+                        mechanism_input_mapping: safeParseJSON(e.target.value, {}) as Record<string, string>,
+                      })
+                    }
+                    className="h-24 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                    placeholder={'{"temperature": "{{start_1.temperature}}"}'}
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    键为模型输入变量编码，值为表达式（如 {'{{start_1.temperature}}'}）
+                  </p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">参数覆盖（JSON，可选）</Label>
+                  <Textarea
+                    value={safeStringify(data.mechanism_params ?? {})}
+                    onChange={(e) =>
+                      updateNodeData(node.id, {
+                        mechanism_params: safeParseJSON(e.target.value, {}) as Record<string, string | number>,
+                      })
+                    }
+                    className="h-20 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5 resize-none"
+                    placeholder={'{"heat_loss_coef": 0.05}'}
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    键为模型参数编码，覆盖版本中配置的参数默认值
+                  </p>
+                </div>
+                <div>
+                  <Label className="text-xs font-medium text-slate-300">产线（用于灰度，可选）</Label>
+                  <Input
+                    value={String(data.line_id ?? '')}
+                    onChange={(e) => updateNodeData(node.id, { line_id: e.target.value })}
+                    className="h-8 text-xs font-mono bg-slate-800 border-slate-700 mt-1.5"
+                    placeholder="line-1"
+                  />
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    填写后运行期按该产线命中灰度版本；留空则走最新发布版
+                  </p>
+                </div>
+                <div className="flex items-center justify-between">
+                  <div>
+                    <Label className="text-xs font-medium text-slate-300">严格量纲校验</Label>
+                    <p className="text-[10px] text-slate-500 mt-0.5">
+                      开启后单位不匹配直接失败，关闭时仅返回告警
+                    </p>
+                  </div>
+                  <Switch
+                    checked={Boolean(data.strict_unit)}
+                    onCheckedChange={(v) => updateNodeData(node.id, { strict_unit: v })}
+                  />
                 </div>
               </div>
             )}
@@ -752,10 +1354,11 @@ export function ConfigPanel() {
                     value={data.code_content || ''}
                     onChange={(e) => updateNodeData(node.id, { code_content: e.target.value })}
                     className="h-48 text-xs font-mono bg-slate-950 border-slate-700 mt-1.5 resize-none leading-relaxed"
-                    placeholder="// 编写代码..."
+                    placeholder="// 从 stdin 读取 {context, inputs}，向 stdout 输出单个 JSON 对象"
                   />
-                  <p className="text-[10px] text-slate-500 mt-1">
-                    使用 <code className="bg-slate-800 px-1 rounded">input</code> 获取输入，<code className="bg-slate-800 px-1 rounded">return</code> 返回输出
+                  <p className="text-[10px] text-slate-500 mt-1 leading-relaxed">
+                    从 stdin 读取 <code className="bg-slate-800 px-1 rounded">{'{context, inputs}'}</code>，向 stdout 输出
+                    <b>单个 JSON 对象</b>作为节点输出；运行于受限沙箱（默认超时 10s、输出上限 1MB、网络/文件类模块静态拒绝）。
                   </p>
                 </div>
               </div>

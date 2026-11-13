@@ -8,6 +8,51 @@ export async function GET(
   try {
     const { runId } = await params;
 
+    // 画布运行已切到内核：明细来自内核实例 + 画布映射，不再回放旧运行表
+    if (runId.startsWith('krun_')) {
+      const mapped = await queryDb<Record<string, unknown>>(
+        `SELECT * FROM scn_canvas_workflow_runs WHERE run_id = $1 LIMIT 1`,
+        [runId],
+      );
+      const m = mapped.rows[0];
+      if (!m) return apiError('运行记录不存在', 404, 404);
+      const instRes = await queryDb<Record<string, unknown>>(
+        `SELECT * FROM kernel_instances_all WHERE id = $1 LIMIT 1`,
+        [m.instance_id as string],
+      );
+      const inst = instRes.rows[0];
+      const outcome = inst?.outcome ? String(inst.outcome) : null;
+      const status =
+        outcome === 'failed'
+          ? 'failed'
+          : outcome === 'succeeded'
+            ? 'success'
+            : m.status === 'failed' || m.status === 'success'
+              ? String(m.status)
+              : 'running';
+      const startedAt = m.started_at ? new Date(m.started_at as string) : null;
+      const finishedAt = m.finished_at ? new Date(m.finished_at as string) : null;
+      return apiSuccess({
+        id: runId,
+        workflow_id: m.workflow_id,
+        status,
+        waiting_node_id: null,
+        trigger_input: (inst?.payload as Record<string, unknown>) ?? null,
+        final_output: null,
+        error_message: m.error_message ?? null,
+        started_at: startedAt ? startedAt.toISOString() : '',
+        finished_at: finishedAt ? finishedAt.toISOString() : null,
+        duration_ms:
+          startedAt && finishedAt ? finishedAt.getTime() - startedAt.getTime() : null,
+        run_kind: 'canvas',
+        team_id: m.tenant_id ?? null,
+        root_run_id: runId,
+        blackboard_ops: [],
+        node_runs: [],
+        history_policy: 'purged',
+      });
+    }
+
     const runRes = await queryDb('SELECT * FROM workflow_runs WHERE id = $1', [runId]);
     if (runRes.rows.length === 0) {
       return apiError('运行记录不存在', 404, 404);

@@ -8,9 +8,16 @@
  *   - 重叠策略 skip：同一工作流仍有 running 的 run 时，本轮跳过
  *   - 领取用 CAS（UPDATE ... WHERE next_run_at = 旧值），防止重复触发
  */
-import { queryDb } from '@/lib/db';
-import { CronExpressionParser } from 'cron-parser';
-import { startWorkflowRun, type GraphData } from '@/app/api/v1/workflows/engine';
+import { hostname } from 'os';
+import type { PoolClient } from 'pg';
+import { getDbPool, queryDb } from '@/lib/db';
+import { getFileCapabilities } from '@/lib/file-capability';
+import { computeNextRun } from '@/lib/cron';
+import { evaluateDrift } from '@/lib/mechanism-drift';
+import type { GraphData } from '@/app/api/v1/workflows/engine';
+import { actorFromUser, runCanvasWorkflow } from '@/app/api/v1/workflows/canvas-runner';
+
+export { validateCron, computeNextRun, previewNextRuns } from '@/lib/cron';
 
 export const SCHEDULER_TICK_MS = 60_000;
 
@@ -33,52 +40,12 @@ export interface ScheduleRow {
   updated_at: Date | null;
 }
 
-/** 校验 cron 表达式，合法返回 null，非法返回错误描述 */
-export function validateCron(cronExpr: string, timezone: string): string | null {
-  try {
-    CronExpressionParser.parse(cronExpr, { tz: timezone });
-    return null;
-  } catch (err) {
-    return err instanceof Error ? err.message : 'cron 表达式无效';
-  }
-}
-
-/** 计算 from 之后的下一个触发时间；cron 非法返回 null */
-export function computeNextRun(
-  cronExpr: string,
-  timezone: string,
-  from: Date = new Date(),
-): Date | null {
-  try {
-    const expr = CronExpressionParser.parse(cronExpr, { currentDate: from, tz: timezone });
-    return expr.next().toDate();
-  } catch {
-    return null;
-  }
-}
-
-/** 预演未来 n 次触发时间（供前端预览） */
-export function previewNextRuns(
-  cronExpr: string,
-  timezone: string,
-  count = 3,
-  from: Date = new Date(),
-): Date[] {
-  try {
-    const expr = CronExpressionParser.parse(cronExpr, { currentDate: from, tz: timezone });
-    const out: Date[] = [];
-    for (let i = 0; i < count; i += 1) out.push(expr.next().toDate());
-    return out;
-  } catch {
-    return [];
-  }
-}
-
 async function hasRunningRun(workflowId: string): Promise<boolean> {
   const res = await queryDb(
-    `SELECT 1 FROM workflow_runs WHERE workflow_id = $1 AND status = 'running' LIMIT 1`,
+    `SELECT 1 FROM scn_canvas_workflow_runs
+      WHERE workflow_id = $1 AND status = 'running' LIMIT 1`,
     [workflowId],
-  );
+  ).catch(() => ({ rows: [] as unknown[] }));
   return res.rows.length > 0;
 }
 
@@ -109,18 +76,20 @@ async function fire(schedule: ScheduleRow): Promise<void> {
     return;
   }
 
-  const result = await startWorkflowRun(
-    schedule.workflow_id,
+  const actor = await actorFromUser(schedule.created_by, {
+    id: 'system:scheduler',
+    role: 'member',
+  });
+  const result = await runCanvasWorkflow({
+    workflowId: schedule.workflow_id,
     graph,
-    (schedule.input_json ?? {}) as Record<string, unknown>,
-    { actorUserId: schedule.created_by },
-  );
+    triggerInput: (schedule.input_json ?? {}) as Record<string, unknown>,
+    actor,
+    detached: true,
+  });
 
-  // 标记触发来源，便于运行列表筛选
-  await queryDb(`UPDATE workflow_runs SET trigger_source = $2 WHERE id = $1`, [
-    result.runId,
-    `schedule:${schedule.id}`,
-  ]);
+  const runId = result.runId ?? '';
+  const failed = !result.ok || result.status === 'failed';
 
   await queryDb(
     `UPDATE workflow_schedules
@@ -128,9 +97,9 @@ async function fire(schedule: ScheduleRow): Promise<void> {
      WHERE id = $1`,
     [
       schedule.id,
-      result.runId,
-      result.status === 'failed' ? 'failed' : 'success',
-      result.status === 'failed' ? result.errorMessage ?? null : null,
+      runId,
+      failed ? 'failed' : 'success',
+      failed ? (result.errorMessage ?? '画布导出或内核启动失败') : null,
     ],
   );
 }
@@ -148,11 +117,13 @@ async function runOne(schedule: ScheduleRow): Promise<void> {
     return;
   }
 
-  // CAS 领取：仅当 next_run_at 仍是我们读到的旧值时才推进，避免重复触发
+  // CAS 领取：仅当 next_run_at 仍是我们读到的旧值时才推进，避免重复触发。
+  // JS Date 只有毫秒精度，而库里可能是微秒（例如外部写入 NOW()），两侧统一截断到毫秒再比较。
   const claim = await queryDb(
     `UPDATE workflow_schedules
      SET next_run_at = $2, updated_at = NOW()
-     WHERE id = $1 AND next_run_at IS NOT DISTINCT FROM $3
+     WHERE id = $1
+       AND date_trunc('milliseconds', next_run_at) IS NOT DISTINCT FROM date_trunc('milliseconds', $3::timestamptz)
      RETURNING id`,
     [schedule.id, next, schedule.next_run_at],
   );
@@ -181,22 +152,338 @@ async function runOne(schedule: ScheduleRow): Promise<void> {
   }
 }
 
+/**
+ * 冷启动预热：调度器位于 instrumentation 链路，不能直接引入 node-only 的文件能力模块，
+ * 因此访问一次内部预热路由，让文件能力在 node 运行时完成注册。
+ * 已完成注册时直接返回；失败不阻塞调度（真正执行 file 节点时会给出明确中文错误）。
+ */
+async function ensureFileCapabilities(): Promise<void> {
+  if (getFileCapabilities().parseFile) return;
+  const port = process.env.PORT || '3000';
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/v1/internal/file-capabilities`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    await res.body?.cancel().catch(() => undefined);
+  } catch {
+    // 首次 tick 时服务可能尚未开始监听，下一轮 tick 会重试
+  }
+}
+
 let ticking = false;
 
-/** 单轮扫描 */
+/**
+ * 跨实例 tick 互斥键（PostgreSQL advisory lock）+ 心跳租约兜底。
+ *
+ * 选择 pg_try_advisory_lock（会话级）而非 next_run_at 租约的理由：
+ *   - 已有的 CAS 只保证"单条任务不被重复领取"，无法阻止两个实例同时扫描/触发整个 tick；
+ *     本锁把整个 tick（工作流调度 + 漂移调度）串行化，额外开销是一次锁定查询。
+ *   - pg_try_advisory_lock 非阻塞，抢不到锁的实例直接跳过本轮，不排队、不影响主循环。
+ *
+ * 僵死兜底（不能假设"进程不会僵死"）：
+ *   - 会话级 advisory lock 无法被其它会话外部解锁，因此加 scheduler_leases 心跳行：
+ *     持锁期间每 10s 用独立连接刷新 heartbeat_at；进程僵死（事件循环阻塞）时心跳停止。
+ *   - 抢锁失败的实例发现 heartbeat_at 超过 60s 未更新，即视为陈旧租约，
+ *     调 pg_terminate_backend(holder_pid) 断开持锁连接（锁随会话结束释放），随后重试一次抢锁。
+ *   - 回收与重试只发生一次，避免多个实例同时 terminate 引发抖动；回收会打 warn 日志作为告警。
+ *
+ * 生命周期：会话级锁绑定在一条连接上，因此这里从连接池单独取一条 client，
+ * 执行 unlock 后才 release；解锁失败时用 release(true) 销毁该连接，
+ * 避免把"仍持有会话锁"的连接还回池子导致后续 tick 永久拿不到锁。
+ */
+export const TICK_LOCK_KEY = 740120260001;
+/** 持锁心跳间隔 */
+export const TICK_HEARTBEAT_MS = 10_000;
+/** 心跳超过该时长未更新即判定持有者僵死 */
+export const TICK_STALE_MS = 60_000;
+
+const INSTANCE_ID = process.env.SCHEDULER_INSTANCE_ID || `${hostname()}:${process.pid}`;
+
+export interface TickLockOutcome<T> {
+  acquired: boolean;
+  /** 本轮是否回收了僵死持有者的锁 */
+  reclaimed?: boolean;
+  result?: T;
+}
+
+export interface TickLeaseInfo {
+  holder_pid: number | null;
+  holder_instance: string | null;
+  heartbeat_at: string | null;
+  stale: boolean;
+}
+
+/** 读取当前 tick 锁租约（健康检查/诊断用） */
+export async function getTickLease(): Promise<TickLeaseInfo | null> {
+  const { rows } = await queryDb<{
+    holder_pid: number | null;
+    holder_instance: string | null;
+    heartbeat_at: string | Date | null;
+    stale: boolean;
+  }>(
+    `SELECT holder_pid, holder_instance, heartbeat_at,
+            (heartbeat_at < now() - ($2::bigint * INTERVAL '1 millisecond')) AS stale
+       FROM public.scheduler_leases WHERE lock_key = $1`,
+    [TICK_LOCK_KEY, TICK_STALE_MS],
+  );
+  const row = rows[0];
+  if (!row) return null;
+  return {
+    holder_pid: row.holder_pid === null ? null : Number(row.holder_pid),
+    holder_instance: row.holder_instance,
+    heartbeat_at: row.heartbeat_at ? new Date(row.heartbeat_at as string).toISOString() : null,
+    stale: Boolean(row.stale),
+  };
+}
+
+/**
+ * 检测并回收陈旧租约（心跳停止超过 TICK_STALE_MS）。
+ * 返回 true 表示已强制断开原持有者连接（调用方应重试一次抢锁）。
+ */
+async function reclaimStaleTickLock(): Promise<boolean> {
+  const lease = await getTickLease().catch(() => null);
+  if (!lease || !lease.stale || lease.holder_pid === null) return false;
+  try {
+    const { rows } = await queryDb<{ terminated: boolean }>(
+      'SELECT pg_terminate_backend($1) AS terminated',
+      [lease.holder_pid],
+    );
+    const terminated = Boolean(rows[0]?.terminated);
+    // 目标 pid 已不存在（连接早已断开）也清掉陈旧租约，让本轮可以正常抢锁
+    await queryDb('DELETE FROM public.scheduler_leases WHERE lock_key = $1 AND holder_pid = $2', [
+      TICK_LOCK_KEY,
+      lease.holder_pid,
+    ]).catch(() => undefined);
+    console.warn(
+      `[scheduler] 检测到僵死 tick 锁持有者（pid=${lease.holder_pid}, instance=${lease.holder_instance ?? '-'}，` +
+        `心跳 ${lease.heartbeat_at ?? '-'} 已超 ${TICK_STALE_MS / 1000}s，强制断开=${terminated}）`,
+    );
+    return true;
+  } catch (err) {
+    console.warn('[scheduler] 回收陈旧 tick 锁失败：', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
+export async function withTickLock<T>(fn: () => Promise<T>): Promise<TickLockOutcome<T>> {
+  const client = await getDbPool().connect();
+  let acquired = false;
+  let reclaimed = false;
+  let holderPid = 0;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeatClient: PoolClient | null = null;
+  try {
+    const res = await client.query<{ locked: boolean; pid: number }>(
+      'SELECT pg_try_advisory_lock($1) AS locked, pg_backend_pid() AS pid',
+      [TICK_LOCK_KEY],
+    );
+    acquired = Boolean(res.rows[0]?.locked);
+    holderPid = Number(res.rows[0]?.pid ?? 0);
+
+    if (!acquired) {
+      // 抢不到锁：先判断持有者是否僵死，是则强制断开后重试一次（只重试一次）
+      reclaimed = await reclaimStaleTickLock();
+      if (reclaimed) {
+        const retry = await client.query<{ locked: boolean; pid: number }>(
+          'SELECT pg_try_advisory_lock($1) AS locked, pg_backend_pid() AS pid',
+          [TICK_LOCK_KEY],
+        );
+        acquired = Boolean(retry.rows[0]?.locked);
+        holderPid = Number(retry.rows[0]?.pid ?? 0);
+      }
+    }
+    if (!acquired) return { acquired: false, reclaimed };
+
+    await client.query(
+      `INSERT INTO public.scheduler_leases (lock_key, holder_pid, holder_instance, acquired_at, heartbeat_at)
+       VALUES ($1, $2, $3, now(), now())
+       ON CONFLICT (lock_key) DO UPDATE SET
+         holder_pid = EXCLUDED.holder_pid,
+         holder_instance = EXCLUDED.holder_instance,
+         acquired_at = EXCLUDED.acquired_at,
+         heartbeat_at = now()`,
+      [TICK_LOCK_KEY, holderPid, INSTANCE_ID],
+    );
+
+    // 心跳必须用独立连接：tick 主连接可能长时间被业务查询占用，且单连接不能并发执行
+    heartbeatClient = await getDbPool().connect();
+    heartbeatTimer = setInterval(() => {
+      heartbeatClient
+        ?.query(
+          `UPDATE public.scheduler_leases SET heartbeat_at = now()
+            WHERE lock_key = $1 AND holder_pid = $2`,
+          [TICK_LOCK_KEY, holderPid],
+        )
+        .catch((err) => {
+          console.warn('[scheduler] tick 锁心跳写入失败：', err instanceof Error ? err.message : String(err));
+        });
+    }, TICK_HEARTBEAT_MS);
+    if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+
+    const result = await fn();
+    return { acquired: true, reclaimed, result };
+  } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (heartbeatClient) heartbeatClient.release();
+    if (acquired) {
+      try {
+        await client.query('DELETE FROM public.scheduler_leases WHERE lock_key = $1 AND holder_pid = $2', [
+          TICK_LOCK_KEY,
+          holderPid,
+        ]);
+        await client.query('SELECT pg_advisory_unlock($1)', [TICK_LOCK_KEY]);
+        client.release();
+      } catch {
+        // 解锁失败：销毁连接，锁随连接关闭自动释放
+        client.release(true);
+      }
+    } else {
+      client.release();
+    }
+  }
+}
+
+// ========== 漂移评估调度（复用同一 tick，不引入新框架） ==========
+
+export interface DriftScheduleRow {
+  id: string;
+  model_id: string;
+  output_code: string;
+  window_days: number | string;
+  timezone: string | null;
+  schedule_cron: string;
+  next_run_at: Date | null;
+}
+
+/** 处理单条到期漂移评估：CAS 领取后调用 evaluateDrift，失败隔离在本行 */
+async function runDriftOne(config: DriftScheduleRow): Promise<void> {
+  const timezone = config.timezone || 'UTC';
+  const next = computeNextRun(config.schedule_cron, timezone);
+  if (!next) {
+    await queryDb(
+      `UPDATE mechanism_drift_configs
+       SET enabled = FALSE, last_status = 'failed', last_error = $2, next_run_at = NULL, updated_at = NOW()
+       WHERE id = $1`,
+      [config.id, 'schedule_cron 无效，已自动停用漂移调度'],
+    );
+    return;
+  }
+
+  const claim = await queryDb(
+    `UPDATE mechanism_drift_configs
+     SET next_run_at = $2, updated_at = NOW()
+     WHERE id = $1
+       AND (
+         ($3::timestamptz IS NULL AND next_run_at IS NULL)
+         OR date_trunc('milliseconds', next_run_at) = date_trunc('milliseconds', $3::timestamptz)
+       )
+     RETURNING id`,
+    [config.id, next, config.next_run_at],
+  );
+  if (claim.rowCount === 0) return;
+
+  try {
+    const result = await evaluateDrift(config.model_id, {
+      window_days: Number(config.window_days) || undefined,
+      output_code: config.output_code === '*' ? undefined : config.output_code,
+      persist_alert: true,
+    });
+    const alerts = Array.isArray(result.alerts) ? result.alerts.length : 0;
+    await queryDb(
+      `UPDATE mechanism_drift_configs
+       SET last_run_at = NOW(), last_status = $2, last_error = NULL, updated_at = NOW()
+       WHERE id = $1`,
+      [config.id, alerts > 0 ? 'alert' : 'success'],
+    );
+  } catch (err) {
+    // 单个模型的漂移评估失败不能影响其他调度或主进程
+    await queryDb(
+      `UPDATE mechanism_drift_configs
+       SET last_run_at = NOW(), last_status = 'failed', last_error = $2, updated_at = NOW()
+       WHERE id = $1`,
+      [config.id, err instanceof Error ? err.message : String(err)],
+    ).catch(() => undefined);
+  }
+}
+
+/** 扫描到期的漂移配置（schedule_cron 非空且启用） */
+export async function tickDrift(): Promise<void> {
+  const due = await queryDb<DriftScheduleRow>(
+    `SELECT id, model_id, output_code, window_days, timezone, schedule_cron, next_run_at
+       FROM mechanism_drift_configs
+      WHERE enabled = TRUE
+        AND schedule_cron IS NOT NULL AND schedule_cron <> ''
+        AND (next_run_at IS NULL OR next_run_at <= NOW())
+      ORDER BY next_run_at ASC NULLS FIRST
+      LIMIT 20`,
+  );
+  for (const row of due.rows) {
+    await runDriftOne(row);
+  }
+}
+
+/** 单轮扫描（工作流调度 + 漂移调度，整体跨实例互斥） */
 export async function tick(): Promise<void> {
   if (ticking) return;
   ticking = true;
   try {
-    const due = await queryDb<ScheduleRow>(
-      `SELECT * FROM workflow_schedules
-       WHERE enabled = TRUE AND next_run_at IS NOT NULL AND next_run_at <= NOW()
-       ORDER BY next_run_at ASC
-       LIMIT 20`,
-    );
-    for (const row of due.rows) {
-      await runOne(row);
+    const { acquired, reclaimed } = await withTickLock(async () => {
+      await ensureFileCapabilities();
+      const due = await queryDb<ScheduleRow>(
+        `SELECT * FROM workflow_schedules
+         WHERE enabled = TRUE AND next_run_at IS NOT NULL AND next_run_at <= NOW()
+         ORDER BY next_run_at ASC
+         LIMIT 20`,
+      );
+      for (const row of due.rows) {
+        await runOne(row);
+      }
+      try {
+        // 漂移调度失败与工作流调度互相隔离
+        await tickDrift();
+      } catch (err) {
+        console.error('[scheduler] drift tick failed:', err);
+      }
+      try {
+        // 治理层：审批超时扫描（队列 + deadline 兜底，两条路径都经 CAS 收敛）。
+        // 动态引入：场景包异常不应拖垮调度器启动，与 instrumentation 的加载策略保持一致。
+        const [{ ensureKernelBooted }, { sweepApprovals }] = await Promise.all([
+          import('@/scenarios/bootstrap'),
+          import('@/shapes/e-human-gate'),
+        ]);
+        await ensureKernelBooted();
+        const swept = await sweepApprovals();
+        if (swept.decided > 0 || swept.escalated > 0 || swept.errors.length > 0) {
+          console.log('[scheduler] approval sweep:', JSON.stringify(swept));
+        }
+      } catch (err) {
+        console.error('[scheduler] approval sweep failed:', err);
+      }
+      try {
+        // 通知外发：发送各租户到期投递（失败按退避重试，超限进死信）
+        const { dispatchDueTenants } = await import('@/kernel/notify');
+        const summaries = await dispatchDueTenants(20);
+        const claimed = summaries.reduce((sum, item) => sum + item.claimed, 0);
+        if (claimed > 0) {
+          console.log(
+            '[scheduler] notification dispatch:',
+            JSON.stringify({ tenants: summaries.length, claimed }),
+          );
+        }
+      } catch (err) {
+        console.error('[scheduler] notification dispatch failed:', err);
+      }
+    });
+    if (!acquired) {
+      // 另一个实例正在执行本轮：静默跳过，不重试、不告警（避免多实例重复告警）
+      console.debug('[scheduler] tick skipped: advisory lock held by another instance');
+    } else if (reclaimed) {
+      // 回收动作已在 reclaimStaleTickLock 内打 warn；这里再记录一次业务侧告警，便于日志检索
+      console.warn('[scheduler] tick resumed after reclaiming a stale lock holder');
     }
+  } catch (err) {
+    // 锁获取失败或扫描异常：记录后继续下一轮，不阻塞主循环
+    console.error('[scheduler] tick failed:', err);
   } finally {
     ticking = false;
   }
@@ -229,29 +516,37 @@ export async function runScheduleNow(scheduleId: string): Promise<{
     throw new Error('工作流为空，无法执行');
   }
 
-  const result = await startWorkflowRun(
-    schedule.workflow_id,
+  const actor = await actorFromUser(schedule.created_by, {
+    id: 'system:scheduler',
+    role: 'member',
+  });
+  const result = await runCanvasWorkflow({
+    workflowId: schedule.workflow_id,
     graph,
-    (schedule.input_json ?? {}) as Record<string, unknown>,
-    { actorUserId: schedule.created_by },
-  );
-  await queryDb(`UPDATE workflow_runs SET trigger_source = $2 WHERE id = $1`, [
-    result.runId,
-    `schedule:${schedule.id}`,
-  ]);
+    triggerInput: (schedule.input_json ?? {}) as Record<string, unknown>,
+    actor,
+    detached: true,
+  });
+  const runId = result.runId ?? '';
+  const failed = !result.ok || result.status === 'failed';
+
   await queryDb(
     `UPDATE workflow_schedules
      SET last_run_at = NOW(), last_run_id = $2, last_status = $3, last_error = $4, updated_at = NOW()
      WHERE id = $1`,
     [
       schedule.id,
-      result.runId,
-      result.status === 'failed' ? 'failed' : 'success',
-      result.status === 'failed' ? result.errorMessage ?? null : null,
+      runId,
+      failed ? 'failed' : 'success',
+      failed ? (result.errorMessage ?? '画布导出或内核启动失败') : null,
     ],
   );
 
-  return { runId: result.runId, status: result.status, errorMessage: result.errorMessage };
+  return {
+    runId,
+    status: failed ? 'failed' : 'running',
+    errorMessage: failed ? (result.errorMessage ?? '画布导出或内核启动失败') : undefined,
+  };
 }
 
 /** 启动调度循环（进程内单例，重复调用无副作用） */
