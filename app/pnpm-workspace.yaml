@@ -4,3 +4,19 @@ allowBuilds:
   protobufjs: false
   sharp: true
   unrs-resolver: true
+overrides:
+  sharp: ^0.35.4
+loglevel: error
+strictStorePkgContentCheck: false
+verifyStoreIntegrity: false
+networkConcurrency: 16
+fetchRetries: 3
+fetchTimeout: 60000
+strictPeerDependencies: false
+autoInstallPeers: true
+lockfile: true
+preferFrozenLockfile: true
+resolutionMode: highest
+updateNotifier: false
+enablePrePostScripts: true
+ignoreBuilds: false

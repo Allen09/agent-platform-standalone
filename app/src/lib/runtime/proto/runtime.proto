@@ -1,0 +1,27 @@
+// 平台与被调算法服务的统一 gRPC 契约。
+// 一份 proto 服务所有机理模型：入参/出参用 Struct，避免每接一个模型写 proto。
+syntax = "proto3";
+
+package runtime.v1;
+
+import "google/protobuf/struct.proto";
+
+message InvokeRequest {
+  string model_code = 1;
+  string model_id = 2;
+  int32 version = 3;
+  google.protobuf.Struct inputs = 4;
+  google.protobuf.Struct params = 5;
+  repeated string output_codes = 6;
+}
+
+message InvokeResponse {
+  google.protobuf.Struct outputs = 1;
+  repeated string unit_warnings = 2;
+  string error_code = 3;
+  string error_message = 4;
+}
+
+service Runtime {
+  rpc Invoke (InvokeRequest) returns (InvokeResponse);
+}

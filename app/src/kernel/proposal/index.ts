@@ -10,6 +10,7 @@ import type {
   ToolValueSchema,
 } from '../contracts';
 import { KernelError } from '../errors';
+import type { KernelErrorCode } from '../errors';
 import { createAuditApi } from '../audit';
 import { arbitratePolicy, loadPolicyFromDb } from '../policy';
 import { findAdmittedPack } from '../registry';
@@ -18,6 +19,7 @@ import { createKernelContext, startScenario } from '../runtime';
 import { newId, sha256, stableStringify } from '../util';
 import { validateProposalInput, collectSchemaErrors } from '../scenario/input-contract';
 import { mergeProposalContract } from './contract';
+import { applyParamsConstraint, planParamsConstraint, stripOptionalNulls } from './output-schema';
 
 /** 提议状态机（文档要求的 8 个状态） */
 export type ProposalStatus =
@@ -50,6 +52,8 @@ export interface ProposalRecord {
   actorRole: string;
   intent: string;
   tool: string | null;
+  /** 创建提议时该工具声明的契约版本（未声明为 null） */
+  toolVersion: string | null;
   params: Record<string, unknown>;
   content: Record<string, unknown>;
   reasoning: string | null;
@@ -83,6 +87,7 @@ interface ProposalRow {
   actor_role: string;
   intent: string;
   tool: string | null;
+  tool_version: string | null;
   params: Record<string, unknown>;
   content: Record<string, unknown>;
   reasoning: string | null;
@@ -107,8 +112,8 @@ interface ProposalRow {
 }
 
 const COLUMNS = `id, tenant_id, scenario_key, scenario_version, actor_id, actor_role, intent, tool,
-  params, content, reasoning, digest, status, revision, parent_id, policy_key, policy_version,
-  policy_digest, policy_decision, arbitration, instance_id, approval_id, last_error,
+  tool_version, params, content, reasoning, digest, status, revision, parent_id, policy_key,
+  policy_version, policy_digest, policy_decision, arbitration, instance_id, approval_id, last_error,
   submitted_at, arbitrated_at, executed_at, reverted_at, created_at, updated_at`;
 
 function iso(value: Date | string | null): string | null {
@@ -125,6 +130,7 @@ function mapProposal(row: ProposalRow): ProposalRecord {
     actorRole: row.actor_role,
     intent: row.intent,
     tool: row.tool,
+    toolVersion: row.tool_version,
     params: row.params ?? {},
     content: row.content ?? {},
     reasoning: row.reasoning,
@@ -262,7 +268,8 @@ export async function createProposal(input: CreateProposalInput): Promise<Propos
     throw new KernelError('PROPOSAL_INVALID', '提议 params 必须是 JSON 对象');
   }
   const tool = input.tool ? String(input.tool) : null;
-  if (tool) toolOf(manifest, tool);
+  // 工具契约版本：由准入清单决定，不由模型提供，避免伪造或与注册表脱节
+  const toolVersion = tool ? toolOf(manifest, tool).version ?? null : null;
 
   // 入参契约：指定工具按该工具 schema；未指定按所有写工具并集校验，创建期就拒绝
   const inputErrors = validateProposalInput(manifest, tool, params);
@@ -287,8 +294,8 @@ export async function createProposal(input: CreateProposalInput): Promise<Propos
   const { rows } = await queryDb<ProposalRow>(
     `INSERT INTO kernel_proposals
        (id, tenant_id, scenario_key, scenario_version, actor_id, actor_role, intent, tool,
-        params, content, reasoning, digest, status, revision, parent_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,'draft',$13,$14)
+        tool_version, params, content, reasoning, digest, status, revision, parent_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,'draft',$14,$15)
      RETURNING ${COLUMNS}`,
     [
       id,
@@ -299,6 +306,7 @@ export async function createProposal(input: CreateProposalInput): Promise<Propos
       input.actor.role,
       intent,
       tool,
+      toolVersion,
       JSON.stringify(params),
       JSON.stringify({ ...(input.content ?? {}), source: input.source ?? null }),
       input.reasoning ?? null,
@@ -396,6 +404,58 @@ async function selectPolicy(
 }
 
 /**
+ * 纯求值：选策略 → 三态仲裁 → 置信度降级。
+ * 不写库、不建实例、不开审批单，供真仲裁与抽取期的策略预判共用，保证两处口径一致。
+ */
+async function evaluateArbitration(
+  manifest: ScenarioManifest,
+  proposal: {
+    id: string;
+    scenarioKey: string;
+    tool: string | null;
+    params: Record<string, unknown>;
+    intent: string;
+    content?: Record<string, unknown>;
+  },
+  actor: KernelActor,
+  tenantId: string,
+): Promise<{ policy: ManifestPolicy; arbitration: PolicyArbitration }> {
+  const policy = await selectPolicy(manifest, proposal.tool, tenantId);
+  let arbitration = await arbitratePolicy(
+    policy,
+    {
+      ...proposal.params,
+      actor_id: actor.id,
+      actor_role: actor.role,
+      tenant_id: tenantId,
+      proposal_id: proposal.id,
+      intent: proposal.intent,
+    },
+    {
+      tenantId,
+      scenarioKey: proposal.scenarioKey,
+      instanceId: null,
+    },
+  );
+
+  // 置信度参与判定：低于阈值不允许直接放行（只对模型抽取的提议生效）
+  const confidenceRaw = proposal.content?.confidence;
+  const confidence =
+    typeof confidenceRaw === 'number' && Number.isFinite(confidenceRaw) ? confidenceRaw : null;
+  const threshold = confidenceThreshold();
+  if (arbitration.decision === 'allow' && confidence !== null && confidence < threshold) {
+    arbitration = {
+      ...arbitration,
+      decision: 'require_approval',
+      approvalRequiredBy: arbitration.approvalRequiredBy ?? policy.approver_role ?? 'admin',
+      softBlocked: true,
+      constraintNote: `模型置信度 ${confidence.toFixed(2)} 低于阈值 ${threshold.toFixed(2)}，转人工确认`,
+    };
+  }
+  return { policy, arbitration };
+}
+
+/**
  * 仲裁：对 submitted 提议强制求值（与执行期同一套规则），并给出三态结论。
  *
  *   allow            → approved（可直接 execute）
@@ -413,36 +473,12 @@ export async function arbitrateProposal(
     throw new KernelError('PROPOSAL_STATE_INVALID', `只有已提交的提议可以仲裁（当前 ${proposal.status}）`);
   }
   const pack = requirePack(proposal.scenarioKey);
-  const manifest = pack.manifest;
-  const policy = await selectPolicy(manifest, proposal.tool, tenantId);
-
-  let arbitration = await arbitratePolicy(policy, {
-    ...proposal.params,
-    actor_id: actor.id,
-    actor_role: actor.role,
-    tenant_id: tenantId,
-    proposal_id: proposal.id,
-    intent: proposal.intent,
-  }, {
+  const { policy, arbitration } = await evaluateArbitration(
+    pack.manifest,
+    proposal,
+    actor,
     tenantId,
-    scenarioKey: proposal.scenarioKey,
-    instanceId: null,
-  });
-
-  // 置信度参与判定：低于阈值不允许直接放行（只对模型抽取的提议生效）
-  const confidenceRaw = proposal.content?.confidence;
-  const confidence =
-    typeof confidenceRaw === 'number' && Number.isFinite(confidenceRaw) ? confidenceRaw : null;
-  const threshold = confidenceThreshold();
-  if (arbitration.decision === 'allow' && confidence !== null && confidence < threshold) {
-    arbitration = {
-      ...arbitration,
-      decision: 'require_approval',
-      approvalRequiredBy: arbitration.approvalRequiredBy ?? policy.approver_role ?? 'admin',
-      softBlocked: true,
-      constraintNote: `模型置信度 ${confidence.toFixed(2)} 低于阈值 ${threshold.toFixed(2)}，转人工确认`,
-    };
-  }
+  );
 
   const policyDigest = policyDigestOf(policy);
 
@@ -629,6 +665,50 @@ export async function decideProposal(
 }
 
 /**
+ * 执行前发现契约漂移时的一致性处置：置 rejected + 落事件 + 审计 + 抛错。
+ * 策略正文与工具版本共用同一套处置，避免两条路径行为分叉。
+ */
+async function rejectStaleProposal(input: {
+  tenantId: string;
+  proposalId: string;
+  revision: number;
+  actor: KernelActor;
+  scenarioKey: string;
+  instanceId: string | null;
+  reason: string;
+  eventType: string;
+  code: KernelErrorCode;
+  message: string;
+  details: Record<string, unknown>;
+}): Promise<never> {
+  await queryDb(
+    `UPDATE kernel_proposals
+        SET status = 'rejected', last_error = $3, updated_at = NOW()
+      WHERE id = $1 AND tenant_id = $2 AND status = 'approved'`,
+    [input.proposalId, input.tenantId, input.reason],
+  );
+  await appendEvent({
+    tenantId: input.tenantId,
+    proposalId: input.proposalId,
+    revision: input.revision,
+    type: input.eventType,
+    actor: { id: input.actor.id, role: input.actor.role },
+    payload: input.details,
+  });
+  await createAuditApi({ scenarioKey: input.scenarioKey, tenantId: input.tenantId }).append({
+    category: 'denied',
+    action: input.eventType,
+    actor: { id: input.actor.id, role: input.actor.role },
+    resourceType: 'kernel_proposal',
+    resourceId: input.proposalId,
+    instanceId: input.instanceId,
+    result: 'denied',
+    payload: { proposal_id: input.proposalId, ...input.details },
+  });
+  throw new KernelError(input.code, input.message, { details: input.details });
+}
+
+/**
  * 执行已批准的提议：复用仲裁阶段预创建的实例，并携带审批凭据跳过重复闸门。
  * 执行失败时提议进入 reverted（内核已关单，外部补偿由场景 C 步骤负责）。
  */
@@ -650,54 +730,49 @@ export async function executeProposal(
     const currentPolicy = await selectPolicy(manifest, proposal.tool, tenantId);
     const currentDigest = policyDigestOf(currentPolicy);
     if (currentDigest !== proposal.policyDigest) {
-      await queryDb(
-        `UPDATE kernel_proposals
-            SET status = 'rejected', last_error = 'policy_changed', updated_at = NOW()
-          WHERE id = $1 AND tenant_id = $2 AND status = 'approved'`,
-        [proposalId, tenantId],
-      );
-      await appendEvent({
+      await rejectStaleProposal({
         tenantId,
         proposalId,
         revision: proposal.revision,
-        type: 'proposal.policy_changed',
-        actor: { id: actor.id, role: actor.role },
-        payload: {
-          expected_digest: proposal.policyDigest,
-          current_digest: currentDigest,
-          policy_key: currentPolicy.key,
-          policy_version: currentPolicy.version,
-        },
-      });
-      await createAuditApi({ scenarioKey: proposal.scenarioKey, tenantId }).append({
-        category: 'denied',
-        action: 'proposal.policy_changed',
-        actor: { id: actor.id, role: actor.role },
-        resourceType: 'kernel_proposal',
-        resourceId: proposalId,
+        actor,
+        scenarioKey: proposal.scenarioKey,
         instanceId: proposal.instanceId,
-        result: 'denied',
-        payload: {
-          proposal_id: proposalId,
-          expected_digest: proposal.policyDigest,
-          current_digest: currentDigest,
+        reason: 'policy_changed',
+        eventType: 'proposal.policy_changed',
+        code: 'PROPOSAL_POLICY_CHANGED',
+        message: '策略正文在仲裁后已变化，旧结论失效；请重新仲裁/报批后再执行',
+        details: {
+          expected_policy_digest: proposal.policyDigest,
+          current_policy_digest: currentDigest,
           policy_key: currentPolicy.key,
           policy_version: currentPolicy.version,
         },
       });
-      throw new KernelError(
-        'PROPOSAL_POLICY_CHANGED',
-        '策略正文在仲裁后已变化，旧结论失效；请重新仲裁/报批后再执行',
-        {
-          details: {
-            proposal_id: proposalId,
-            expected_policy_digest: proposal.policyDigest,
-            current_policy_digest: currentDigest,
-            policy_key: currentPolicy.key,
-            policy_version: currentPolicy.version,
-          },
+    }
+  }
+
+  // 工具契约锁定：提议记录的工具版本必须与当前准入清单一致（含工具已下线）
+  if (proposal.tool && proposal.toolVersion) {
+    const currentTool = (manifest.tools ?? []).find((item) => item.name === proposal.tool);
+    const currentVersion = currentTool?.version ?? null;
+    if (currentVersion !== proposal.toolVersion) {
+      await rejectStaleProposal({
+        tenantId,
+        proposalId,
+        revision: proposal.revision,
+        actor,
+        scenarioKey: proposal.scenarioKey,
+        instanceId: proposal.instanceId,
+        reason: 'tool_changed',
+        eventType: 'proposal.tool_changed',
+        code: 'PROPOSAL_TOOL_CHANGED',
+        message: '工具契约在提议后已变更（或工具已下线），旧提议不能直接执行；请重新提议',
+        details: {
+          tool: proposal.tool,
+          expected_tool_version: proposal.toolVersion,
+          current_tool_version: currentVersion,
         },
-      );
+      });
     }
   }
 
@@ -1075,113 +1150,255 @@ export async function extractProposal(input: {
   ];
 
   const MAX_ATTEMPTS = 2;
-  let parsed: Record<string, unknown> | null = null;
-  let lastErrors: string[] = [];
-  let lastModel: string | null = null;
-  let lastStructured: 'backend_enforced' | 'local_validation' | 'not_requested' = 'not_requested';
-  let lastDegradedReason: string | null = null;
+  // params 的生成期约束：已知工具时收敛到该工具 schema；未知工具时用 anyOf 覆盖全部候选
+  const paramsConstraint = planParamsConstraint(pack.manifest, input.tool ?? null);
+  const responseFormat = applyParamsConstraint(contract.responseFormat, paramsConstraint.schema);
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    const result = await complete(input.model ?? 'default-model', messages, {
-      source: 'other',
-      userId: input.actor.id,
-      teamId: input.actor.teamId ?? undefined,
-      response_format: contract.responseFormat,
-    });
-    if (!result.success || !result.data) {
-      throw new KernelError(
-        'PROPOSAL_EXTRACTION_FAILED',
-        `提议抽取失败：${result.error?.message ?? '模型不可用'}`,
-        { details: { error_type: result.error?.type ?? null, attempts: attempt } },
-      );
-    }
-    lastModel = result.data.model;
-    lastStructured = result.structured_output ?? 'not_requested';
-    lastDegradedReason = result.degraded_reason ?? null;
-    const content = result.data.content;
-    const candidate = parseJsonObject(content);
-    const errors = candidate
-      ? validateProposalShape(candidate, extra)
-      : ['输出不是单个 JSON 对象'];
-    await audit.append({
-      category: 'decision',
-      action: 'proposal.extraction_attempt',
-      actor: { id: input.actor.id, role: input.actor.role },
-      resourceType: 'kernel_proposal',
-      payload: {
-        attempt,
-        max_attempts: MAX_ATTEMPTS,
-        ok: errors.length === 0,
-        errors,
-        model: lastModel,
-        output_digest: sha256(content),
-        structured_output: lastStructured,
-        backend_enforced: lastStructured === 'backend_enforced',
-        degraded_reason: lastDegradedReason,
-        contract_source: contract.source,
-        contract_digest: contract.digest,
-        contract_fields: contract.extraFields,
-        scenario_version: pack.manifest.version,
-      },
-    });
-    if (errors.length === 0 && candidate) {
-      parsed = candidate;
-      break;
-    }
-    lastErrors = errors;
-    messages.push({ role: 'assistant', content: content.slice(0, 4000) });
-    messages.push({
-      role: 'user',
-      content: `上次输出不符合结构约束：${errors.join('；')}。请修正后只输出符合 JSON Schema 的单个对象，不要输出解释。`,
-    });
+  interface ExtractionOutcome {
+    parsed: Record<string, unknown>;
+    raw: string;
+    model: string | null;
+    structured: 'backend_enforced' | 'local_validation' | 'not_requested';
+    degradedReason: string | null;
+    tool: string | null;
   }
 
-  if (!parsed) {
+  /** 一轮抽取（含结构不合规重试）；forcedTool 时 params 收敛到该工具的 schema */
+  const runExtraction = async (
+    baseMessages: typeof messages,
+    forcedTool: string | null,
+  ): Promise<ExtractionOutcome> => {
+    const thread = [...baseMessages];
+    const format = forcedTool
+      ? applyParamsConstraint(
+          contract.responseFormat,
+          planParamsConstraint(pack.manifest, forcedTool).schema,
+        )
+      : responseFormat;
+
+    let lastErrors: string[] = [];
+    let lastModel: string | null = null;
+    let lastStructured: ExtractionOutcome['structured'] = 'not_requested';
+    let lastDegradedReason: string | null = null;
+
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+      const result = await complete(input.model ?? 'default-model', thread, {
+        source: 'other',
+        userId: input.actor.id,
+        teamId: input.actor.teamId ?? undefined,
+        response_format: format,
+      });
+      if (!result.success || !result.data) {
+        throw new KernelError(
+          'PROPOSAL_EXTRACTION_FAILED',
+          `提议抽取失败：${result.error?.message ?? '模型不可用'}`,
+          { details: { error_type: result.error?.type ?? null, attempts: attempt } },
+        );
+      }
+      lastModel = result.data.model;
+      lastStructured = result.structured_output ?? 'not_requested';
+      lastDegradedReason = result.degraded_reason ?? null;
+      const content = result.data.content;
+      const candidate = parseJsonObject(content);
+      const toolName =
+        forcedTool ??
+        input.tool ??
+        (candidate && typeof candidate.tool === 'string' ? candidate.tool : null);
+
+      // 生成期用 null 表达“缺省”，这里按工具原始 schema 归约掉非必填字段的 null
+      if (
+        candidate &&
+        candidate.params &&
+        typeof candidate.params === 'object' &&
+        !Array.isArray(candidate.params)
+      ) {
+        const tool = (pack.manifest.tools ?? []).find((item) => item.name === toolName);
+        if (tool?.input_schema) {
+          candidate.params = stripOptionalNulls(tool.input_schema, candidate.params);
+        }
+      }
+
+      const errors = candidate
+        ? validateProposalShape(candidate, extra)
+        : ['输出不是单个 JSON 对象'];
+      // 工具契约校验提前到抽取期：不合规直接进入重试，而不是抽完才抛错
+      if (candidate && errors.length === 0 && toolName) {
+        if (!(pack.manifest.tools ?? []).some((item) => item.name === toolName)) {
+          errors.push(`工具未在场景中声明：${toolName}`);
+        } else if (
+          candidate.params &&
+          typeof candidate.params === 'object' &&
+          !Array.isArray(candidate.params)
+        ) {
+          errors.push(
+            ...validateProposalInput(
+              pack.manifest,
+              toolName,
+              candidate.params as Record<string, unknown>,
+            ),
+          );
+        }
+      }
+
+      await audit.append({
+        category: 'decision',
+        action: 'proposal.extraction_attempt',
+        actor: { id: input.actor.id, role: input.actor.role },
+        resourceType: 'kernel_proposal',
+        payload: {
+          attempt,
+          max_attempts: MAX_ATTEMPTS,
+          ok: errors.length === 0,
+          errors,
+          model: lastModel,
+          output_digest: sha256(content),
+          structured_output: lastStructured,
+          backend_enforced: lastStructured === 'backend_enforced',
+          degraded_reason: lastDegradedReason,
+          contract_source: contract.source,
+          contract_digest: contract.digest,
+          contract_fields: contract.extraFields,
+          params_schema: paramsConstraint.mode,
+          constrained_tools: paramsConstraint.tools,
+          forced_tool: forcedTool,
+          scenario_version: pack.manifest.version,
+        },
+      });
+
+      if (errors.length === 0 && candidate) {
+        return {
+          parsed: candidate,
+          raw: content,
+          model: lastModel,
+          structured: lastStructured,
+          degradedReason: lastDegradedReason,
+          tool: toolName,
+        };
+      }
+
+      lastErrors = errors;
+      thread.push({ role: 'assistant', content: content.slice(0, 4000) });
+      thread.push({
+        role: 'user',
+        content: `上次输出不符合结构约束：${errors.join('；')}。请修正后只输出符合 JSON Schema 的单个对象，不要输出解释。`,
+      });
+    }
+
     throw new KernelError(
       'PROPOSAL_EXTRACTION_INVALID',
       `模型输出连续 ${MAX_ATTEMPTS} 次不符合结构约束：${lastErrors.join('；')}`,
       { details: { attempts: MAX_ATTEMPTS, errors: lastErrors } },
     );
+  };
+
+  /** 只落 draft；提交与仲裁由调用方按策略反馈情况决定 */
+  const persistDraft = async (outcome: ExtractionOutcome, parentId: string | null) => {
+    // 场景契约新增字段：只留痕，不并入 params（params 仍以工具 input_schema 为准）
+    const contractFields = Object.fromEntries(
+      contract.extraFields
+        .filter((field) => Object.prototype.hasOwnProperty.call(outcome.parsed, field))
+        .map((field) => [field, outcome.parsed[field]]),
+    );
+    return createProposal({
+      actor: input.actor,
+      scenarioKey: input.scenarioKey,
+      intent: String(outcome.parsed.intent ?? '').trim(),
+      tool: input.tool ?? outcome.tool,
+      params: outcome.parsed.params as Record<string, unknown>,
+      content: {
+        message: input.message,
+        model: outcome.model,
+        confidence: outcome.parsed.confidence,
+        raw_digest: sha256(JSON.stringify(outcome.parsed)),
+        structured_output: outcome.structured,
+        backend_enforced: outcome.structured === 'backend_enforced',
+        degraded_reason: outcome.degradedReason,
+        contract_source: contract.source,
+        contract_digest: contract.digest,
+        contract_fields: contractFields,
+        scenario_version: pack.manifest.version,
+      },
+      reasoning: typeof outcome.parsed.reasoning === 'string' ? outcome.parsed.reasoning : null,
+      parentId,
+      source: 'chat',
+    });
+  };
+
+  const first = await runExtraction(messages, input.tool ?? null);
+  const draft = await persistDraft(first, input.parentId ?? null);
+  if (input.submit === false) return draft;
+
+  // 策略预判：只求值不落库，避免软拦截时先开审批单、修正后再开一张
+  const preview = await evaluateArbitration(
+    pack.manifest,
+    {
+      id: draft.id,
+      scenarioKey: draft.scenarioKey,
+      tool: draft.tool,
+      params: draft.params,
+      intent: draft.intent,
+      content: draft.content,
+    },
+    input.actor,
+    tenantId,
+  );
+  const note = preview.arbitration.constraintNote;
+  const policyHits = preview.arbitration.hits?.length ?? 0;
+  // 只对策略软拦截回喂：硬拒绝不放宽，纯置信度降级（无规则命中）不回喂
+  const canFeedback = preview.arbitration.softBlocked && policyHits > 0 && Boolean(note);
+
+  if (!canFeedback) {
+    const submitted = await submitProposal(input.actor, draft.id);
+    return arbitrateProposal(input.actor, submitted.id);
   }
 
-  const intent = String(parsed.intent ?? '').trim();
-  const params = parsed.params as Record<string, unknown>;
-  const tool = input.tool ?? (typeof parsed.tool === 'string' ? parsed.tool : null);
-  const confidence = parsed.confidence as number;
-  // 场景契约新增字段：只留痕，不并入 params（params 仍以工具 input_schema 为准）
-  const contractFields = Object.fromEntries(
-    contract.extraFields
-      .filter((field) => Object.prototype.hasOwnProperty.call(parsed!, field))
-      .map((field) => [field, parsed![field]]),
-  );
-
-  const created = await createProposal({
-    actor: input.actor,
-    scenarioKey: input.scenarioKey,
-    intent,
-    tool,
-    params,
-    content: {
-      message: input.message,
-      model: lastModel,
-      confidence,
-      raw_digest: sha256(JSON.stringify(parsed)),
-      structured_output: lastStructured,
-      backend_enforced: lastStructured === 'backend_enforced',
-      degraded_reason: lastDegradedReason,
-      contract_source: contract.source,
-      contract_digest: contract.digest,
-      contract_fields: contractFields,
-      scenario_version: pack.manifest.version,
+  await audit.append({
+    category: 'decision',
+    action: 'proposal.policy_feedback',
+    actor: { id: input.actor.id, role: input.actor.role },
+    resourceType: 'kernel_proposal',
+    resourceId: draft.id,
+    payload: {
+      proposal_id: draft.id,
+      tool: draft.tool,
+      constraint_note: note,
+      policy_hits: policyHits,
+      policy_key: preview.policy.key,
+      policy_version: preview.policy.version,
     },
-    reasoning: typeof parsed.reasoning === 'string' ? parsed.reasoning : null,
-    parentId: input.parentId ?? null,
-    source: 'chat',
   });
 
-  if (input.submit === false) return created;
-  const submitted = await submitProposal(input.actor, created.id);
-  return arbitrateProposal(input.actor, submitted.id);
+  try {
+    const feedbackMessages = [
+      ...messages,
+      { role: 'assistant' as const, content: first.raw.slice(0, 4000) },
+      {
+        role: 'user' as const,
+        content: `策略闸门软拦截：${note}。${
+          draft.tool ? `请保持工具「${draft.tool}」不变，` : '请'
+        }仅修正 params 使提议满足约束，重新输出符合 JSON Schema 的单个对象，不要解释。`,
+      },
+    ];
+    const corrected = await runExtraction(feedbackMessages, draft.tool ?? input.tool ?? null);
+    const revised = await persistDraft(corrected, draft.id);
+    const submitted = await submitProposal(input.actor, revised.id);
+    return await arbitrateProposal(input.actor, submitted.id);
+  } catch (error) {
+    // 修正轮失败不阻塞原始提议：照常提交并仲裁，失败只留痕
+    await audit.append({
+      category: 'decision',
+      action: 'proposal.policy_feedback_failed',
+      actor: { id: input.actor.id, role: input.actor.role },
+      resourceType: 'kernel_proposal',
+      resourceId: draft.id,
+      payload: {
+        proposal_id: draft.id,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    });
+    const submitted = await submitProposal(input.actor, draft.id);
+    return arbitrateProposal(input.actor, submitted.id);
+  }
 }
 
 /** 提供角色白名单，供路由层校验 */

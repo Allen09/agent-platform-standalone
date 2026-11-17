@@ -443,6 +443,7 @@ function longTransactionManifest(
     tools: [
       {
         name: 'forward',
+        version: '1.0.0',
         description: '正向写入',
         action: `${key}.write`,
         mode: 'write',
@@ -470,6 +471,7 @@ function longTransactionManifest(
       },
       {
         name: 'forward.compensate',
+        version: '1.0.0',
         description: '正向写入的补偿',
         action: `${key}.write`,
         mode: 'write',
@@ -490,6 +492,7 @@ function longTransactionManifest(
         ? [
             {
               name: 'verify',
+              version: '1.0.0',
               description: '收尾前回读一行，确认写入结果',
               action: `${key}.read`,
               mode: 'read' as const,
@@ -579,6 +582,7 @@ function eventManifest(params: Record<string, unknown>, key: string, version: st
     tools: [
       {
         name: 'ingest',
+        version: '1.0.0',
         description: '事件落点',
         action: `${key}.write`,
         mode: 'write',

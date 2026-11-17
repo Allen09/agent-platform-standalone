@@ -102,6 +102,13 @@ function validateToolGuardrails(manifest: ScenarioManifest, pack: ScenarioPack):
     if (tool.side_effect && !['read', 'write', 'destructive'].includes(tool.side_effect)) {
       fail('MANIFEST_INVALID', `工具 ${tool.name} 的 side_effect 非法：${tool.side_effect}`, where);
     }
+    if (tool.version !== undefined && !SEMVER.test(tool.version)) {
+      fail(
+        'MANIFEST_INVALID',
+        `工具 ${tool.name} 的契约版本必须是语义化版本（x.y.z）：${tool.version}`,
+        where,
+      );
+    }
     if (tool.risk_level && !['low', 'medium', 'high', 'critical'].includes(tool.risk_level)) {
       fail('MANIFEST_INVALID', `工具 ${tool.name} 的 risk_level 非法：${tool.risk_level}`, where);
     }

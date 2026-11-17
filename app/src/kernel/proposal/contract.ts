@@ -28,6 +28,17 @@ export const GLOBAL_PROPOSAL_SCHEMA: Record<string, unknown> = {
 
 export const PROPOSAL_SCHEMA_NAME = 'kernel_proposal';
 
+/**
+ * 保留字段：原生 function calling 协议的键。
+ * 场景契约不得声明，避免提议里的数据被下游误当成真实工具调用。
+ */
+export const RESERVED_PROPOSAL_FIELDS = [
+  'tool_calls',
+  'function_call',
+  'function',
+  'arguments',
+] as const;
+
 const FIELD_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 function clone<T>(value: T): T {
@@ -245,6 +256,12 @@ export function mergeProposalContract(manifest: ScenarioManifest): MergedProposa
         schema.properties[field] = narrowed.schema;
         continue;
       }
+      if ((RESERVED_PROPOSAL_FIELDS as readonly string[]).includes(field)) {
+        errors.push(
+          `字段 ${field} 为保留字段（原生 function calling 结构），不能在场景契约中声明；单次工具调用请用 tool + params 表达`,
+        );
+        continue;
+      }
       const conflicts = toolFields.get(field);
       if (conflicts) {
         errors.push(`字段 ${field} 与工具入参同名（工具：${conflicts.join(', ')}），请在 params 内表达该业务事实`);
@@ -282,6 +299,8 @@ export function mergeProposalContract(manifest: ScenarioManifest): MergedProposa
       required.add(field);
       continue;
     }
+    // 保留字段已在 properties 阶段报错，这里不再重复提示
+    if ((RESERVED_PROPOSAL_FIELDS as readonly string[]).includes(field)) continue;
     if (!schema.properties[field]) {
       errors.push(`required 字段 ${field} 未在 properties 中声明`);
       continue;

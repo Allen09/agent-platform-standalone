@@ -754,6 +754,12 @@ export interface ToolAdapterSpec {
 
 export interface ManifestTool {
   name: string;
+  /**
+   * 工具契约版本（语义化版本，可选）。
+   * 声明后提议会记录创建时的版本，执行前与当前准入清单比对，
+   * 入参结构/枚举变更后旧提议不能直接执行。
+   */
+  version?: string;
   description?: string;
   /**
    * 通用适配器声明（可选）。

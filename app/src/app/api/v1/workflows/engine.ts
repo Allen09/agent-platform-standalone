@@ -800,7 +800,7 @@ async function executeStartNode(
   return 'continue';
 }
 
-// LLM 流式调用辅助：流式读取网关 SSE，逐 token 发 llm_chunk 事件，返回完整文本
+// LLM 流式调用辅助：流式读取模型服务 SSE，逐 token 发 llm_chunk 事件，返回完整文本
 async function streamLlmCall(
   ctx: ExecContext,
   nodeId: string,

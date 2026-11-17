@@ -26,7 +26,9 @@ function parseTime(value: string | null, fallback: Date): Date {
  * query:
  *   scenario_key, from, to（ISO 时间，默认最近 24 小时）
  *   dead_letter_threshold（默认 1）
- *   format=metric → 只返回死信积压这一个可告警指标（给监控/告警系统抓取）
+ *   format=metric → 只返回一个可告警指标（给监控/告警系统抓取）：
+ *     metric=dead_letter_backlog（默认）或 structured_output_degraded_rate
+ *   structured_output_degraded_threshold（默认 0.1，约束解码降级率告警阈值）
  */
 export async function GET(request: Request) {
   const actor = await getCurrentUser(request).catch(() => null);
@@ -40,6 +42,11 @@ export async function GET(request: Request) {
   const thresholdRaw = Number(url.searchParams.get('dead_letter_threshold') ?? 1);
   const threshold = Number.isFinite(thresholdRaw) && thresholdRaw >= 0 ? thresholdRaw : 1;
   const format = (url.searchParams.get('format') ?? '').trim();
+  // 约束解码（结构化输出）降级率告警阈值：超过即认为模型服务未真正强制 JSON Schema
+  const degradedThresholdRaw = Number(url.searchParams.get('structured_output_degraded_threshold') ?? 0.1);
+  const degradedThreshold =
+    Number.isFinite(degradedThresholdRaw) && degradedThresholdRaw >= 0 ? degradedThresholdRaw : 0.1;
+  const metric = (url.searchParams.get('metric') ?? '').trim();
 
   const tenantId = tenantOf(actor);
   const visibility = instanceVisibilityClause(1, 'i');
@@ -52,7 +59,7 @@ export async function GET(request: Request) {
       AND ( $7::text IS NULL OR i.scenario_key = $7 )
       AND ${visibility}`;
 
-  const [instances, approvals, deadEvents, deadJobs, quota, meter, rollbacks, recoveries, stuckCheckpoints, changeLatency] =
+  const [instances, approvals, deadEvents, deadJobs, quota, meter, rollbacks, recoveries, stuckCheckpoints, changeLatency, extraction] =
     await Promise.all([
     queryDb<{ total: string; succeeded: string; failed: string; closed: string }>(
       `SELECT COUNT(*) AS total,
@@ -164,6 +171,22 @@ export async function GET(request: Request) {
        WHERE created_at >= $1 AND created_at < $2`,
       [from.toISOString(), to.toISOString()],
     ),
+    // 约束解码能力自检：抽取期结构化输出的实际生效方式（后端强制 / 降级本地校验）
+    queryDb<{ so: string; reason: string; ps: string; n: string; last_at: Date | null }>(
+      `SELECT COALESCE(a.payload->>'structured_output', 'unknown') AS so,
+              COALESCE(a.payload->>'degraded_reason', '') AS reason,
+              COALESCE(a.payload->>'params_schema', 'unknown') AS ps,
+              COUNT(*) AS n,
+              MAX(a.created_at) AS last_at
+       FROM kernel_audit_events a
+       WHERE a.tenant_id = $1
+         AND a.action = 'proposal.extraction_attempt'
+         AND a.created_at >= $2 AND a.created_at < $3
+         AND ( $4::text IS NULL OR a.scenario_key = $4 )
+         AND ( $5 = 'admin' OR a.actor_id = $6 )
+       GROUP BY 1, 2, 3`,
+      [tenantId, from.toISOString(), to.toISOString(), scenarioKey, actor.role, actor.id],
+    ),
   ]);
 
   const succeeded = Number(instances.rows[0]?.succeeded ?? 0);
@@ -172,7 +195,74 @@ export async function GET(request: Request) {
   const deadJobCount = Number(deadJobs.rows[0]?.backlog ?? 0);
   const deadLetterBacklog = deadEventCount + deadJobCount;
 
+  // 约束解码自检：backend_enforced 才代表模型服务按 JSON Schema 强制生成
+  const structuredTotals = { backend_enforced: 0, local_validation: 0, not_requested: 0, unknown: 0 };
+  const paramsSchemaTotals: Record<string, number> = { fixed: 0, union: 0, free: 0 };
+  const degradingReasons: Record<string, number> = {};
+  let lastDegradedAt: Date | null = null;
+
+  for (const row of extraction.rows) {
+    const n = Number(row.n) || 0;
+    if (row.so === 'backend_enforced' || row.so === 'local_validation' || row.so === 'not_requested') {
+      structuredTotals[row.so] += n;
+    } else {
+      structuredTotals.unknown += n;
+    }
+    if (row.ps === 'fixed' || row.ps === 'union' || row.ps === 'free') {
+      paramsSchemaTotals[row.ps] += n;
+    }
+    if (row.so === 'local_validation') {
+      if (row.reason) degradingReasons[row.reason] = (degradingReasons[row.reason] ?? 0) + n;
+      if (row.last_at && (!lastDegradedAt || row.last_at.getTime() > lastDegradedAt.getTime())) {
+        lastDegradedAt = row.last_at;
+      }
+    }
+  }
+
+  const enforced = structuredTotals.backend_enforced;
+  const degraded = structuredTotals.local_validation;
+  const attempted = enforced + degraded;
+  const degradedRate = attempted === 0 ? null : Number((degraded / attempted).toFixed(4));
+  const capability =
+    attempted === 0 ? 'unknown' : degraded === 0 ? 'backend_enforced' : enforced === 0 ? 'degraded' : 'mixed';
+  const structuredOutput = {
+    capability,
+    sample_size: attempted,
+    backend_enforced: enforced,
+    local_validation: degraded,
+    not_requested: structuredTotals.not_requested,
+    degraded_rate: degradedRate,
+    degradation_reasons: Object.entries(degradingReasons)
+      .map(([reason, count]) => ({ reason, count }))
+      .sort((a, b) => b.count - a.count),
+    last_degraded_at: lastDegradedAt ? lastDegradedAt.toISOString() : null,
+    // params 的生成期约束实际生效方式（对应工具 input_schema 编译结果）
+    params_schema: paramsSchemaTotals,
+    note:
+      capability === 'backend_enforced'
+        ? '所有抽取均由模型服务按 JSON Schema 强制生成'
+        : capability === 'degraded'
+          ? '模型服务未按 JSON Schema 强制输出，约束解码未生效，当前仅有本地校验兜底'
+          : capability === 'mixed'
+            ? '部分抽取降级为本地校验，请检查模型服务对 response_format 的支持'
+            : '窗口内没有抽取样本',
+  };
+
   if (format === 'metric') {
+    if (metric === 'structured_output_degraded_rate') {
+      const value = degradedRate ?? 0;
+      return apiSuccess({
+        metric,
+        value,
+        threshold: degradedThreshold,
+        breached: attempted > 0 && value > degradedThreshold,
+        sample_size: attempted,
+        capability,
+        scenario_key: scenarioKey,
+        tenant_id: tenantId,
+        measured_at: now.toISOString(),
+      });
+    }
     return apiSuccess({
       metric: 'dead_letter_backlog',
       value: deadLetterBacklog,
@@ -197,6 +287,8 @@ export async function GET(request: Request) {
       failed,
       rate: succeeded + failed === 0 ? null : Number((succeeded / (succeeded + failed)).toFixed(4)),
     },
+    // 约束解码能力自检：backend_enforced=后端强制；local_validation=已降级为本地校验
+    structured_output: structuredOutput,
     dead_letter: {
       events: deadEventCount,
       jobs: deadJobCount,
