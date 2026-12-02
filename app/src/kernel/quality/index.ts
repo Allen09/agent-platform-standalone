@@ -39,16 +39,27 @@ export {
 export {
   createEvalRun,
   evaluateAssertions,
+  evaluateAssertionsWithJudge,
   executeEvalRun,
   getEvalRun,
   listEvalRuns,
   processQualityRegressionJobs,
   registerEvalTargetExecutor,
   resetEvalTargetExecutorsForTest,
+  type AssertionEvaluation,
+  type AssertionJudge,
   type AssertionResult,
   type CreateEvalRunInput,
   type ExecuteEvalRunOptions,
 } from './runner';
+export {
+  JUDGE_DISABLED_ENV,
+  JUDGE_MODEL_ENV,
+  resolveJudgeModel,
+  runLlmJudge,
+  type JudgeResolution,
+  type LlmJudgeInput,
+} from './judge';
 export {
   anchorPendingFeedback,
   claimAnnotationTask,

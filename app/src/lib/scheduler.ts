@@ -422,6 +422,85 @@ export async function tickDrift(): Promise<void> {
   }
 }
 
+// ========== 质量反馈批量锚定（复用同一 tick） ==========
+
+/** 反馈锚定间隔（毫秒），可用 QUALITY_FEEDBACK_ANCHOR_INTERVAL_MS 覆盖；最小 5s */
+export const FEEDBACK_ANCHOR_INTERVAL_MS = 60_000;
+/** 单租户单批锚定上限 */
+const FEEDBACK_ANCHOR_BATCH = 200;
+
+let lastFeedbackAnchorAt = 0;
+
+function feedbackAnchorInterval(): number {
+  const raw = Number(process.env.QUALITY_FEEDBACK_ANCHOR_INTERVAL_MS ?? '');
+  if (Number.isFinite(raw) && raw >= 5_000) return Math.trunc(raw);
+  return FEEDBACK_ANCHOR_INTERVAL_MS;
+}
+
+/**
+ * 按租户批量锚定未锚定的反馈。
+ * 间隔由 env 控制；失败逐租户隔离并写一条 error 审计留痕，不影响调度主循环。
+ */
+export async function tickQualityFeedbackAnchors(now = Date.now()): Promise<{
+  tenants: number;
+  anchored: number;
+  failed: number;
+}> {
+  if (process.env.QUALITY_FEEDBACK_ANCHOR_DISABLED === '1') {
+    return { tenants: 0, anchored: 0, failed: 0 };
+  }
+  const interval = feedbackAnchorInterval();
+  if (lastFeedbackAnchorAt > 0 && now - lastFeedbackAnchorAt < interval) {
+    return { tenants: 0, anchored: 0, failed: 0 };
+  }
+  lastFeedbackAnchorAt = now;
+
+  const { rows } = await queryDb<{ tenant_id: string }>(
+    `SELECT DISTINCT tenant_id FROM kernel_feedback
+      WHERE anchored_at IS NULL
+      LIMIT 20`,
+  );
+  if (rows.length === 0) return { tenants: 0, anchored: 0, failed: 0 };
+
+  const batchRaw = Number(process.env.QUALITY_FEEDBACK_ANCHOR_BATCH ?? '');
+  const limit = Number.isFinite(batchRaw) && batchRaw > 0 ? Math.trunc(batchRaw) : FEEDBACK_ANCHOR_BATCH;
+  const { anchorPendingFeedback } = await import('@/kernel/quality');
+  let anchored = 0;
+  let failed = 0;
+
+  for (const row of rows) {
+    try {
+      const result = await anchorPendingFeedback({
+        tenantId: row.tenant_id,
+        limit,
+        actorId: 'system:scheduler',
+      });
+      anchored += result.anchored;
+    } catch (err) {
+      failed += 1;
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[scheduler] feedback anchor failed (tenant=${row.tenant_id}):`, message);
+      try {
+        const { createAuditApi } = await import('@/kernel/audit');
+        await createAuditApi({ scenarioKey: 'kernel.quality', tenantId: row.tenant_id }).append({
+          category: 'error',
+          action: 'data.feedback_anchor_failed',
+          actor: { id: 'system:scheduler', role: 'admin' },
+          resourceType: 'kernel_feedback',
+          result: 'failure',
+          payload: { error: message.slice(0, 300), batch_limit: limit },
+        });
+      } catch (auditErr) {
+        console.warn(
+          '[scheduler] feedback anchor failure audit failed:',
+          auditErr instanceof Error ? auditErr.message : String(auditErr),
+        );
+      }
+    }
+  }
+  return { tenants: rows.length, anchored, failed };
+}
+
 /** 单轮扫描（工作流调度 + 漂移调度，整体跨实例互斥） */
 export async function tick(): Promise<void> {
   if (ticking) return;
@@ -472,6 +551,15 @@ export async function tick(): Promise<void> {
         }
       } catch (err) {
         console.error('[scheduler] notification dispatch failed:', err);
+      }
+      try {
+        // 质量闭环：未锚定反馈按租户批量落锚（失败留痕，不影响工作流/漂移调度）
+        const anchored = await tickQualityFeedbackAnchors();
+        if (anchored.anchored > 0 || anchored.failed > 0) {
+          console.log('[scheduler] feedback anchor:', JSON.stringify(anchored));
+        }
+      } catch (err) {
+        console.error('[scheduler] feedback anchor tick failed:', err);
       }
     });
     if (!acquired) {

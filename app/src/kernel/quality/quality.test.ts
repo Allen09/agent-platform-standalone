@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { evaluateAssertions } from './runner';
+import { evaluateAssertions, evaluateAssertionsWithJudge } from './runner';
+import { DEFAULT_EVAL_EXECUTORS } from './executors';
+import { JUDGE_MODEL_ENV, resolveJudgeModel } from './judge';
 import {
   evalCasesContentHash,
   evaluateQualityGate,
@@ -214,4 +216,49 @@ test('evaluateAssertions：expected 中的 must_contain 会自动派生断言', 
     { answer: '1-3 个工作日到账' },
   );
   assert.equal(failed.verdict, 'fail');
+});
+
+test('默认执行器覆盖 agent / scenario / proposal', () => {
+  assert.deepEqual(Object.keys(DEFAULT_EVAL_EXECUTORS).sort(), ['agent', 'proposal', 'scenario']);
+});
+
+test('judge：未配置模型时不判 pass；断言 model 优先于环境变量', () => {
+  const original = process.env[JUDGE_MODEL_ENV];
+  delete process.env[JUDGE_MODEL_ENV];
+  try {
+    assert.equal(resolveJudgeModel({ type: 'llm_judge' }), null);
+    assert.equal(resolveJudgeModel({ type: 'llm_judge', model: 'judge-a' }), 'judge-a');
+    process.env[JUDGE_MODEL_ENV] = 'judge-env';
+    assert.equal(resolveJudgeModel({ type: 'llm_judge' }), 'judge-env');
+  } finally {
+    if (original === undefined) delete process.env[JUDGE_MODEL_ENV];
+    else process.env[JUDGE_MODEL_ENV] = original;
+  }
+});
+
+test('evaluateAssertionsWithJudge：judge 结论参与加权，未配置仍 skipped', async () => {
+  const output = { answer: '1-3 个工作日到账' };
+  const assertions: EvalAssertion[] = [
+    { type: 'contains', value: '工作日', weight: 1 },
+    { type: 'llm_judge', rubric_key: 'correctness', weight: 3 },
+  ];
+
+  const unjudged = await evaluateAssertionsWithJudge({}, assertions, output, null);
+  assert.equal(unjudged.verdict, 'pass');
+  assert.equal(unjudged.score, 1);
+  assert.equal(unjudged.results[1].skipped, true);
+
+  const judgedPass = await evaluateAssertionsWithJudge({}, assertions, output, async () => ({
+    ok: true,
+    detail: 'judge: ok',
+  }));
+  assert.equal(judgedPass.verdict, 'pass');
+  assert.equal(judgedPass.results[1].skipped, false);
+
+  const judgedFail = await evaluateAssertionsWithJudge({}, assertions, output, async () => ({
+    ok: false,
+    detail: 'judge: wrong',
+  }));
+  assert.equal(judgedFail.verdict, 'fail');
+  assert.equal(judgedFail.score, 0.25);
 });

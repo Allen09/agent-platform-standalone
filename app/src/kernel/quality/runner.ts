@@ -8,6 +8,7 @@ import { createQuotaApi } from '../quota';
 import { createTraceApi } from '../observability';
 import { newId, pickField } from '../util';
 import { isEvalCaseStale, loadEvalCases } from './eval-sets';
+import { runLlmJudge, type JudgeResolution } from './judge';
 import {
   assertionWeight,
   severityOf,
@@ -32,14 +33,28 @@ const DEFAULT_CASE_TIMEOUT_MS = 30_000;
 type Row = Record<string, unknown>;
 
 const executors = new Map<string, EvalTargetExecutor>();
+let defaultsLoaded = false;
 
-/** 被测目标执行器由调用方注册（平台暂未内置模型/智能体执行器） */
+/** 被测目标执行器由调用方注册；默认三类（agent/scenario/proposal）在首次执行时懒加载注册 */
 export function registerEvalTargetExecutor(targetType: string, executor: EvalTargetExecutor): void {
   executors.set(targetType, executor);
 }
 
 export function resetEvalTargetExecutorsForTest(): void {
   executors.clear();
+  defaultsLoaded = false;
+}
+
+async function ensureDefaultExecutors(): Promise<void> {
+  if (defaultsLoaded) return;
+  defaultsLoaded = true;
+  try {
+    const { registerDefaultEvalExecutors } = await import('./executors');
+    registerDefaultEvalExecutors(registerEvalTargetExecutor);
+  } catch (err) {
+    // 加载失败不伪造成通过：后续仍按 executor_not_registered 记录失败
+    console.warn('[kernel/quality] 默认执行器加载失败:', err instanceof Error ? err.message : err);
+  }
 }
 
 function iso(value: unknown): string {
@@ -196,11 +211,53 @@ export interface AssertionResult {
   weight: number;
 }
 
+/** judge 回调：返回 null 表示未配置 judge（不伪造通过），抛错表示 judge 执行失败 */
+export type AssertionJudge = (input: {
+  assertion: EvalAssertion;
+  output: EvalTargetOutput;
+  expected: Record<string, unknown>;
+}) => Promise<JudgeResolution | null>;
+
+export interface AssertionEvaluation {
+  verdict: EvalVerdict;
+  score: number | null;
+  results: AssertionResult[];
+}
+
 export function evaluateAssertions(
   expected: Record<string, unknown>,
   assertions: EvalAssertion[],
   output: EvalTargetOutput,
-): { verdict: EvalVerdict; score: number | null; results: AssertionResult[] } {
+): AssertionEvaluation {
+  return evaluateAssertionsCore(expected, assertions, output, null);
+}
+
+/** 带 judge 的异步判定：仅对 llm_judge 断言调用模型，其余规则判定保持不变 */
+export async function evaluateAssertionsWithJudge(
+  expected: Record<string, unknown>,
+  assertions: EvalAssertion[],
+  output: EvalTargetOutput,
+  judge: AssertionJudge | null,
+): Promise<AssertionEvaluation> {
+  const list = assertions.length > 0 ? assertions : deriveAssertions(expected);
+  if (!judge || !list.some((item) => item.type === 'llm_judge')) {
+    return evaluateAssertions(expected, assertions, output);
+  }
+  const judged = new Map<number, JudgeResolution | null>();
+  for (let index = 0; index < list.length; index += 1) {
+    const assertion = list[index];
+    if (assertion.type !== 'llm_judge') continue;
+    judged.set(index, await judge({ assertion, output, expected }));
+  }
+  return evaluateAssertionsCore(expected, assertions, output, judged);
+}
+
+function evaluateAssertionsCore(
+  expected: Record<string, unknown>,
+  assertions: EvalAssertion[],
+  output: EvalTargetOutput,
+  judged: Map<number, JudgeResolution | null> | null,
+): AssertionEvaluation {
   const list: EvalAssertion[] = assertions.length > 0 ? assertions : deriveAssertions(expected);
   if (list.length === 0) {
     return { verdict: 'pass', score: null, results: [] };
@@ -210,7 +267,8 @@ export function evaluateAssertions(
   let passedWeight = 0;
   let hasError = false;
 
-  for (const assertion of list) {
+  for (let index = 0; index < list.length; index += 1) {
+    const assertion = list[index];
     const weight = assertionWeight(assertion);
     const fieldValue = outputField(output, assertion.field);
     const text = typeof fieldValue === 'string' ? fieldValue : JSON.stringify(fieldValue ?? '');
@@ -267,11 +325,18 @@ export function evaluateAssertions(
         detail = ok ? 'tool calls ok' : `missing tools: ${expectedTools.filter((t) => !actualTools.has(t)).join(',')}`;
         break;
       }
-      case 'llm_judge':
-        // P4 暂未内置 judge 执行器：不伪造结论，标记 skipped 并从分母剔除
-        skipped = true;
-        detail = 'judge_not_configured';
+      case 'llm_judge': {
+        const resolution = judged ? judged.get(index) ?? null : null;
+        if (!resolution) {
+          // judge 未配置：如实 skipped（从分母剔除），不伪造通过
+          skipped = true;
+          detail = 'judge_not_configured';
+        } else {
+          ok = resolution.ok;
+          detail = resolution.detail;
+        }
         break;
+      }
       default:
         detail = 'unknown assertion';
     }
@@ -355,6 +420,8 @@ export interface ExecuteEvalRunOptions {
   executor?: EvalTargetExecutor;
   caseTimeoutMs?: number;
   actor?: KernelActor | { id: string; role: string } | null;
+  /** 覆盖默认 judge（测试注入用）；默认按 QUALITY_JUDGE_MODEL / 断言 model 调用模型 */
+  judge?: AssertionJudge | null;
 }
 
 /**
@@ -378,7 +445,12 @@ export async function executeEvalRun(
   );
 
   const cases = await loadEvalCases({ setId: run.set_id, version: run.set_version });
+  await ensureDefaultExecutors();
   const executor = opts.executor ?? executors.get(run.target_type);
+  const judge: AssertionJudge | null =
+    opts.judge === undefined
+      ? (input) => runLlmJudge(input)
+      : opts.judge;
   const meter = createMeterApi({ tenantId, scenarioKey: QUALITY_SCENARIO, getInstanceId: () => runId });
   const trace = createTraceApi({
     scenarioKey: QUALITY_SCENARIO,
@@ -457,7 +529,7 @@ export async function executeEvalRun(
         }),
         opts.caseTimeoutMs ?? DEFAULT_CASE_TIMEOUT_MS,
       );
-      const evaluated = evaluateAssertions(item.expected, item.assertions, output);
+      const evaluated = await evaluateAssertionsWithJudge(item.expected, item.assertions, output, judge);
       const verdict: EvalVerdict = evaluated.verdict;
       results.push({
         case: item,

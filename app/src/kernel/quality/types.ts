@@ -198,12 +198,13 @@ export interface EvalCaseResultRecord {
   created_at: string;
 }
 
-/** 被测目标执行器返回值；平台暂未内置模型/智能体执行器，由调用方注册 */
+/** 被测目标执行器返回值；结构化输出字段会摊平到顶层，供 json_path 断言使用 */
 export interface EvalTargetOutput {
   answer: string;
   toolCalls?: Array<{ tool: string; ok?: boolean }>;
   citations?: Array<{ ref: string; hash?: string }>;
   costUnits?: number;
+  [key: string]: unknown;
 }
 
 export interface EvalTargetRequest {
