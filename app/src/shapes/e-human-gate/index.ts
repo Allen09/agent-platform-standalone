@@ -236,6 +236,8 @@ interface DueApprovalRow {
   timeout_action: 'approve' | 'reject' | 'escalate';
   tenant_id: string;
   scenario_version: string | null;
+  instance_outcome: string | null;
+  instance_closed_at: Date | string | null;
 }
 
 async function applyTimeout(
@@ -243,7 +245,8 @@ async function applyTimeout(
 ): Promise<'decided' | 'escalated' | 'skipped'> {
   const { rows } = await queryDb<DueApprovalRow>(
     `SELECT a.id, a.scenario_key, a.instance_id, a.run_id, a.status, a.deadline_at,
-            a.timeout_action, a.tenant_id, i.scenario_version
+            a.timeout_action, a.tenant_id, i.scenario_version,
+            i.outcome AS instance_outcome, i.closed_at AS instance_closed_at
      FROM kernel_approvals a
      LEFT JOIN kernel_instances i ON i.id = a.instance_id AND i.tenant_id = a.tenant_id
      WHERE a.id = $1 LIMIT 1`,
@@ -252,6 +255,19 @@ async function applyTimeout(
   const row = rows[0];
   if (!row || row.status !== 'pending' || !row.deadline_at) return 'skipped';
   if (new Date(row.deadline_at).getTime() > Date.now()) return 'skipped';
+
+  // 实例已关单（或已写终态）：这条审批不可能再产生有效业务动作，
+  // 是历史关单流程遗留下来的待办。按规则收敛为 cancelled（不改实例状态），
+  // 不再走超时决策/升级，避免扫描器每分钟命中并报「场景版本未准入」。
+  if (row.instance_closed_at || (row.instance_outcome && row.instance_outcome !== 'running')) {
+    await queryDb(
+      `UPDATE kernel_approvals
+       SET status = 'cancelled', updated_at = NOW()
+       WHERE id = $1 AND status = 'pending'`,
+      [row.id],
+    );
+    return 'skipped';
+  }
 
   const pack = findAdmittedPack(row.scenario_key, row.scenario_version);
   if (!pack) {

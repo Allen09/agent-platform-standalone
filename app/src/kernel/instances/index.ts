@@ -370,6 +370,19 @@ export function createInstanceApi(input: {
         return latest;
       }
       const instance = mapInstance(rows[0]);
+      // 实例已关单：它名下的挂起审批不可能再得到有效的业务决策，
+      // 统一收敛为 cancelled，避免留下永远 pending 的审批单被超时扫描反复命中。
+      await queryDb(
+        `UPDATE kernel_approvals
+         SET status = 'cancelled', updated_at = NOW()
+         WHERE instance_id = $1 AND tenant_id = $2 AND status = 'pending'`,
+        [id, tenantId],
+      ).catch((err) => {
+        console.warn(
+          '[kernel/instances] cancel pending approvals failed:',
+          err instanceof Error ? err.message : String(err),
+        );
+      });
       // 实例结束即释放并发槽位（幂等；无槽位时为 no-op）
       await releaseInstanceSlot({ tenantId, instanceId: id }).catch((err) => {
         console.warn(

@@ -6,7 +6,9 @@ import canvasManifest from './canvas/manifest.json';
 import { expensePack } from './expense';
 import expenseManifest from './expense/manifest.json';
 
+import canvasVersion1_0_0 from './canvas/versions/1.0.0/manifest.json';
 import expenseVersion1_0_0 from './expense/versions/1.0.0/manifest.json';
+import expenseVersion1_1_0 from './expense/versions/1.1.0/manifest.json';
 
 /** 目录扫描得到的场景包（唯一接入点，不再手改数组）。 */
 export const SCENARIO_PACKS: ScenarioPack[] = [
@@ -23,9 +25,10 @@ export const SCENARIO_BUILTIN_MANIFESTS: Record<string, ScenarioManifest> = {
 /** 历史版本 manifest（支持单场景版本回滚）。 */
 export const SCENARIO_VERSION_MANIFESTS: Record<string, Record<string, ScenarioManifest>> = {
   'canvas.workflow': {
-
+      '1.0.0': canvasVersion1_0_0 as unknown as ScenarioManifest,
   },
   'expense.reimburse': {
       '1.0.0': expenseVersion1_0_0 as unknown as ScenarioManifest,
+      '1.1.0': expenseVersion1_1_0 as unknown as ScenarioManifest,
   },
 };
