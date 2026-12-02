@@ -30,6 +30,7 @@ var/
 # ---- IDE / 系统 ----
 .idea/
 .vscode/
+.trae/
 *.swp
 .DS_Store
 Thumbs.db

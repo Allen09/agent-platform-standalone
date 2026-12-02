@@ -15,6 +15,11 @@
 - **流程图**: React Flow
 - **图标**: Lucide React
 - **Markdown**: @uiw/react-md-editor + react-markdown
+- **数据库**: PostgreSQL（`pg` 直连，无 ORM；`migrations/*.sql` + 运行期幂等 ensureSchema）
+- **图表**: Recharts（成本监控）
+- **文件解析**: unpdf（PDF）/ mammoth（DOCX）/ exceljs（XLSX）
+- **运行服务**: gRPC（@grpc/grpc-js）+ REST
+- **调度**: 进程内 60s tick，跨实例 `pg_advisory_lock` + 心跳租约
 
 ### 设计风格
 
@@ -63,17 +68,32 @@ src/
 │   ├── users/                    # === 用户管理模块 (admin) ===
 │   │   └── page.tsx              # 用户列表/新建/编辑/重置密码/禁用
 │   │
-│   ├── teams/                    # === 团队管理模块 ===
-│   │   └── page.tsx              # 团队列表/新建/编辑/删除
-│   │
 │   ├── audit/                    # === 审计日志模块 (admin) ===
 │   │   └── page.tsx              # 审计日志查询/筛选/汇总/CSV导出
 │   │
 │   ├── monitor/                  # === 成本监控模块 (admin) ===
 │   │   └── page.tsx              # 成本报表仪表盘（recharts）
 │   │
-│   ├── agents/                   # === Agent 发布模块 ===
-│   │   └── page.tsx              # Agent 列表/新建/编辑/发布/下线/API Key 管理/调用示例
+│   ├── agents/                   # === 智能体模块 ===
+│   │   └── page.tsx              # 列表/新建/编辑/发布/下线/API Key/调用示例（编辑页含页内 MCP 添加）
+│   │
+│   ├── mechanism-models/         # === 机理模型 ===
+│   │   ├── page.tsx              # 列表
+│   │   └── [id]/page.tsx         # 详情（版本/指标/灰度）
+│   ├── mechanism-runtimes/       # === 运行服务（REST/gRPC）===
+│   ├── mechanism-data-sources/   # === 数据源 ===
+│   │
+│   ├── files/                    # === 文件管理 ===
+│   │   └── page.tsx              # 配额、列表、下载/删除、admin 存储概览与清理
+│   ├── marketplace/              # === 模板市场 ===
+│   │   └── page.tsx              # 技能/工具/工作流模板 发布·浏览·安装·撤销
+│   ├── teams/                    # === 多智能体团队 ===
+│   │   └── page.tsx              # 团队 CRUD、成员、coordinator、发起运行、黑板轨迹
+│   ├── kernel/                   # === 治理内核 ===
+│   │   ├── page.tsx              # 实例/审批/事件/容量
+│   │   ├── policies/page.tsx     # 策略、灰度、变更与回滚
+│   │   ├── scenario-factory/page.tsx # 场景工坊
+│   │   └── diagnostics/page.tsx  # 解码自检
 │   │
 │   ├── login/                    # === 登录页 ===
 │   │   └── page.tsx
@@ -84,56 +104,21 @@ src/
 │   ├── system/                   # === 系统设置模块 ===
 │   │   └── page.tsx              # Agent配置/用户管理/系统设置
 │   │
-│   └── api/v1/                   # === REST API 桩接口 ===
-│       ├── models/               # 模型管理 API
-│       │   ├── route.ts          # GET（列表/分页/搜索）+ POST（新增）
-│       │   ├── mock-data.ts      # 模拟数据
-│       │   └── [id]/
-│       │       ├── route.ts      # GET/PUT/DELETE
-│       │       └── test/route.ts # POST 测试连接
-│       ├── model-aliases/        # 模型别名 API
-│       │   ├── route.ts          # GET + POST
-│       │   ├── mock-data.ts
-│       │   └── [id]/route.ts     # GET/PUT/DELETE
-│       ├── virtual-keys/         # 虚拟密钥 API
-│       │   ├── route.ts          # GET + POST
-│       │   └── mock-data.ts
-│       ├── skills/               # 技能管理 API
-│       │   ├── route.ts          # GET（分页/搜索/筛选）+ POST
-│       │   ├── mock-data.ts
-│       │   └── [id]/route.ts     # GET/PUT/DELETE
-│       └── mcp/                  # MCP 工具 API
-│           ├── mock-data.ts      # 工具+连接 模拟数据
-│           ├── tools/
-│           │   ├── route.ts      # GET 列表
-│           │   └── [id]/route.ts # GET 详情 + POST 执行
-│           └── connections/
-│               ├── route.ts      # GET 列表 + POST 新增
-│               └── [id]/reconnect/route.ts # POST 重连
-│
-│       └── monitor/              # 成本监控 API (admin-only，直接查询本地 llm_usage_logs)
-│           ├── overview/route.ts     # GET 概览（总量/趋势/模型分布/团队/预算）
-│           ├── spend-logs/route.ts   # GET 调用明细（分页+过滤）
-│           ├── keys/route.ts         # GET 虚拟密钥预算 + 团队本期花费
-│           └── models/route.ts       # GET 按模型汇总
-│
-│       └── internal/
-│           └── audit-denied/route.ts # POST middleware 403 审计重写落库
-│
-│       └── agents/               # Agent 发布内部 API（登录态+RBAC）
-│           ├── route.ts          # GET 列表 + POST 创建
-│           └── [id]/
-│               ├── route.ts      # GET 详情 + PATCH 更新
-│               ├── publish/route.ts   # POST 发布
-│               ├── unpublish/route.ts # POST 下线
-│               └── keys/
-│                   ├── route.ts          # GET 列表 + POST 创建（明文仅一次）
-│                   └── [keyId]/route.ts  # PATCH 启用/禁用 + DELETE 吊销
-│
-│       └── external/             # 对外公开调用 API（API Key 鉴权，不信任 cookie）
-│           └── agents/
-│               └── [agentId]/
-│                   └── invoke/route.ts   # POST 对外调用（执行绑定工作流）
+│   └── api/v1/                   # === REST API（登录态 + RBAC）===
+│       ├── models/ model-aliases/ virtual-keys/ skills/   # 列表/详情/测试/增删改
+│       ├── mcp/{tools,connections}/                     # 工具列表/详情/执行、连接新增/重连
+│       ├── mechanism-{models,runtimes,data-sources,tools}/
+│       ├── workflows/            # 工作流 CRUD、草稿、版本/回滚/差异、运行、事件、检查点、调度
+│       ├── chat/                 # sessions（会话 CRUD）+ chat（SSE 流式对话）
+│       ├── agents/               # 智能体 CRUD/发布/下线/API Key
+│       ├── teams/                # 团队 CRUD、成员、发起运行
+│       ├── marketplace/          # 发布/列表/详情/安装/卸载/撤销
+│       ├── files/                # 上传/列表/下载/删除/清理
+│       ├── kernel/               # 治理内核：场景/版本/实例/审批/策略/灰度/告警/配额/审计归档/保留等
+│       ├── monitor/              # 成本监控（admin）
+│       ├── audit-logs/ users/ auth/ health/
+│       ├── internal/             # 审计落库、文件能力预热等内部端点
+│       └── external/agents/[agentId]/invoke/            # 对外调用（API Key，不信任 cookie）
 │
 │   ├── middleware.ts              # 全局中间件（登录态+RBAC+页面重定向）
 │
@@ -146,19 +131,34 @@ src/
 ├── lib/
 │   ├── types.ts                  # 全局类型定义
 │   ├── api.ts                    # API 客户端封装
-│   ├── auth.ts                   # 鉴权核心（密码哈希/会话Token/Cookie/RBAC）
-│   ├── audit.ts                  # 审计核心（audit_logs 表/脱敏/recordAudit 统一写入）
-│   ├── litellm.ts                # LLM 统一调用入口（gateway/local/auto 三模式，直连优先）
+│   ├── db.ts                     # PostgreSQL 连接池 / queryDb
+│   ├── auth.ts access.ts roles.ts # 鉴权（密码哈希/会话 Token/Cookie）与 RBAC
+│   ├── audit.ts                  # 审计（audit_logs / 脱敏 / recordAudit）
+│   ├── litellm.ts                # LLM 统一入口（gateway/local/auto，直连优先；支持 tools/tool_calls）
 │   ├── llm/
-│   │   ├── types.ts              # 直连适配层类型（ProviderConfig / LlmUsage / NormalizedRequest）
+│   │   ├── types.ts              # 直连适配层类型（ProviderConfig / LlmMessage / LlmToolCall / NormalizedRequest）
 │   │   ├── provider/
-│   │   │   ├── index.ts          # provider → 适配器工厂（openai/azure 等）
-│   │   │   └── openai-compatible.ts # OpenAI 兼容协议 + Azure 适配器
-│   │   ├── usage.ts              # 本地调用记账（llm_usage_logs，成本按 models 单价计算）
-│   │   └── monitor.ts            # 监控时间范围解析（today/7d/30d/this_month）
-│   ├── agents.ts                 # Agent 发布核心（agents/agent_api_keys 表、API Key 生成与 sha256 哈希、对外鉴权、版本图解析）
-│   └── utils.ts                  # 通用工具函数 (cn 等)
+│   │   │   ├── index.ts          # provider → 适配器工厂
+│   │   │   └── openai-compatible.ts # OpenAI 兼容 + Azure 适配器（透传 tools、解析 tool_calls）
+│   │   ├── usage.ts              # 本地记账（llm_usage_logs，按 models 单价计算成本）
+│   │   ├── monitor.ts            # 监控时间范围解析
+│   │   └── structured-output.test.ts
+│   ├── agents.ts                 # 智能体 / API Key / Teams（agents、agent_api_keys、teams、team_members）
+│   ├── agent-tools.ts            # 对话工具集：内置 read/edit/terminal/preview + MCP 工具展开与执行
+│   ├── mcp-execute.ts            # MCP 连接类工具执行（执行路由与对话共用）+ input_schema 归一化
+│   ├── files.ts storage.ts       # 文件对象、上传/读取/删除、本地磁盘 / S3 存储
+│   ├── file-refs.ts file-parse.ts file-runtime.ts file-capability.ts file-maintenance.ts
+│   ├── code-exec.ts              # 沙箱执行（python / javascript）
+│   ├── safe-expr.ts              # 模板渲染与安全表达式求值
+│   ├── data-sources.ts data-source-status.ts mechanism*.ts  # 机理模型 / 数据源 / 灰度 / 指标 / 漂移
+│   ├── marketplace.ts            # 技能 / MCP 工具 / 工作流模板市场
+│   ├── scheduler.ts cron.ts      # 定时调度（跨实例锁与心跳）
+│   ├── llm-references.ts health.ts admin-pages.ts utils.ts
+│   ├── runtime/                  # 运行服务（REST / gRPC）
+│   └── formula/                  # 公式解析与求值
 │
+├── kernel/                       # 治理内核（场景准入/版本、策略与灰度、审批、检查点恢复、沙箱、配额、审计归档、保留…）
+├── scenarios/                    # 内置场景（expense 费用报销、canvas）
 └── hooks/                        # 自定义 Hooks
 ```
 
@@ -184,8 +184,9 @@ src/
 - **工具详情**: inputSchema 参数定义、今日调用量/成功率/平均耗时
 - **启用/禁用**: 一键切换工具状态
 - **调试面板**: 根据 schema 动态生成表单，执行并展示返回结果
-- **连接管理**: MCP Client 连接外部服务器（STDIO/SSE/Streamable HTTP）
+- **连接管理**: MCP Client 连接外部服务器（STDIO/SSE/Streamable HTTP）；智能体编辑页可直接新增连接（创建后自动勾选到当前智能体）
 - **连接状态**: 已连接/断开/错误，支持手动重连
+- **执行边界**: 机理工具真实执行；MCP 连接类工具当前为桩实现（`src/lib/mcp-execute.ts` 统一入口，接入 SDK 后替换）
 
 ### 4. Workflow 编排画布
 - **可视化画布**: 基于 React Flow，节点拖拽、连线、删除
@@ -204,14 +205,18 @@ src/
 - **Schema 迁移**: `engine.ts` ensureSchema 幂等 ALTER/CREATE，新增 node_runs 列（scope_path/container_id/branch_id/subgraph_depth/subgraph_instance_id/sub_workflow_id/parent_node_run_id）与 runs 列（parallel_count/total_branch_count/subgraph_count/active_branches）
 
 ### 5. 对话界面
-- **流式聊天**: 打字机效果的流式回复（模拟）
-- **工具调用卡片**: 展示工具名称、参数、执行状态、返回结果
+- **真实流式**: 通过 `chatCompletionStream` 直连模型服务并以 SSE 输出（非模拟）；会话与消息落 `chat_sessions` / `chat_messages`
+- **智能体选择**: 顶部下拉选择智能体并持久化到 `chat_sessions.agent_id`；顶部与空状态展示智能体头像、名称与描述（开场白），助手气泡使用智能体头像
+- **提示词优先级**: 请求 body `agent_id` > 会话绑定 > 默认系统提示词；智能体配置了 `prompt` 时覆盖系统提示词
+- **工具调用**: 智能体配置了 `builtin_tools` / `mcp_servers` 时，先非流式最多 4 轮「模型决策 → 执行工具 → 回填结果」，再输出最终答案；首轮失败（如模型不支持 tools）自动回退普通对话
+  - 内置工具：`read`（按 file_id 读文本）、`edit`（创建/覆盖文本并返回 file_id）、`terminal`（沙箱执行 python/javascript）、`preview`（返回文件预览链接）
+  - MCP 工具：按连接展开 `status=enabled` 的工具，`input_schema` 归一化为函数参数；执行走 `executeMcpConnectionTool`（尚未接入真实 MCP 客户端时返回可读桩错误）
+  - 工具执行仅对已登录且非 viewer 开放
 - **历史会话**: 侧边栏展示，支持新建/重命名/删除
-- **Agent 配置**: 模型别名 + 技能列表 + 工具列表 + 系统提示词
 
 ### 6. 系统设置
 - **Agent 配置**: 默认对话 Agent 的完整配置
-- **用户管理**: RBAC 角色（管理员/编辑者/查看者）
+- **用户管理**: RBAC 角色（管理员 admin / 成员 member / 查看者 viewer）
 - **系统状态**: 统计信息、服务状态概览
 
 ### 7. 成本监控 / 报表 (Cost Monitor, admin)
@@ -228,18 +233,20 @@ src/
 - **降级**: 查询异常时返回 500；前端各区块独立加载，单块失败不影响其他区块
 - **前端** (`/monitor`): recharts 仪表盘（数据源徽章「本地记账」、范围选择器、概览卡片、趋势图、模型分布、预算表、明细分页）
 
-### 8. Agent 发布 / 对外 API (Agent Publish)
+### 8. 智能体 / 对外 API (Agent Publish)
 - **数据表**: `agents`（meta/config/状态/发布版本）+ `agent_api_keys`（仅存 sha256 哈希 + 前缀，明文不落库）
+- **配置项** (`config`): `icon`（图片 data URL 或 emoji）、`prompt`（≤10000）、`callable`（可被其他智能体调用）、`mcp_servers`（连接 id 数组）、`builtin_tools`（read/edit/terminal/preview）、`input_schema`、`timeout_ms`、`model`（可选，纯提示词智能体使用的模型别名）
+- **工作流可选**: `agents.workflow_id` 可为空（迁移 037）；为空时该智能体为纯提示词智能体，对话或被 `agent_call` 调用时直接按提示词调用模型，不做工作流图解析
 - **状态机**: draft（草稿）→ published（已发布）→ unpublished（已下线）
-- **发布版本锁定**: 发布时可选指定版本号；未指定则优先档案已锁定版本 > 工作流当前版本；执行时按发布锁定版本取 `workflow_versions.graph_json`，取不到回退当前图（`resolveWorkflowGraph`）
+- **发布版本锁定**: 绑定工作流时，发布可选指定版本；未指定则优先档案已锁定版本 > 工作流当前版本；执行时按发布锁定版本取 `workflow_versions.graph_json`，取不到回退当前图（`resolveWorkflowGraph`）
 - **权限**: admin 全部；member 仅能管理自己创建的（`canManageAgent`）；viewer 只读（写操作 middleware 拦截 403）；已发布 Agent 创建 API Key 需 `member+`
 - **对外端点** (`/api/v1/external/agents/{id}/invoke`, 公开): 仅用 `Authorization: Bearer sk-agent-xxx` 或 `X-Api-Key` 鉴权，**不信任平台 cookie**；校验 key（enabled+未过期）→ agent 存在且 published → 2MB body 限制 → input_schema 校验 → 执行同步工作流（默认超时 90s）→ 成功后 `call_count+1`/`last_used_at`；失败语义：无/无效/禁用/过期 key→401，agent 缺失或未发布→404，参数错误→400，超时→500；整个调用链路入审计
 - **密钥安全**: 明文仅创建响应返回一次，前端给出立即保存提示；key_hash 用 sha256 存储，索引查询
-- **前端** (`/agents`): 列表（状态筛选/搜索/Key 数）、新建/编辑弹窗（input_schema JSON 编辑）、详情弹窗（发布/下线、调用示例 curl、API Key 创建/启停/吊销、调用次数）
+- **前端** (`/agents`): 列表（状态筛选/搜索/Key 数）；创建/编辑页：图标上传、名称≤20、提示词≤10000、可被调用开关、MCP Servers 多选（页内「添加 MCP Server」弹窗，创建后自动勾选）、内置工具多选、智能生成提示词、高级设置（input_schema/超时）；详情弹窗（发布/下线、调用示例 curl、API Key 创建/启停/吊销、调用次数）
 
 ### 9. 多智能体协作运行时 (Teams / Agent Call / Blackboard)
-- **AgentCall 节点** (`type='agent_call'`): 字段 `agent_id` / `input_mapping` / `output_mapping`（被调结果用 `{{__finalOutput__}}`）/ `share_blackboard`（默认 true）/ `error_strategy`（`abort` | `fallback` + `agent_fallback_value`）。运行到该节点时在**同一引擎进程内同步执行**被调 Agent 绑定的工作流（`executeAgentCallNode` 复用 `runChain`，**不走 HTTP/Bearer**），等待结束再继续。作用域隔离：新建独立子作用域，仅经 input/output mapping 进出，外层变量对被调方不可见。
-  - **内部调用 vs 外部调用**：内部 `agent_call` 允许 draft/published/unpublished 任意状态的 Agent，且不需要 API Key；外部 `/api/v1/external/agents/{id}/invoke` 仍要求 published + Bearer/Key 鉴权。二者图解析都遵循「发布锁定版本优先，回退当前图」（`resolveAgentGraph`）。
+- **AgentCall 节点** (`type='agent_call'`): 字段 `agent_id` / `input_mapping` / `output_mapping`（被调结果用 `{{__finalOutput__}}`）/ `share_blackboard`（默认 true）/ `error_strategy`（`abort` | `fallback` + `agent_fallback_value`）。运行到该节点时在**同一引擎进程内同步执行**：被调 Agent 绑定工作流时复用 `runChain` 执行工作流；未绑定工作流（纯提示词智能体）时按 `config.prompt` 直接调用模型（`executePromptAgentCall`），结果统一为 `{ output }` 供输出映射。两种模式都**不走 HTTP/Bearer**，等待结束再继续。作用域隔离：新建独立子作用域，仅经 input/output mapping 进出，外层变量对被调方不可见。
+  - **内部调用 vs 外部调用**：内部 `agent_call` 允许 draft/published/unpublished 任意状态的 Agent，且不需要 API Key；外部 `/api/v1/external/agents/{id}/invoke` 仍要求 published + Bearer/Key 鉴权。绑定工作流时，二者图解析都遵循「发布锁定版本优先，回退当前图」（`resolveAgentGraph`）。
   - 被调内部节点在 `workflow_node_runs` 带 `agent_id`/`agent_name`/`agent_instance_id`/`caller_node_run_id` 标记，agent_call 节点本身落一条 caller 记录；SSE `node_started/completed/failed` 同顶层 run 域，可下钻。
 - **Blackboard 节点** (`type='blackboard'`): 数据字段统一在 `data` 顶层：`action`（`set` | `get` | `append` | `merge` | `remove`）、`blackboard_key`（支持简单模板）、`value_expr`、`default_value`（get 缺键兜底）。**校验、节点输入构建、执行器三处必须读取完全相同的字段**。五种操作语义：`set`=覆盖写入；`append`=若 key 不存在先初始化为数组再 push；`merge`=deep object merge（**双方校验**：键现有值（不存在/null 除外）与传入值都必须为普通对象，任一方为 string/number/array/boolean 等非对象 → 抛错并指出实际类型，按 error_strategy 处理，run failed）；`remove`=删除 key（返回被删旧值）；`get`=只读（缺键返回 `default_value`）。**节点输出引用约定**：执行结果（set/append/merge/remove 的返回值、get 的读取值）写入节点自身变量，`{{<bbNodeId>}}` 即取到该值并可再被后续节点引用。`value_expr`/`default_value` 经 `evaluateExprOrConst` 求值：纯 `{{x}}` 取原值、混合模板渲染字符串、以 `{`/`[` 开头的字面量 JSON.parse 为结构化对象（供 merge/set/append）。任意节点可用 `{{blackboard.<key>}}` 或 `{{blackboard['key']}}` 读取（黑板 state 挂在根作用域 `vars.blackboard`，经词法链共享同一可变引用）。保存时校验：非法 `action` → 400（带节点 label+原因）；set/append/merge 缺 `value_expr` → 400；get/remove 缺 `blackboard_key` → 400。
 - **黑板隔离与持久化**：一次顶层协作 run 持有一块 `Blackboard`（`runId=rootRunId`），parallel 分支 / subgraph(share) / agent_call(默认) 共用；`share_blackboard=false` 的 agent_call 使用不持久化的独立黑板。每次读写落 `blackboard_ops`（run_id/team_id/op/key/value/by_node/by_agent），run 结束后保留可追溯；`workflow_runs` 详情接口返回 `blackboard_ops`。
@@ -254,7 +261,7 @@ src/
   | POST | `/api/v1/teams/:id/runs` | 用 coordinator 工作流发起团队协作 run（异步，返回 run_id），`run_kind='team'` 且带 team_id/root_run_id |
 - **引用保护**: 删除 Agent 前检查 `team_members` 与所有工作流图中的 `agent_call.agent_id`，命中即 409 并给出引用方；保存图时路由收集 `knownAgentIds` 异步校验 agent_call 引用存在，非法返回 400（`validateGraph` 同步校验结构：agent_id/key/action 必填）。
 - **审计**: `team.create/update/delete/member_add/member_remove/run`、`agent.call`（引擎内按调用结果记录）、`blackboard.op`（仅记录 op/key/by_node/by_agent，value 不进审计避免泄露；敏感值由 sanitizeAuditDetail 统一脱敏、大对象截断）。
-- **前端**: 节点库新增「调用 Agent」「黑板」两类，配置面板支持 Agent 下拉（取 `/api/v1/agents`）、mapping JSON、共享黑板、错误策略/fallback 与黑板 action/key/value/default；`/teams` 页面重做：团队 CRUD、成员增删、coordinator 设置、发起运行、运行详情（成员 Agent 节点下钻 + 黑板轨迹表格）。
+- **前端**: 节点库新增「调用 Agent」「黑板」两类，配置面板的 Agent 下拉只列 `config.callable=true` 的智能体（取 `/api/v1/agents`），并支持 mapping JSON、共享黑板、错误策略/fallback 与黑板 action/key/value/default；`/teams` 页面重做：团队 CRUD、成员增删、coordinator 设置、发起运行、运行详情（成员 Agent 节点下钻 + 黑板轨迹表格）。
 - **Schema 迁移**: `engine.ts` ensureSchema 幂等新增 blackboard_ops 表、workflow_runs(team_id/root_run_id/run_kind)、workflow_node_runs(agent_id/agent_name/caller_node_run_id/agent_instance_id) 及索引；`ensureTeamsSchema`（@/lib/agents）幂等建 team_members + teams 新列。
 
 ### 10. 多模态文件输入 (Files / Multimodal Input)
@@ -331,6 +338,15 @@ interface PaginatedResponse<T> {
 | PATCH | `/api/v1/agents/:id/keys/:keyId` | 启用/禁用 Key |
 | DELETE | `/api/v1/agents/:id/keys/:keyId` | 吊销 Key |
 | POST | `/api/v1/external/agents/:agentId/invoke` | 对外调用（API Key 鉴权，公开） |
+| GET/POST | `/api/v1/chat/sessions` | 会话列表 / 新建（可带 `agent_id`） |
+| GET/PATCH/DELETE | `/api/v1/chat/sessions/:id` | 会话详情 / 重命名或切换智能体 / 删除 |
+| GET | `/api/v1/chat/sessions/:id/messages` | 会话消息列表 |
+| POST | `/api/v1/chat/chat` | 流式对话（SSE；body: messages/model/agent_id） |
+| GET/POST | `/api/v1/workflows` | 工作流列表 / 新建 |
+| GET/PUT/DELETE | `/api/v1/workflows/:id` | 详情 / 保存（含图校验）/ 删除（含引用保护） |
+| POST | `/api/v1/workflows/:id/run` | 运行工作流（同步或异步） |
+| GET | `/api/v1/workflows/stream` | 运行事件 SSE |
+| GET/POST | `/api/v1/workflows/:id/schedules` | 定时调度列表 / 新建 |
 | GET/POST | `/api/v1/teams` | 团队列表 / 新建（member+） |
 | GET/PUT/DELETE | `/api/v1/teams/:id` | 团队详情/更新/删除（删除级联成员） |
 | GET/POST | `/api/v1/teams/:id/members` | 成员列表 / 添加成员 |
@@ -390,8 +406,7 @@ pnpm run start                # 启动 .next/standalone/server.js，默认 0.0.0
 - 成本记账表 `llm_usage_logs` 由 `migrations/002_llm_usage_logs.sql` 创建（`pnpm run db:init` 幂等执行）。
 - 建表：`pnpm run db:init` 建基础表；users/teams/audit/agents/marketplace/工作流扩展列等由应用 `ensureSchema()` 在首次启动/登录时幂等补齐。
 - 播种：仅自动播种管理员 `admin@platform.local / Admin@2026` 与默认团队 `t-default`（`ensureAuthSchema()`，首次登录触发）、`app_settings` 默认行（惰性）；models/model_aliases/wf-default 不自动播种，需界面新增或外部灌 SQL。
-- Windows 一键脚本与详细说明见 `deploy/windows/`（start.bat / stop.bat / restart.bat / README_Windows部署.md）。
-- 部署相关脚本：`scripts/postbuild-standalone.mjs`（补齐 standalone 产物）、`scripts/start-standalone.mjs`（加载 .env + 启动前校验 + 启动）、`scripts/db-init.mjs`（执行 migrations）。
+- 部署相关脚本：`scripts/postbuild-standalone.mjs`（补齐 standalone 产物）、`scripts/start-standalone.mjs`（加载 .env + 启动前校验 + 启动，跨平台）、`scripts/db-init.mjs`（执行 migrations）、`scripts/gen-scenarios.mjs`（生成内置场景注册表）。
 
 ## 开发规范
 
@@ -405,6 +420,6 @@ pnpm run start                # 启动 .next/standalone/server.js，默认 0.0.0
 ## 关键技术点
 
 1. **Hydration 安全**: 所有客户端组件使用 `'use client'` 指令
-2. **流式输出**: 对话模块采用模拟流式输出，真实接入后可替换为 SSE
-3. **桩实现**: FastMCP/LangGraph 等第三方集成仍为可运行的桩实现，保留接口契约；LLM 直连真实厂商（`src/lib/llm/provider/*`）是默认且唯一的生产路径，LiteLLM 网关仅作历史兼容保留
+2. **流式输出**: 对话通过 `chatCompletionStream` 直连模型并以 SSE 输出；工作流运行事件同样走 SSE
+3. **桩边界**: MCP 客户端调用（`mcp-execute.ts`）仍为可运行的桩实现，保留接口契约；内置工具与 LLM 直连（`src/lib/llm/provider/*` + tools/tool_calls）均为真实实现，LiteLLM 网关仅作历史兼容保留
 4. **类型安全**: 前后端共享类型定义，API 响应有明确类型

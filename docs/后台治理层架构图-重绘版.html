@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>后台治理层架构图（重绘版）</title>
+<style>
+  :root{
+    --ink:#0f172a;
+    --muted:#64748b;
+    --line:#e2e8f0;
+    --panel:#ffffff;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;}
+  body{
+    font-family:"Microsoft YaHei","PingFang SC","Hiragino Sans GB","Noto Sans CJK SC",sans-serif;
+    background:
+      radial-gradient(1200px 600px at 15% -10%, #eef2ff 0%, transparent 60%),
+      radial-gradient(1000px 500px at 95% 0%, #fff1f2 0%, transparent 55%),
+      #f8fafc;
+    color:var(--ink);
+    padding:34px 26px 46px;
+  }
+  .page{max-width:1460px;margin:0 auto;}
+
+  /* ---------- header ---------- */
+  .doc-head{margin-bottom:22px;}
+  .doc-head h1{
+    font-size:26px;line-height:1.25;margin:0 0 6px;
+    letter-spacing:.5px;
+  }
+  .doc-head h1 em{font-style:normal;color:#4f46e5;}
+  .doc-head .sub{margin:0 0 14px;color:var(--muted);font-size:13.5px;}
+  .legend{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;font-size:12.5px;color:#475569;}
+  .lg{display:inline-flex;align-items:center;gap:7px;}
+  .lg i{display:inline-block;width:26px;height:0;border-top:3px solid #94a3b8;}
+  .lg.dash i{border-top:3px dotted #fb7185;}
+  .lg.untrust i{width:14px;height:14px;border:2px dashed #d97706;border-radius:4px;background:#fffbeb;}
+  .lg.cross i{width:14px;height:14px;border-radius:4px;background:linear-gradient(90deg,#fecaca,#fef2f2);border:1px dashed #ef4444;}
+
+  /* ---------- board ---------- */
+  .board-wrap{overflow-x:auto;padding-bottom:6px;}
+  .arch{
+    display:grid;
+    grid-template-columns:246px minmax(760px,1fr) 214px;
+    gap:18px;
+    align-items:stretch;
+    min-width:1180px;
+  }
+
+  /* ---------- rails ---------- */
+  .rail{border-radius:16px;padding:14px 14px 16px;display:flex;flex-direction:column;}
+  .rail-left{
+    background:linear-gradient(180deg,#f5f3ff 0%,#eef2ff 100%);
+    border:1px solid #ddd6fe;
+    box-shadow:0 8px 24px -18px rgba(79,70,229,.55);
+  }
+  .rail-right{
+    background:linear-gradient(180deg,#fff1f2 0%,#fef2f2 100%);
+    border:1px solid #fecdd3;
+    box-shadow:0 8px 24px -18px rgba(225,29,72,.55);
+  }
+  .rail-title{font-size:14px;font-weight:800;letter-spacing:.5px;}
+  .rail-sub{font-size:11px;color:#9f1239;margin-top:2px;letter-spacing:.4px;}
+  .rail-cards{flex:1;display:flex;flex-direction:column;justify-content:space-around;gap:12px;margin-top:12px;}
+  .rail-card{
+    background:#fff;border:1px solid #ede9fe;border-radius:11px;padding:11px 12px;
+    box-shadow:0 2px 8px -6px rgba(30,41,59,.25);
+  }
+  .rail-card b{display:block;font-size:13px;margin-bottom:4px;color:#312e81;}
+  .rail-card span{display:block;font-size:11.5px;line-height:1.55;color:#64748b;}
+  .rail-card .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:1px;}
+
+  /* right audit channel */
+  .audit-body{
+    flex:1;display:flex;flex-direction:column;justify-content:space-around;
+    margin-top:14px;margin-left:6px;padding-left:15px;
+    border-left:2px dotted #fb7185;
+  }
+  .audit-item{position:relative;padding:6px 4px;}
+  .audit-item::before{
+    content:"";position:absolute;left:-20px;top:14px;width:9px;height:9px;border-radius:50%;
+    background:#e11d48;border:2px solid #fff;box-shadow:0 0 0 1px #fda4af;
+  }
+  .audit-item b{display:block;font-size:12.5px;color:#9f1239;margin-bottom:2px;}
+  .audit-item span{font-size:11px;color:#881337;opacity:.8;line-height:1.45;}
+  .audit-foot{
+    margin-top:12px;font-size:10.5px;color:#9f1239;text-align:center;
+    border-top:1px dashed #fda4af;padding-top:9px;letter-spacing:.3px;
+  }
+
+  /* ---------- flow ---------- */
+  .flow{display:flex;flex-direction:column;}
+  .row{
+    --c:#475569;--soft:#f8fafc;
+    display:grid;grid-template-columns:118px 1fr;gap:12px;
+    background:var(--soft);
+    border:1px solid #e8edf4;border-radius:14px;
+    padding:10px;
+  }
+  .tag{
+    background:var(--c);color:#fff;border-radius:10px;
+    display:flex;flex-direction:column;justify-content:center;align-items:center;
+    padding:8px 6px;font-size:13px;font-weight:800;letter-spacing:.3px;line-height:1.3;text-align:center;
+  }
+  .tag small{display:block;font-weight:500;font-size:10.5px;opacity:.85;margin-top:5px;letter-spacing:0;}
+  .tag .untrust{
+    margin-top:6px;background:#fff;color:#b45309;border-radius:999px;
+    font-size:10px;font-weight:700;padding:2px 9px;letter-spacing:0;
+  }
+  .cards{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch;}
+  .card{
+    flex:1 1 104px;background:#fff;border:1px solid #e5e7eb;
+    border-top:3px solid var(--c);border-radius:9px;
+    padding:10px 8px;text-align:center;font-size:12.5px;color:#1f2937;
+    box-shadow:0 1px 2px rgba(15,23,42,.04);
+  }
+  .cards.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:stretch;}
+  .subpanel{background:#fff;border:1px solid #e5e7eb;border-radius:11px;padding:9px;display:flex;flex-direction:column;}
+  .subpanel-title{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:800;color:var(--c);margin-bottom:8px;}
+  .subpanel-title::before{content:"";width:9px;height:9px;border-radius:3px;background:var(--c);display:inline-block;}
+  .subpanel .cards .card{background:var(--soft);border-top:none;border:1px solid #eef2f7;box-shadow:none;}
+
+  .flow-arrow{
+    height:24px;display:flex;align-items:center;justify-content:center;
+    color:#94a3b8;font-size:12px;margin-left:130px;
+  }
+  .flow-arrow::before{content:"";width:2px;height:13px;background:#cbd5e1;margin-right:5px;}
+  .flow-arrow span{line-height:1;}
+
+  /* colors per layer */
+  .row.ui{--c:#2563eb;--soft:#eff6ff;}
+  .row.mem{--c:#0891b2;--soft:#ecfeff;}
+  .row.model{--c:#d97706;--soft:#fffbeb;border-style:dashed;border-color:#fcd34d;}
+  .row.model .card{border-style:dashed;border-top-style:solid;}
+  .row.gate{--c:#7c3aed;--soft:#f5f3ff;}
+  .row.policy{--c:#4338ca;--soft:#eef2ff;}
+  .row.policy .subpanel:first-child{--c:#4338ca;--soft:#eef2ff;}
+  .row.policy .subpanel:last-child{--c:#0f766e;--soft:#f0fdfa;}
+  .row.cost{--c:#16a34a;--soft:#f0fdf4;}
+  .row.state{--c:#1d4ed8;--soft:#eff6ff;}
+  .row.event{--c:#db2777;--soft:#fdf2f8;}
+  .row.exec{--c:#0e7490;--soft:#ecfeff;}
+  .row.data{--c:#a16207;--soft:#fefce8;}
+  .row.ext{--c:#64748b;--soft:#f8fafc;border-style:dashed;background:#f8fafc;}
+
+  .row.split{display:grid;grid-template-columns:118px 1fr;gap:12px;}
+  .row.split > .cards{display:grid;grid-template-columns:0.82fr 1.18fr;gap:10px;align-items:stretch;}
+
+  .chipset{display:flex;flex-wrap:wrap;gap:7px;}
+  .chip{
+    background:#fff;border:1px solid #e2e8f0;border-radius:999px;
+    padding:5px 11px;font-size:11.5px;color:#334155;white-space:nowrap;
+  }
+  .muted-note{font-size:11px;color:#94a3b8;margin-top:7px;}
+
+  /* external */
+  .row.ext .card{background:#fff;border:1px dashed #cbd5e1;border-top-style:solid;color:#64748b;}
+  .row.ext .muted-note{color:#94a3b8;}
+
+  /* ---------- security band ---------- */
+  .security{
+    margin-top:18px;border:1px dashed #ef4444;border-radius:14px;
+    background:linear-gradient(90deg,#fef2f2 0%,#fff1f2 60%,#fff7f7 100%);
+    padding:14px 18px;display:flex;flex-wrap:wrap;align-items:center;gap:14px 20px;
+  }
+  .security .label{font-weight:800;color:#b91c1c;white-space:nowrap;font-size:13.5px;letter-spacing:.3px;}
+  .security .label small{display:block;font-weight:500;font-size:10.5px;color:#dc2626;opacity:.8;margin-top:2px;letter-spacing:0;}
+  .security .chips{display:flex;flex-wrap:wrap;gap:9px;}
+  .security .chips span{
+    background:#fff;border:1px solid #fecaca;color:#7f1d1d;
+    border-radius:999px;padding:6px 13px;font-size:12.5px;
+  }
+
+  .foot{
+    margin-top:20px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;
+    font-size:11.5px;color:#94a3b8;
+  }
+
+  @media print{
+    body{background:#fff;padding:10px;}
+    .board-wrap{overflow:visible;}
+    .arch{min-width:0;}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="doc-head">
+    <h1>后台治理层架构 <em>（重绘版）</em></h1>
+    <p class="sub">基线：《画布工作流演进为后台治理层-设计方案》 · 依据差距梳理补齐缺失能力，审计与观测改为贯穿式旁路</p>
+    <div class="legend">
+      <span class="lg"><i></i>主链路（自下而上/自上而下的处置流）</span>
+      <span class="lg dash"><i></i>旁路 / 横切能力</span>
+      <span class="lg untrust"><i></i>模型层（不可信）</span>
+      <span class="lg cross"><i></i>贯穿所有层</span>
+    </div>
+  </header>
+
+  <div class="board-wrap">
+    <div class="arch">
+
+      <!-- ================= 左：控制面 ================= -->
+      <aside class="rail rail-left">
+        <div class="rail-title">控制面</div>
+        <div class="rail-cards">
+          <div class="rail-card">
+            <b><span class="dot" style="background:#7c3aed"></span>能力注册与准入</b>
+            <span>工具目录 · 场景包 · 能力令牌 · 版本与灰度</span>
+          </div>
+          <div class="rail-card">
+            <b><span class="dot" style="background:#2563eb"></span>发布控制面</b>
+            <span>版本 · 灰度 · 回滚 · kill switch</span>
+          </div>
+          <div class="rail-card">
+            <b><span class="dot" style="background:#0d9488"></span>质量闭环</b>
+            <span>评测 · 反馈标注 · 数据回流</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- ================= 中：主链路 ================= -->
+      <main class="flow">
+
+        <!-- 1 交互层 -->
+        <section class="row ui">
+          <div class="tag">交互层<small>用户入口</small></div>
+          <div class="cards">
+            <div class="card">聊天框</div>
+            <div class="card">审批卡</div>
+            <div class="card">执行结果</div>
+            <div class="card">异常详情</div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 2 上下文与记忆 -->
+        <section class="row mem">
+          <div class="tag">上下文与记忆<small>新增</small></div>
+          <div class="cards">
+            <div class="card">会话状态</div>
+            <div class="card">长期记忆</div>
+            <div class="card">知识检索</div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 3 模型层 -->
+        <section class="row model">
+          <div class="tag">模型层<span class="untrust">不可信</span></div>
+          <div class="cards">
+            <div class="card">意图理解</div>
+            <div class="card">任务规划</div>
+            <div class="card">生成行动提议</div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 4 提议契约与校验闸门 -->
+        <section class="row gate">
+          <div class="tag">提议契约与校验闸门<small>新增</small></div>
+          <div class="cards">
+            <div class="card">schema 校验</div>
+            <div class="card">缺必填重试</div>
+            <div class="card">非法提议退回</div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 5 策略仲裁层（两段） -->
+        <section class="row policy">
+          <div class="tag">策略仲裁层<small>拆分为两段</small></div>
+          <div class="cards grid2">
+            <div class="subpanel">
+              <div class="subpanel-title">平台治理</div>
+              <div class="cards">
+                <div class="card">身份</div>
+                <div class="card">权限</div>
+                <div class="card">开关</div>
+              </div>
+            </div>
+            <div class="subpanel">
+              <div class="subpanel-title">业务规则</div>
+              <div class="cards">
+                <div class="card">金额</div>
+                <div class="card">工艺机理</div>
+                <div class="card">安全联锁</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 6 配额与成本 -->
+        <section class="row cost">
+          <div class="tag">配额与成本<small>新增</small></div>
+          <div class="cards">
+            <div class="card">预扣</div>
+            <div class="card">计量</div>
+            <div class="card">成本看板</div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 7 事件与触发 + 状态机与审批层 -->
+        <section class="row split">
+          <div class="tag">状态机与审批层<small>执行前闸门</small></div>
+          <div class="cards">
+            <div class="subpanel" style="--c:#db2777;--soft:#fdf2f8">
+              <div class="subpanel-title">事件与触发</div>
+              <div class="chipset">
+                <span class="chip">事件订阅</span>
+                <span class="chip">去重与水位</span>
+                <span class="chip">定时与批量</span>
+              </div>
+              <div class="muted-note">旁路触发 → 直接驱动实例与审批</div>
+            </div>
+            <div class="subpanel" style="--c:#1d4ed8;--soft:#eff6ff">
+              <div class="subpanel-title">状态机与审批</div>
+              <div class="cards">
+                <div class="card">状态持久化</div>
+                <div class="card">审批任务</div>
+                <div class="card">人工确认</div>
+                <div class="card">补偿与对账</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 8 执行器层 -->
+        <section class="row exec">
+          <div class="tag">执行器层<small>确定性动作</small></div>
+          <div class="cards">
+            <div class="card">沙箱</div>
+            <div class="card">幂等</div>
+            <div class="card">限幅</div>
+            <div class="card">重试</div>
+            <div class="card">熔断</div>
+            <div class="card">回读校验</div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 9 数据访问治理 -->
+        <section class="row data">
+          <div class="tag">数据访问治理<small>新增</small></div>
+          <div class="cards">
+            <div class="card">SQL 校验</div>
+            <div class="card">行级权限</div>
+            <div class="card">列脱敏</div>
+            <div class="card">扫描预算</div>
+            <div class="card">查询审计</div>
+          </div>
+        </section>
+
+        <div class="flow-arrow"><span>▼</span></div>
+
+        <!-- 10 外部确定性系统 -->
+        <section class="row ext">
+          <div class="tag" style="background:#64748b">外部确定性系统<small>保留位置，不展开</small></div>
+          <div class="cards">
+            <div class="card">MES</div>
+            <div class="card">ERP</div>
+            <div class="card">PLC</div>
+            <div class="card">财务系统</div>
+          </div>
+        </section>
+
+      </main>
+
+      <!-- ================= 右：审计与观测（旁路） ================= -->
+      <aside class="rail rail-right">
+        <div class="rail-title">审计与观测</div>
+        <div class="rail-sub">旁路 · 贯穿所有层（不再置于底层）</div>
+        <div class="audit-body">
+          <div class="audit-item">
+            <b>全链路日志</b>
+            <span>trace_id · run_events</span>
+          </div>
+          <div class="audit-item">
+            <b>指标</b>
+            <span>成功率 · 时延 · 成本</span>
+          </div>
+          <div class="audit-item">
+            <b>告警</b>
+            <span>死信 · 超时 · 异常</span>
+          </div>
+          <div class="audit-item">
+            <b>回放</b>
+            <span>事件重投 · 审计校验</span>
+          </div>
+        </div>
+        <div class="audit-foot">各层写入 → 只追加账本</div>
+      </aside>
+
+    </div>
+  </div>
+
+  <!-- ================= 底部：安全与隔离（贯穿） ================= -->
+  <div class="security">
+    <div class="label">
+      安全与隔离
+      <small>贯穿所有层</small>
+    </div>
+    <div class="chips">
+      <span>凭据保管</span>
+      <span>租户边界</span>
+      <span>注入防护</span>
+      <span>输出过滤</span>
+    </div>
+  </div>
+
+  <div class="foot">
+    <span>来源：docs/画布工作流演进为后台治理层-设计方案.md · 差距梳理补齐</span>
+    <span>静态架构图 · 可直接在浏览器打开 / 打印为 PDF</span>
+  </div>
+
+</div>
+</body>
+</html>
