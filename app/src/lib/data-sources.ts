@@ -370,7 +370,7 @@ export async function fetchDataSourceValues(
   const timeoutMs = Math.max(1, toNumber(source.timeout_ms) ?? 5000);
   const retries = Math.max(0, toNumber(source.max_retries) ?? 0);
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const auth = resolveAuthHeaders(String(source.auth_type || 'none'), source.auth_ref as string | null);
+  const auth = await resolveAuthHeaders(String(source.auth_type || 'none'), source.auth_ref as string | null);
 
   let url = `${baseUrl.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
   const query = opts.query ?? {};

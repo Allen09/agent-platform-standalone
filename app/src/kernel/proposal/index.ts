@@ -12,12 +12,14 @@ import type {
 import { KernelError } from '../errors';
 import type { KernelErrorCode } from '../errors';
 import { createAuditApi } from '../audit';
+import { UNTRUSTED_SYSTEM_NOTICE, detectInjection, wrapUntrusted } from '../security';
 import { arbitratePolicy, loadPolicyFromDb } from '../policy';
 import { findAdmittedPack } from '../registry';
 import { resolveScenarioVersion } from '../scenario/versions';
 import { createKernelContext, startScenario } from '../runtime';
 import { newId, sha256, stableStringify } from '../util';
 import { validateProposalInput, collectSchemaErrors } from '../scenario/input-contract';
+import { requireQualityGate } from '../quality';
 import { mergeProposalContract } from './contract';
 import { applyParamsConstraint, planParamsConstraint, stripOptionalNulls } from './output-schema';
 
@@ -404,6 +406,28 @@ async function selectPolicy(
 }
 
 /**
+ * 置信度闸门（纯函数）：低于阈值时不允许直接放行，强制转人工确认。
+ * 只降级 allow；require_approval / reject 保持不变。判据与提示文案集中在这里，便于单测。
+ */
+export function applyConfidenceGate(
+  arbitration: PolicyArbitration,
+  confidence: number | null,
+  threshold: number,
+  fallbackApprover: Role = 'admin',
+): PolicyArbitration {
+  if (arbitration.decision !== 'allow' || confidence === null || confidence >= threshold) {
+    return arbitration;
+  }
+  return {
+    ...arbitration,
+    decision: 'require_approval',
+    approvalRequiredBy: arbitration.approvalRequiredBy ?? fallbackApprover,
+    softBlocked: true,
+    constraintNote: `模型置信度 ${confidence.toFixed(2)} 低于阈值 ${threshold.toFixed(2)}，转人工确认`,
+  };
+}
+
+/**
  * 纯求值：选策略 → 三态仲裁 → 置信度降级。
  * 不写库、不建实例、不开审批单，供真仲裁与抽取期的策略预判共用，保证两处口径一致。
  */
@@ -421,7 +445,7 @@ async function evaluateArbitration(
   tenantId: string,
 ): Promise<{ policy: ManifestPolicy; arbitration: PolicyArbitration }> {
   const policy = await selectPolicy(manifest, proposal.tool, tenantId);
-  let arbitration = await arbitratePolicy(
+  const arbitration = await arbitratePolicy(
     policy,
     {
       ...proposal.params,
@@ -442,17 +466,13 @@ async function evaluateArbitration(
   const confidenceRaw = proposal.content?.confidence;
   const confidence =
     typeof confidenceRaw === 'number' && Number.isFinite(confidenceRaw) ? confidenceRaw : null;
-  const threshold = confidenceThreshold();
-  if (arbitration.decision === 'allow' && confidence !== null && confidence < threshold) {
-    arbitration = {
-      ...arbitration,
-      decision: 'require_approval',
-      approvalRequiredBy: arbitration.approvalRequiredBy ?? policy.approver_role ?? 'admin',
-      softBlocked: true,
-      constraintNote: `模型置信度 ${confidence.toFixed(2)} 低于阈值 ${threshold.toFixed(2)}，转人工确认`,
-    };
-  }
-  return { policy, arbitration };
+  const gated = applyConfidenceGate(
+    arbitration,
+    confidence,
+    confidenceThreshold(),
+    policy.approver_role ?? 'admin',
+  );
+  return { policy, arbitration: gated };
 }
 
 /**
@@ -775,6 +795,17 @@ export async function executeProposal(
       });
     }
   }
+
+  // 提案执行前置质量闸门：配置了 gate 的提示词/工具类提案必须先通过回归
+  await requireQualityGate({
+    tenantId,
+    targetType: 'proposal',
+    targetKey: proposalId,
+    candidateVersion: String(proposal.revision),
+    actor,
+    scenarioKey: proposal.scenarioKey,
+    fallback: { targetType: 'scenario', targetKey: proposal.scenarioKey },
+  });
 
   const claimed = await queryDb<ProposalRow>(
     `UPDATE kernel_proposals
@@ -1144,9 +1175,30 @@ export async function extractProposal(input: {
   const complete = input.completer ?? chatCompletion;
   const tenantId = input.actor.tenantId ?? input.actor.teamId ?? 't-default';
   const audit = createAuditApi({ scenarioKey: input.scenarioKey, tenantId });
+
+  // 注入防护：高危输入直接拒绝抽取，避免把恶意指令喂给模型
+  const injection = detectInjection(input.message);
+  if (injection.blocked) {
+    await audit.append({
+      category: 'denied',
+      action: 'proposal.injection_blocked',
+      result: 'denied',
+      actor: { id: input.actor.id, role: input.actor.role },
+      payload: { rules: injection.findings.map((item) => item.rule) },
+    }).catch(() => undefined);
+    throw new KernelError('PROPOSAL_INVALID', '输入包含疑似提示词注入指令，已拒绝抽取');
+  }
+
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-    { role: 'system', content: system },
-    { role: 'user', content: input.message },
+    { role: 'system', content: `${system}\n${UNTRUSTED_SYSTEM_NOTICE}` },
+    {
+      role: 'user',
+      content: wrapUntrusted({
+        source: 'user',
+        sourceId: input.actor.id,
+        content: input.message,
+      }),
+    },
   ];
 
   const MAX_ATTEMPTS = 2;
@@ -1316,6 +1368,8 @@ export async function extractProposal(input: {
         contract_source: contract.source,
         contract_digest: contract.digest,
         contract_fields: contractFields,
+        // 落库前已通过 validateProposalShape + 工具入参契约校验（记录结论用于详情页展示）
+        schema_valid: true,
         scenario_version: pack.manifest.version,
       },
       reasoning: typeof outcome.parsed.reasoning === 'string' ? outcome.parsed.reasoning : null,

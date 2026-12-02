@@ -1,4 +1,5 @@
 import { KernelError, type KernelErrorCode } from '../../errors';
+import { isSecretRefError, resolveSecretRef } from '../../security';
 
 /**
  * 外部确定性系统适配器「契约」。
@@ -13,7 +14,7 @@ import { KernelError, type KernelErrorCode } from '../../errors';
  * 内核只认本文件的类型与错误分类。
  */
 
-export type ExternalProtocol = 'http' | 'modbus-tcp';
+export type ExternalProtocol = 'http' | 'modbus-tcp' | 'postgres';
 
 export type ExternalOperation = 'read' | 'write' | 'health';
 
@@ -134,33 +135,39 @@ export interface ExternalRequestPayload {
   match?: Record<string, string>;
   /** HTTP 返回结构期望 */
   expect?: ExternalExpectation;
+  /** Postgres：只读 SQL（read 操作）与参数；不做业务字段映射 */
+  sql?: string;
+  params?: unknown[];
+  max_rows?: number;
 }
 
 export interface ExternalConnectionSpec {
   tenantId: string;
 }
 
-/** 凭据引用只允许 env:NAME；返回明文仅用于本次调用，禁止写入日志/存储 */
-export function resolveCredentialRef(ref: string | null | undefined): string | null {
+/**
+ * 凭据引用统一交给内核 `resolveSecretRef()`：支持 `env:NAME` 与 `secret:KEY[@N]`。
+ * 返回明文仅用于本次调用，禁止写入日志/存储。
+ */
+export async function resolveCredentialRef(
+  ref: string | null | undefined,
+  ctx: { tenantId?: string; purpose?: string } = {},
+): Promise<string | null> {
   if (ref === null || ref === undefined || ref === '') return null;
-  const trimmed = String(ref).trim();
-  const match = /^env:([A-Z][A-Z0-9_]*)$/.exec(trimmed);
-  if (!match) {
-    throw new ExternalAdapterError(
-      'config',
-      `凭据引用非法：只允许 env:NAME（收到 ${trimmed.slice(0, 40)}）`,
-      { credential_ref: trimmed.slice(0, 40) },
-    );
+  try {
+    return await resolveSecretRef(ref, {
+      tenantId: ctx.tenantId,
+      purpose: ctx.purpose ?? 'external.connection',
+    });
+  } catch (err) {
+    if (isSecretRefError(err)) {
+      throw new ExternalAdapterError('config', err.message, {
+        credential_ref: String(ref).trim().slice(0, 40),
+        ...(err.details ?? {}),
+      });
+    }
+    throw err;
   }
-  const value = process.env[match[1]];
-  if (!value) {
-    throw new ExternalAdapterError(
-      'config',
-      `凭据引用的环境变量未设置：${match[1]}`,
-      { credential_ref: trimmed, env: match[1] },
-    );
-  }
-  return value;
 }
 
 const SECRET_KEY_RE = /(secret|password|passwd|token|api[-_]?key|authorization|credential)/i;
@@ -177,15 +184,20 @@ export function assertNoPlaintextSecrets(config: Record<string, unknown>, path =
       continue;
     }
     if (!SECRET_KEY_RE.test(key)) continue;
-    if (typeof value !== 'string' || value.startsWith('env:')) continue;
+    if (
+      typeof value !== 'string'
+      || value.startsWith('env:')
+      || value.startsWith('envvar:')
+      || value.startsWith('secret:')
+    ) continue;
     throw new ExternalAdapterError(
       'config',
-      `连接参数 ${where} 疑似明文凭据；连接参数只允许放非敏感配置，凭据请用 credential_ref=env:NAME`,
+      `连接参数 ${where} 疑似明文凭据；连接参数只允许放非敏感配置，凭据请用 credential_ref=env:NAME 或 secret:KEY`,
       { field: where },
     );
   }
 }
 
 export function isExternalProtocol(value: unknown): value is ExternalProtocol {
-  return value === 'http' || value === 'modbus-tcp';
+  return value === 'http' || value === 'modbus-tcp' || value === 'postgres';
 }

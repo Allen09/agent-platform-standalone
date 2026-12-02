@@ -151,6 +151,18 @@ export function createQuotaApi(input: {
       );
     },
 
+    async settle(reservation: QuotaReservation, actual: number): Promise<void> {
+      const amount = Number.isFinite(actual) && actual > 0 ? actual : 0;
+      await queryDb(
+        `UPDATE kernel_quota_usage
+         SET reserved = GREATEST(reserved - $3, 0),
+             consumed = consumed + $4,
+             updated_at = NOW()
+         WHERE id = $1 AND policy_id = $2 AND tenant_id = $5`,
+        [reservation.id, reservation.policyId, reservation.amount, amount, tenantId],
+      );
+    },
+
     async check(metric) {
       const policies = await policiesFor(metric);
       const policy = policies[0];

@@ -111,6 +111,27 @@ export function createMeterApi(input: {
       );
     },
 
+    async settle(reservation, actual) {
+      const amount = Number.isFinite(actual) && actual > 0 ? actual : 0;
+      await queryDb(
+        `WITH moved AS (
+           UPDATE kernel_usage_reservations
+           SET status = 'committed', amount = $3, updated_at = NOW()
+           WHERE id = $1 AND tenant_id = $2 AND status = 'reserved'
+           RETURNING metric, amount, scenario_key, instance_id, window_start
+         )
+         UPDATE kernel_usage_ledger l
+         SET reserved = GREATEST(l.reserved - $4, 0),
+             consumed = l.consumed + $3,
+             updated_at = NOW()
+         FROM moved
+         WHERE l.tenant_id = $2 AND l.scenario_key = moved.scenario_key
+           AND l.instance_id = moved.instance_id AND l.metric = moved.metric
+           AND l.window_start = moved.window_start`,
+        [reservation.id, tenantId, amount, reservation.amount],
+      );
+    },
+
     async record(metric, amount) {
       if (!Number.isFinite(amount) || amount <= 0) return;
       const instanceId = scopeOf();

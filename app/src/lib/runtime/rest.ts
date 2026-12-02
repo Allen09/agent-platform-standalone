@@ -151,7 +151,7 @@ export async function callRestRuntime(input: RuntimeCallInput): Promise<RuntimeC
   const fetchImpl = input.fetchImpl ?? fetch;
   const retryDelayMs = input.retryDelayMs ?? 150;
 
-  const auth = resolveAuthHeaders(runtime.auth_type, runtime.auth_ref);
+  const auth = await resolveAuthHeaders(runtime.auth_type, runtime.auth_ref);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...runtime.headers,
@@ -277,7 +277,7 @@ export async function checkRestHealth(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const started = Date.now();
   try {
-    const auth = resolveAuthHeaders(runtime.auth_type, runtime.auth_ref);
+    const auth = await resolveAuthHeaders(runtime.auth_type, runtime.auth_ref);
     const response = await fetchImpl(url, {
       method: String(runtime.health_method || 'GET').toUpperCase(),
       headers: { ...runtime.headers, ...auth.headers },

@@ -4,8 +4,10 @@ import { queryDb } from '@/lib/db';
 import {
   createKernelContext,
   findAdmittedPack,
+  findTaskPlanRunByApproval,
   invokeHandler,
   listAdmittedPacks,
+  resumeTaskPlanAfterApproval,
   type ApprovalRecord,
   type KernelActor,
   type KernelContext,
@@ -117,17 +119,49 @@ export async function decideApproval(
     expectedVersion: input.expectedVersion,
   });
 
-  const resume = approval.runId.startsWith('krun_')
-    ? await resumeKernelHuman(ctx, approval, input)
-    : approval.runId.startsWith('flow:')
-      ? // 声明式流程的形态 E：审批落账后由 approval_handler 收敛，没有画布 run 需要恢复。
-        { success: true, runId: approval.runId, status: 'flow' }
-      : await resumeFromHuman(approval.runId, approval.nodeId, {
-          decision: approval.status === 'approved' ? 'approved' : 'rejected',
-          comment: input.comment,
-          modifications: input.modifications ?? {},
-          approvedBy: ctx.actor.system ? 'system:timeout' : ctx.actor.id,
-        });
+  // 任务规划器停在审批：按审批结论续跑计划；这不是画布 run，不能走旧 resumeFromHuman
+  let planRun: Awaited<ReturnType<typeof findTaskPlanRunByApproval>> = null;
+  try {
+    planRun = await findTaskPlanRunByApproval(ctx.tenantId, approval.id);
+  } catch (err) {
+    console.warn(
+      '[kernel/approval] load task plan failed:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+
+  let resume: { success: boolean; runId: string; status?: string; error?: string };
+  if (planRun) {
+    try {
+      const result = await resumeTaskPlanAfterApproval(ctx, planRun, approval);
+      resume = {
+        success: result.status === 'completed',
+        runId: approval.runId,
+        status: result.status,
+        error: result.error ?? undefined,
+      };
+    } catch (err) {
+      // 审批已落账，不能因续跑失败回滚审批
+      resume = {
+        success: false,
+        runId: approval.runId,
+        status: 'failed',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  } else {
+    resume = approval.runId.startsWith('krun_')
+      ? await resumeKernelHuman(ctx, approval, input)
+      : approval.runId.startsWith('flow:')
+        ? // 声明式流程的形态 E：审批落账后由 approval_handler 收敛，没有画布 run 需要恢复。
+          { success: true, runId: approval.runId, status: 'flow' }
+        : await resumeFromHuman(approval.runId, approval.nodeId, {
+            decision: approval.status === 'approved' ? 'approved' : 'rejected',
+            comment: input.comment,
+            modifications: input.modifications ?? {},
+            approvedBy: ctx.actor.system ? 'system:timeout' : ctx.actor.id,
+          });
+  }
 
   // 旧链路才需要从 workflow_runs 回写形态 A 绑定；内核链路在续跑结束时由 onComplete 收敛。
   if (!approval.runId.startsWith('krun_')) {

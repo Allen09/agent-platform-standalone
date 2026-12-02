@@ -110,11 +110,11 @@ function parseTarget(baseUrl: string | null): { address: string; tls: boolean } 
   return { address, tls };
 }
 
-function buildMetadata(
+async function buildMetadata(
   runtime: RuntimeDescriptor,
   extra?: Record<string, string>,
-): { metadata: grpc.Metadata; secrets: string[] } {
-  const auth = resolveAuthHeaders(runtime.auth_type, runtime.auth_ref);
+): Promise<{ metadata: grpc.Metadata; secrets: string[] }> {
+  const auth = await resolveAuthHeaders(runtime.auth_type, runtime.auth_ref);
   const merged: Record<string, string> = {};
   for (const [key, value] of Object.entries(runtime.headers || {})) {
     merged[key.toLowerCase()] = String(value);
@@ -302,7 +302,7 @@ export async function callGrpcRuntime(input: RuntimeCallInput): Promise<RuntimeC
   const target = parseTarget(runtime.base_url);
   const ctor = getServiceConstructor(loadPackage('runtime.proto'), servicePath);
   const credentials = target.tls ? grpc.credentials.createSsl() : grpc.credentials.createInsecure();
-  const { metadata, secrets } = buildMetadata(runtime, input.headers);
+  const { metadata, secrets } = await buildMetadata(runtime, input.headers);
 
   const body = input.body ?? {};
   const request = {
@@ -383,7 +383,7 @@ export async function checkGrpcHealth(
     const target = parseTarget(runtime.base_url);
     const ctor = getServiceConstructor(loadPackage('health.proto'), servicePath);
     const credentials = target.tls ? grpc.credentials.createSsl() : grpc.credentials.createInsecure();
-    const { metadata } = buildMetadata(runtime);
+    const { metadata } = await buildMetadata(runtime);
     const client = new ctor(target.address, credentials);
     try {
       const response = (await unaryCall(client, method, { service: '' }, metadata, timeoutMs)) as

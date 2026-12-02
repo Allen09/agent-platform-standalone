@@ -12,6 +12,7 @@ import {
 } from './contract';
 import { HttpExternalAdapter } from './http';
 import { ModbusTcpAdapter } from './modbus';
+import { PostgresExternalAdapter } from './postgres';
 
 /**
  * 连接登记与装配。
@@ -69,13 +70,15 @@ export async function loadExternalConnection(
   };
 }
 
-export function createExternalAdapter(conn: ExternalConnectionRecord): ExternalAdapter {
-  const secret = resolveCredentialRef(conn.credentialRef);
+export async function createExternalAdapter(conn: ExternalConnectionRecord): Promise<ExternalAdapter> {
+  const secret = await resolveCredentialRef(conn.credentialRef, { tenantId: conn.tenantId });
   switch (conn.protocol) {
     case 'http':
       return new HttpExternalAdapter(conn, secret);
     case 'modbus-tcp':
       return new ModbusTcpAdapter(conn);
+    case 'postgres':
+      return new PostgresExternalAdapter(conn, secret);
     default:
       throw new ExternalAdapterError('config', `外部连接协议不受支持：${String(conn.protocol)}`, {
         connection: conn.key,
@@ -92,7 +95,7 @@ export async function executeExternalOperation(input: {
   timeoutMs: number;
 }): Promise<Record<string, unknown>> {
   const conn = await loadExternalConnection(input.tenantId, input.connectionRef);
-  const adapter = createExternalAdapter(conn);
+  const adapter = await createExternalAdapter(conn);
   try {
     const result = await adapter.execute(input.operation, input.payload, {
       timeoutMs: input.timeoutMs,
@@ -110,7 +113,7 @@ export async function checkExternalConnection(
   timeoutMs = 5_000,
 ): Promise<ExternalHealthResult> {
   const conn = await loadExternalConnection(tenantId, key);
-  const adapter = createExternalAdapter(conn);
+  const adapter = await createExternalAdapter(conn);
   try {
     return await adapter.healthCheck(timeoutMs);
   } finally {

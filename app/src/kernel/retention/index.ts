@@ -29,6 +29,14 @@ export const RETENTION_RESOURCES = [
   'run_events',
   'audit',
   'llm_usage',
+  'memories',
+  'knowledge_chunks',
+  'retrieval_queries',
+  'feedback',
+  'annotations',
+  'badcases',
+  'eval_runs',
+  'quality_exports',
 ] as const;
 
 export type RetentionResource = (typeof RETENTION_RESOURCES)[number];
@@ -182,6 +190,47 @@ const SOURCE_SPECS: Record<Exclude<RetentionResource, 'audit'>, SourceSpec> = {
   },
   llm_usage: {
     table: 'llm_usage_logs',
+    terminalWhere: `TRUE`,
+    ageColumn: 'created_at',
+  },
+  memories: {
+    table: 'kernel_memories',
+    // 已软删的记忆才允许硬删；到期但未软删的由 purgeExpiredMemories 处理
+    terminalWhere: `deleted_at IS NOT NULL`,
+    ageColumn: 'deleted_at',
+  },
+  knowledge_chunks: {
+    table: 'kernel_knowledge_chunks',
+    terminalWhere: `deleted_at IS NOT NULL`,
+    ageColumn: 'deleted_at',
+  },
+  retrieval_queries: {
+    table: 'kernel_retrieval_queries',
+    terminalWhere: `TRUE`,
+    ageColumn: 'created_at',
+  },
+  feedback: {
+    table: 'kernel_feedback',
+    terminalWhere: `withdrawn_at IS NOT NULL OR status IN ('resolved','ignored')`,
+    ageColumn: 'created_at',
+  },
+  annotations: {
+    table: 'kernel_annotation_tasks',
+    terminalWhere: `status IN ('labeled','skipped')`,
+    ageColumn: 'created_at',
+  },
+  badcases: {
+    table: 'kernel_badcases',
+    terminalWhere: `status IN ('fixed','wontfix')`,
+    ageColumn: 'updated_at',
+  },
+  eval_runs: {
+    table: 'kernel_eval_runs',
+    terminalWhere: `status IN ('succeeded','failed','cancelled')`,
+    ageColumn: 'finished_at',
+  },
+  quality_exports: {
+    table: 'kernel_quality_exports',
     terminalWhere: `TRUE`,
     ageColumn: 'created_at',
   },

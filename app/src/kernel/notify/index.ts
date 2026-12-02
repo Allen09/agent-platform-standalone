@@ -1,6 +1,7 @@
 import { queryDb } from '@/lib/db';
 import { KernelError } from '../errors';
 import { getAlertThresholds } from '../alerts/defaults';
+import { isSecretRefError, resolveSecretRef } from '../security';
 import { newId } from '../util';
 
 /**
@@ -194,15 +195,21 @@ export async function broadcastEvent(input: Omit<NotifyEventInput, 'tenantId' | 
   return queued;
 }
 
-function resolveCredential(ref: string | null): { ok: boolean; value?: string; error?: string } {
+async function resolveCredential(
+  ref: string | null,
+  tenantId?: string,
+): Promise<{ ok: boolean; value?: string; error?: string }> {
   if (!ref) return { ok: true };
-  if (!ref.startsWith('env:')) {
-    return { ok: false, error: `credential_ref 只支持 env:NAME 形式（收到 ${ref}）` };
+  try {
+    const value = await resolveSecretRef(ref, { tenantId, purpose: 'notification.send' });
+    if (value === null) return { ok: false, error: 'credential_invalid' };
+    return { ok: true, value };
+  } catch (err) {
+    return {
+      ok: false,
+      error: isSecretRefError(err) ? err.message : 'credential_invalid',
+    };
   }
-  const name = ref.slice(4).trim();
-  const value = process.env[name];
-  if (!value) return { ok: false, error: `凭据引用的环境变量未设置：${name}` };
-  return { ok: true, value };
 }
 
 interface SendResult {
@@ -216,7 +223,7 @@ async function sendOne(
   channel: NotificationChannelRow,
   delivery: DeliveryRow,
 ): Promise<SendResult> {
-  const credential = resolveCredential(channel.credential_ref);
+  const credential = await resolveCredential(channel.credential_ref, channel.tenant_id);
   if (!credential.ok) {
     return { ok: false, status: null, error: credential.error ?? 'credential_invalid', retryable: false };
   }
@@ -481,10 +488,10 @@ export async function upsertChannel(input: {
     throw new KernelError('NOTIFICATION_CHANNEL_INVALID', 'endpoint 必须是 http(s) URL');
   }
   const credentialRef = (input.credentialRef ?? '').trim() || null;
-  if (credentialRef && !credentialRef.startsWith('env:')) {
+  if (credentialRef && !credentialRef.startsWith('env:') && !credentialRef.startsWith('secret:')) {
     throw new KernelError(
       'NOTIFICATION_CHANNEL_INVALID',
-      'credential_ref 只支持 env:NAME 引用，不能存明文凭据',
+      'credential_ref 只支持 env:NAME / secret:KEY 引用，不能存明文凭据',
     );
   }
   const events = (input.events ?? []).map((item) => String(item).trim()).filter(Boolean);

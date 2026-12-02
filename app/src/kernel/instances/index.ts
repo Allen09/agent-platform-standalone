@@ -12,6 +12,7 @@ import { KernelError } from '../errors';
 import { newId, pickField, stableStringify } from '../util';
 import { evaluateGrayHealth } from '../scenario/gray';
 import { releaseInstanceSlot } from '../concurrency';
+import { loadReleaseGate } from '../release';
 
 interface InstanceRow {
   id: string;
@@ -136,13 +137,29 @@ export function createInstanceApi(input: {
 
   return {
     async create({ payload, actor, orgUnitId }) {
-      const switchRow = await queryDb<{ enabled: boolean }>(
-        `SELECT enabled FROM kernel_kill_switches
-         WHERE scope_type = 'scenario' AND scope_key = $1 LIMIT 1`,
-        [manifest.key],
-      );
-      if (switchRow.rows[0] && switchRow.rows[0].enabled === false) {
-        throw new KernelError('KILL_SWITCH_ACTIVE', `场景已停用：${manifest.key}`);
+      // 发布控制面：scenario / shape(含 shape_flags) / metric 三作用域统一判定
+      const denial = await loadReleaseGate(manifest, orgUnitId ?? null);
+      if (denial) {
+        await audit.append({
+          category: 'denied',
+          action: 'instance.create_denied',
+          actor: { id: actor.id, role: actor.role },
+          resourceType: 'kernel_instance',
+          result: 'denied',
+          payload: {
+            scenario_key: manifest.key,
+            shape: manifest.primary_shape,
+            org_unit_id: orgUnitId ?? null,
+            scope: denial.scope,
+            scope_key: denial.scope_key,
+            reason: denial.reason,
+          },
+        });
+        throw new KernelError(
+          'KILL_SWITCH_ACTIVE',
+          `新实例创建被拒绝（${denial.scope}:${denial.scope_key}）`,
+          { details: { scope: denial.scope, scopeKey: denial.scope_key, reason: denial.reason } },
+        );
       }
 
       const id = newId('kin');

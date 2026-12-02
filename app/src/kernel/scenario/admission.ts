@@ -528,6 +528,39 @@ export async function admitScenario(
       fail('MANIFEST_MISSING_DECLARATION', '声明了工具但未声明 tools 能力');
     }
 
+    // ---------- 3.2 数据集绑定（P1.1） ----------
+    const datasets = manifest.datasets ?? [];
+    const datasetKeys = new Set<string>();
+    for (const binding of datasets) {
+      if (typeof binding.key !== 'string' || !/^[a-z][a-z0-9_.-]{1,127}$/.test(binding.key)) {
+        fail('MANIFEST_INVALID', `数据集 key 不合法：${String(binding.key ?? '(空)')}`);
+      }
+      if (!Number.isInteger(binding.version) || binding.version < 1) {
+        fail('MANIFEST_INVALID', `数据集版本号必须为正整数：${binding.key}`);
+      }
+      if (datasetKeys.has(binding.key)) {
+        fail('MANIFEST_INVALID', `数据集重复绑定：${binding.key}`);
+      }
+      datasetKeys.add(binding.key);
+      if (binding.max_rows !== undefined && !(binding.max_rows > 0)) {
+        fail('MANIFEST_INVALID', `数据集 max_rows 必须为正数：${binding.key}`);
+      }
+      if (binding.max_scan_bytes !== undefined && !(binding.max_scan_bytes > 0)) {
+        fail('MANIFEST_INVALID', `数据集 max_scan_bytes 必须为正数：${binding.key}`);
+      }
+    }
+    if (datasets.length > 0 && !declared.has('datasets')) {
+      fail('MANIFEST_MISSING_DECLARATION', '声明了数据集但未声明 datasets 能力');
+    }
+    if (declared.has('datasets') && datasets.length === 0) {
+      fail('MANIFEST_MISSING_DECLARATION', '声明 datasets 能力但未绑定任何数据集');
+    }
+    for (const tool of tools) {
+      if (tool.name.startsWith('kernel.')) {
+        fail('MANIFEST_INVALID', `工具名使用内核保留前缀：${tool.name}`);
+      }
+    }
+
     const policyKeys = new Set<string>();
     for (const policy of manifest.policies ?? []) {
       if (policyKeys.has(`${policy.key}@${policy.version}`)) {
@@ -588,7 +621,7 @@ export async function admitScenario(
         fail('SCOPE_VIOLATION', `场景只允许建 ${expectedPrefix}* 表，但声明了 ${table}`, { table });
       }
     }
-    if ((manifest.tables ?? []).length === 0) {
+    if ((manifest.tables ?? []).length === 0 && datasets.length === 0) {
       fail('MANIFEST_MISSING_DECLARATION', 'manifest.tables 为空：场景必须声明自己的表');
     }
     await assertTablesExist(manifest.tables);

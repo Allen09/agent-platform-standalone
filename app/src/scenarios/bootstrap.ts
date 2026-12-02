@@ -11,6 +11,7 @@ import {
 } from '@/kernel';
 import { buildDeclarativePack } from '@/kernel/adapters/declarative';
 import { queryDb } from '@/lib/db';
+import { assertSecretProviderReady } from '@/kernel/security';
 import { SCENARIO_PACKS, SCENARIO_VERSION_MANIFESTS } from './registry';
 import { importInlinePolicies } from '@/kernel/policy/registry';
 
@@ -178,6 +179,8 @@ export async function ensureKernelBooted(): Promise<void> {
   if (booting) return booting;
 
   booting = (async () => {
+    // 安全自检：已存在加密凭据但主密钥缺失时拒绝启动（fail-closed）
+    await assertSecretProviderReady();
     let loaded = 0;
     const errors: Array<{ key: string; error: Error }> = [];
 

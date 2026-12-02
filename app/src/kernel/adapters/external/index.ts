@@ -21,6 +21,7 @@ export type {
 } from './contract';
 export { HttpExternalAdapter } from './http';
 export { ModbusTcpAdapter } from './modbus';
+export { PostgresExternalAdapter } from './postgres';
 export {
   loadExternalConnection,
   createExternalAdapter,

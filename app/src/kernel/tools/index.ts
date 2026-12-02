@@ -177,16 +177,36 @@ export function createToolsApi(input: {
   handlers: Record<string, ScenarioToolHandler>;
   readbacks?: Record<string, ScenarioToolReadback>;
   preflights?: Record<string, ScenarioToolPreflight>;
+  /** 内核内置工具（如 dataset.query）；场景处理器不能覆盖同名工具 */
+  builtins?: ManifestTool[];
+  builtinHandlers?: Record<string, ScenarioToolHandler>;
   getCtx: () => KernelContext;
   audit: Pick<AuditApi, 'append'>;
 }): ToolApi {
-  const { scenarioKey, manifest, handlers, readbacks, preflights, getCtx, audit } = input;
+  const {
+    scenarioKey,
+    manifest,
+    handlers,
+    readbacks,
+    preflights,
+    builtins = [],
+    builtinHandlers = {},
+    getCtx,
+    audit,
+  } = input;
+  const allHandlers: Record<string, ScenarioToolHandler> = {
+    ...handlers,
+    ...builtinHandlers,
+  };
 
   const actionModes = new Map<string, 'read' | 'write'>(
     (manifest.permissions?.actions ?? []).map((action) => [action.name, action.mode]),
   );
   const declared = new Map<string, ToolDescriptor>();
   for (const tool of manifest.tools ?? []) {
+    declared.set(tool.name, describe(tool, actionModes));
+  }
+  for (const tool of builtins) {
     declared.set(tool.name, describe(tool, actionModes));
   }
 
@@ -233,7 +253,7 @@ export function createToolsApi(input: {
         details: { scenarioKey, tool: name },
       });
     }
-    if (!handlers[name]) {
+    if (!allHandlers[name]) {
       await deny('tool.not_authorized', name, '场景未注册该工具处理器');
       throw new KernelError('TOOL_NOT_AUTHORIZED', `工具未授权：${name}`, {
         details: { scenarioKey, tool: name, reason: 'handler_not_registered' },
@@ -923,7 +943,7 @@ export function createToolsApi(input: {
       attempts += 1;
       try {
         const output = await withTimeout(
-          Promise.resolve(handlers[name]({ ctx: getCtx(), tool: name, args: toolArgs })),
+          Promise.resolve(allHandlers[name]({ ctx: getCtx(), tool: name, args: toolArgs })),
           descriptor.timeoutMs,
           name,
         );

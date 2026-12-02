@@ -25,6 +25,8 @@ import { createCheckpointApi } from './checkpoints';
 import { createToolsApi } from './tools';
 import { pickField } from './util';
 import { createMeterApi } from './metering';
+import { createDatasetApi } from './datasets';
+import { DATASET_BUILTIN_TOOLS, createDatasetToolHandlers } from './datasets/tools';
 import { isScenarioEnabledForTenant, resolveScenarioVersion } from './scenario/versions';
 import { findAdmittedPack } from './registry';
 import { sha256, stableStringify } from './util';
@@ -246,6 +248,28 @@ export async function createKernelContext(args: {
     getInstanceId: () => refs.instanceId,
   });
 
+  const getOrgUnits = async (): Promise<string[]> => {
+    const primary = await identity.primaryOrgOf(actor.id);
+    const root = refs.orgUnitId ?? actor.teamId ?? null;
+    const units = root ? await identity.orgSubtree(root) : [];
+    if (primary && !units.includes(primary)) units.unshift(primary);
+    return units;
+  };
+
+  const datasets = createDatasetApi({
+    tenantId,
+    scenarioKey: manifest.key,
+    actor,
+    capabilities: manifest.capabilities,
+    bindings: manifest.datasets ?? [],
+    audit,
+    quota,
+    meter,
+    getInstanceId: () => refs.instanceId,
+    getRunId: () => refs.runId,
+    getOrgUnits,
+  });
+
   // 工具处理器需要回指 ctx（场景工具可能调用 authz/quota/cache），
   // 但 ctx 又在下面才组装完成，因此用延迟引用打破循环。
   let ctxRef: KernelContext | null = null;
@@ -255,6 +279,9 @@ export async function createKernelContext(args: {
     handlers: pack.tools ?? {},
     readbacks: pack.readbacks ?? {},
     preflights: pack.preflights ?? {},
+    builtins: (manifest.datasets ?? []).length > 0 ? DATASET_BUILTIN_TOOLS : [],
+    builtinHandlers:
+      (manifest.datasets ?? []).length > 0 ? createDatasetToolHandlers() : {},
     audit,
     getCtx: () => {
       if (!ctxRef) {
@@ -310,6 +337,7 @@ export async function createKernelContext(args: {
     trace: guardCapability('trace', declared, manifest.key, trace),
     tools: guardCapability('tools', declared, manifest.key, tools),
     compensation: guardCapability('compensation', declared, manifest.key, compensation),
+    datasets: guardCapability('datasets', declared, manifest.key, datasets),
     checkpoints,
   };
   // identity 是所有形态的共同底座，不单独设令牌闸门（manifest 校验已强制声明）

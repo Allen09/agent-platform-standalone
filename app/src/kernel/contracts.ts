@@ -49,6 +49,7 @@ export const KERNEL_CAPABILITIES = [
   'tools',
   'compensation',
   'checkpoints',
+  'datasets',
 ] as const;
 
 export type CapabilityName = (typeof KERNEL_CAPABILITIES)[number];
@@ -461,13 +462,15 @@ export interface QuotaApi {
   reserve(input: { metric: string; amount: number }): Promise<QuotaReservation>;
   commit(reservation: QuotaReservation): Promise<void>;
   release(reservation: QuotaReservation): Promise<void>;
+  /** 执行后结算：把预扣量调整成实际量，释放差额（实际量可大于预扣量） */
+  settle(reservation: QuotaReservation, actual: number): Promise<void>;
   check(metric: string): Promise<{ allowed: boolean; limit: number | null; used: number }>;
 }
 
 // ========== 统一计量（工具出口 / 形态 runner 唯一记账入口） ==========
 
-/** runs 之外的三个计量指标（场景不得各自计数） */
-export type MeterMetric = 'tool_calls' | 'event_consumptions' | 'cost_units';
+/** 统一计量指标（场景不得各自计数） */
+export type MeterMetric = 'tool_calls' | 'event_consumptions' | 'cost_units' | 'scan_bytes' | 'eval_cases';
 
 export interface MeterReservation {
   id: string;
@@ -483,10 +486,72 @@ export interface MeterApi {
   commit(reservation: MeterReservation): Promise<void>;
   /** 动作未真正发生：退回预留 */
   release(reservation: MeterReservation): Promise<void>;
+  /** 执行后结算：把预扣量调整成实际量，释放差额 */
+  settle(reservation: MeterReservation, actual: number): Promise<void>;
   /** 直接记一笔已发生用量（用于批量聚合场景） */
   record(metric: MeterMetric, amount: number): Promise<void>;
   /** 当前实例在该指标上的累计用量（预留 + 已用） */
   used(metric: MeterMetric): Promise<number>;
+}
+
+// ========== 数据访问治理（DatasetBroker） ==========
+
+export type DatasetSensitivity = 'public' | 'internal' | 'confidential' | 'pii';
+export type DatasetColumnUsage = 'select' | 'select_filter' | 'free';
+export type DatasetRowScope = 'tenant' | 'org' | 'user' | 'global';
+
+/** 场景包对数据集的绑定；只能收紧数据集上限，不能放大 */
+export interface ManifestDatasetBinding {
+  key: string;
+  version: number;
+  max_rows?: number;
+  max_scan_bytes?: number;
+}
+
+export interface DatasetColumnDescriptor {
+  name: string;
+  type: string;
+  sensitivity: DatasetSensitivity;
+  masked: boolean;
+  usage: DatasetColumnUsage;
+}
+
+export interface DatasetDescriptor {
+  key: string;
+  version: number;
+  relation: { schema: string; name: string; kind: 'table' | 'view' };
+  columns: DatasetColumnDescriptor[];
+  limits: { maxRows: number; maxScanBytes: number; timeoutMs: number };
+}
+
+export interface DatasetQueryInput {
+  datasetKey: string;
+  /** 单条 PostgreSQL SELECT；不接受调用方参数，注入参数由内核生成 */
+  sql: string;
+  /** 只能收紧数据集上限 */
+  maxRows?: number;
+  timeoutMs?: number;
+}
+
+export interface DatasetQueryResult {
+  queryId: string;
+  dataset: { key: string; version: number };
+  columns: Array<{ name: string; type: string; masked: boolean }>;
+  rows: Array<Record<string, unknown>>;
+  rowCount: number;
+  truncated: boolean;
+  scan: {
+    estimatedBytes: number;
+    chargedBytes: number;
+    source: 'estimate' | 'pg_stat_statements';
+  };
+  budget: { overBudget: boolean; remainingBytes: number | null };
+}
+
+export interface DatasetApi {
+  /** 只返回当前 actor 可见的列，供模型在写 SQL 前了解目录 */
+  describe(input: { datasetKey: string }): Promise<DatasetDescriptor>;
+  query(input: DatasetQueryInput): Promise<DatasetQueryResult>;
 }
 
 // ========== 缓存 ==========
@@ -991,6 +1056,8 @@ export interface KernelContext {
   trace: TraceApi;
   tools: ToolApi;
   compensation: CompensationApi;
+  /** 数据访问治理（声明 datasets 能力后可用） */
+  datasets: DatasetApi;
   /** 断点续跑（内核签发，不参与能力令牌闸门） */
   checkpoints: CheckpointApi;
 }
@@ -1163,6 +1230,8 @@ export interface ScenarioManifest {
   metrics?: string[];
   /** 形态 B：可调用的工具白名单（声明 capability=tools 时生效） */
   tools?: ManifestTool[];
+  /** 数据访问治理：绑定的数据集 key@version（声明 capability=datasets 时生效） */
+  datasets?: ManifestDatasetBinding[];
   /**
    * 场景级模型输出契约（可选）。
    *

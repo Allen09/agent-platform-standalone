@@ -2,10 +2,11 @@
  * runtime 鉴权与脱敏。
  *
  * 规则（安全底线）：
- * - `auth_ref` 只允许 `env:NAME` / `secret:NAME` / `env://NAME` 引用；
+ * - `auth_ref` 统一交给内核 `resolveSecretRef()`：支持 `env:NAME` / `secret:KEY[@N]`；
  * - 任何明文密钥写法（直接 token、`plain:`）一律拒绝；
  * - 解析出的值只进入请求头，不写日志、不写响应、不写调用记录。
  */
+import { isSecretRefError, resolveSecretRef } from '@/kernel/security';
 import { RuntimeCallError, SUPPORTED_AUTH_TYPES } from './types';
 
 export interface ResolvedAuth {
@@ -14,31 +15,12 @@ export interface ResolvedAuth {
   secrets: string[];
 }
 
-function readSecretRef(ref: string, env: NodeJS.ProcessEnv): string {
-  const trimmed = ref.trim();
-  const match = /^(?:env|secret|envvar):(?:[\\/]{0,2})(.+)$/i.exec(trimmed);
-  const name = match?.[1]?.trim();
-  if (!name || name.length === 0) {
-    throw new RuntimeCallError(
-      'AUTH_REF_UNRESOLVED',
-      'auth_ref 非法：只支持 env:NAME / secret:NAME 形式的服务端密钥引用，禁止写入明文密钥',
-    );
-  }
-  const value = env[name];
-  if (!value) {
-    throw new RuntimeCallError(
-      'AUTH_REF_UNRESOLVED',
-      `auth_ref 引用的环境变量未配置：${name}（请由服务端环境提供，勿存入数据库）`,
-    );
-  }
-  return value;
-}
-
-export function resolveAuthHeaders(
+export async function resolveAuthHeaders(
   authType: string | null | undefined,
   authRef: string | null | undefined,
   env: NodeJS.ProcessEnv = process.env,
-): ResolvedAuth {
+  options: { tenantId?: string; purpose?: string } = {},
+): Promise<ResolvedAuth> {
   const type = String(authType || 'none').toLowerCase();
   if (type === 'none' || !type) return { headers: {}, secrets: [] };
 
@@ -53,7 +35,22 @@ export function resolveAuthHeaders(
     );
   }
 
-  const secret = readSecretRef(authRef, env);
+  let secret: string;
+  try {
+    const value = await resolveSecretRef(authRef, {
+      env,
+      tenantId: options.tenantId,
+      purpose: options.purpose ?? 'runtime.auth',
+    });
+    if (value === null) {
+      throw new RuntimeCallError('AUTH_REF_UNRESOLVED', '鉴权类型需要 auth_ref 配置，但当前为空');
+    }
+    secret = value;
+  } catch (err) {
+    if (err instanceof RuntimeCallError) throw err;
+    if (isSecretRefError(err)) throw new RuntimeCallError('AUTH_REF_UNRESOLVED', err.message);
+    throw err;
+  }
 
   if (type === 'bearer') {
     return { headers: { Authorization: `Bearer ${secret}` }, secrets: [secret] };
