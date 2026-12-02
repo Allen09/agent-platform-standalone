@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -15,6 +16,7 @@ import {
 } from '@/components/ui/table';
 import { AlertCircle, RefreshCw, RotateCcw, ShieldCheck, Trash2 } from 'lucide-react';
 import { ApprovalCardView, type ApprovalCardShape } from '@/components/kernel/approval-card';
+import { ClaimGroupView } from '@/components/kernel/claim-group-view';
 
 interface ApiEnvelope<T> {
   code: number;
@@ -130,6 +132,46 @@ interface InstanceDetail {
       tool_name: string | null;
       decision: string;
       stop_reason: string | null;
+    }>;
+  };
+  planner: {
+    plans: Array<{
+      id: string;
+      goal: string;
+      status: string;
+      stop_reason: string | null;
+      plan_count: number;
+      attempts: number;
+      replans: number;
+      steps: number;
+      tool_calls: number;
+      cost_units: number;
+      duration_ms: number;
+      approval_id: string | null;
+      pending_step_id: string | null;
+      error: string | null;
+      created_at: string | null;
+    }>;
+    steps: Array<{
+      id: string;
+      plan_id: string;
+      attempt: number;
+      step_id: string;
+      title: string | null;
+      status: string;
+      stop_reason: string | null;
+      session_id: string | null;
+      steps: number;
+      tool_calls: number;
+      cost_units: number;
+      duration_ms: number;
+      output: unknown;
+      error: string | null;
+      approval_id: string | null;
+      compensation_id: string | null;
+      compensation_status: string | null;
+      compensation_error: string | null;
+      created_at: string | null;
     }>;
   };
   shape_d: {
@@ -598,9 +640,14 @@ export default function KernelConsolePage() {
                 <CardTitle className="text-base">
                   实例详情 · <span className="font-mono text-xs">{detail.instance.id}</span>
                 </CardTitle>
-                <Button size="sm" variant="ghost" onClick={() => setDetail(null)}>
-                  关闭
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button size="sm" variant="outline" asChild>
+                    <Link href={`/kernel/incidents/${detail.instance.id}`}>异常详情</Link>
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setDetail(null)}>
+                    关闭
+                  </Button>
+                </div>
               </CardHeader>
               <CardContent className="space-y-4 text-sm">
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
@@ -816,6 +863,100 @@ export default function KernelConsolePage() {
                   </div>
                 )}
 
+                {detail.planner.plans.length > 0 && (
+                  <div className="space-y-3">
+                    <div className="text-xs text-muted-foreground">
+                      任务计划（{detail.planner.plans.length} 次运行 / {detail.planner.steps.length} 条步骤事实）
+                    </div>
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>计划</TableHead>
+                          <TableHead>目标</TableHead>
+                          <TableHead>状态</TableHead>
+                          <TableHead>停止原因</TableHead>
+                          <TableHead>尝试 / 重规划</TableHead>
+                          <TableHead>轮次 / 工具</TableHead>
+                          <TableHead>成本</TableHead>
+                          <TableHead>审批</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {detail.planner.plans.map((plan) => (
+                          <TableRow key={plan.id}>
+                            <TableCell className="font-mono text-xs">{plan.id.slice(0, 12)}…</TableCell>
+                            <TableCell className="max-w-52 truncate text-xs" title={plan.goal}>
+                              {plan.goal}
+                            </TableCell>
+                            <TableCell className="text-xs">
+                              <Badge variant={plan.status === 'completed' ? 'secondary' : 'outline'}>
+                                {plan.status}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="text-xs">{plan.stop_reason ?? '-'}</TableCell>
+                            <TableCell className="text-xs">
+                              {plan.attempts} / {plan.replans}
+                            </TableCell>
+                            <TableCell className="text-xs">
+                              {plan.steps} / {plan.tool_calls}
+                            </TableCell>
+                            <TableCell className="text-xs">{plan.cost_units}</TableCell>
+                            <TableCell className="font-mono text-[11px]">
+                              {plan.approval_id ? `${plan.approval_id.slice(0, 10)}…` : '-'}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+
+                    <div className="max-h-72 overflow-auto rounded border">
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>计划 / 尝试</TableHead>
+                            <TableHead>步骤</TableHead>
+                            <TableHead>状态</TableHead>
+                            <TableHead>停止原因</TableHead>
+                            <TableHead>B 会话</TableHead>
+                            <TableHead>轮次 / 工具</TableHead>
+                            <TableHead>补偿</TableHead>
+                            <TableHead>错误</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {detail.planner.steps.map((step) => (
+                            <TableRow key={step.id}>
+                              <TableCell className="font-mono text-[11px]">
+                                {step.plan_id.slice(0, 8)}… / {step.attempt}
+                              </TableCell>
+                              <TableCell className="text-xs">
+                                <div className="font-mono">{step.step_id}</div>
+                                <div className="text-muted-foreground">{step.title ?? '-'}</div>
+                              </TableCell>
+                              <TableCell className="text-xs">{step.status}</TableCell>
+                              <TableCell className="text-xs">{step.stop_reason ?? '-'}</TableCell>
+                              <TableCell className="font-mono text-[11px]">
+                                {step.session_id ? `${step.session_id.slice(0, 10)}…` : '-'}
+                              </TableCell>
+                              <TableCell className="text-xs">
+                                {step.steps} / {step.tool_calls}
+                              </TableCell>
+                              <TableCell className="text-xs">
+                                {step.compensation_id
+                                  ? `${step.compensation_status ?? '-'} · ${step.compensation_id.slice(0, 8)}…`
+                                  : '-'}
+                              </TableCell>
+                              <TableCell className="max-w-52 truncate text-xs" title={step.error ?? ''}>
+                                {step.error ?? '-'}
+                              </TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   <div>
                     <div className="text-xs text-muted-foreground mb-1">
@@ -924,6 +1065,9 @@ export default function KernelConsolePage() {
                         </div>
                       </div>
                       {row.prompt && <p className="text-xs text-muted-foreground">{row.prompt}</p>}
+                      {row.scenario_key === 'expense.reimburse' ? (
+                        <ClaimGroupView payload={row.payload} instancePayload={row.instance?.payload} />
+                      ) : null}
                       {card ? (
                         <ApprovalCardView
                           card={card}
@@ -1023,18 +1167,29 @@ export default function KernelConsolePage() {
                             丢弃
                           </Button>
                           {(row.instance_id ?? row.consumed_by_instance_id) && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              onClick={() => {
-                                setTab('instances');
-                                void openDetail(
-                                  (row.instance_id ?? row.consumed_by_instance_id) as string,
-                                );
-                              }}
-                            >
-                              查看实例
-                            </Button>
+                            <>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => {
+                                  setTab('instances');
+                                  void openDetail(
+                                    (row.instance_id ?? row.consumed_by_instance_id) as string,
+                                  );
+                                }}
+                              >
+                                查看实例
+                              </Button>
+                              <Button size="sm" variant="outline" asChild>
+                                <Link
+                                  href={`/kernel/incidents/${
+                                    (row.instance_id ?? row.consumed_by_instance_id) as string
+                                  }`}
+                                >
+                                  异常详情
+                                </Link>
+                              </Button>
+                            </>
                           )}
                         </div>
                       </TableCell>
@@ -1090,16 +1245,21 @@ export default function KernelConsolePage() {
                       <TableCell className="text-xs">{fmt(row.updated_at)}</TableCell>
                       <TableCell>
                         {row.instance_id ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => {
-                              setTab('instances');
-                              void openDetail(row.instance_id as string);
-                            }}
-                          >
-                            查看实例
-                          </Button>
+                          <div className="flex gap-1">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                setTab('instances');
+                                void openDetail(row.instance_id as string);
+                              }}
+                            >
+                              查看实例
+                            </Button>
+                            <Button size="sm" variant="outline" asChild>
+                              <Link href={`/kernel/incidents/${row.instance_id}`}>异常详情</Link>
+                            </Button>
+                          </div>
                         ) : (
                           '-'
                         )}

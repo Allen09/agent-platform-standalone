@@ -111,6 +111,50 @@ interface SafeRevertRow {
   finished_at: Date | string | null;
 }
 
+interface TaskPlanRow {
+  id: string;
+  goal: string;
+  status: string;
+  stop_reason: string | null;
+  budget: Record<string, unknown>;
+  plan: Record<string, unknown> | null;
+  plans: unknown[];
+  attempts: number;
+  replans: number;
+  turns: number;
+  tool_calls: number;
+  cost_units: string | number;
+  duration_ms: number;
+  approval_id: string | null;
+  pending_step_id: string | null;
+  error: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+  ended_at: Date | string | null;
+}
+
+interface TaskPlanStepRow {
+  id: string;
+  plan_id: string;
+  attempt: number;
+  step_id: string;
+  title: string | null;
+  status: string;
+  stop_reason: string | null;
+  session_id: string | null;
+  turns: number;
+  tool_calls: number;
+  cost_units: string | number;
+  duration_ms: number;
+  output: unknown;
+  error: string | null;
+  approval_id: string | null;
+  compensation_id: string | null;
+  compensation_status: string | null;
+  compensation_error: string | null;
+  created_at: Date | string;
+}
+
 interface JobRow {
   id: string;
   kind: string;
@@ -254,7 +298,7 @@ export async function GET(
     (instance.org_unit_id !== null && instance.org_unit_id === actor.team_id);
   if (!visible) return apiError('无权查看该实例', 403, 403);
 
-  const [events, audit, shapeA, sessions, turns, dEvents, fBatches, fItems, ledger, llmCost, safeReverts, jobs] =
+  const [events, audit, shapeA, sessions, turns, dEvents, fBatches, fItems, ledger, llmCost, safeReverts, jobs, taskPlans, taskPlanSteps] =
     await Promise.all([
     queryDb<EventRow>(
       `SELECT id, seq, type, name, payload, duration_ms, created_at
@@ -326,6 +370,22 @@ export async function GET(
       `SELECT id, kind, status, attempts, max_attempts, run_at, last_error, finished_at
        FROM kernel_jobs WHERE instance_id = $1 AND tenant_id = $2 ORDER BY created_at ASC`,
       [id, tenantId],
+    ),
+    queryDb<TaskPlanRow>(
+      `SELECT id, goal, status, stop_reason, budget, plan, plans, attempts, replans,
+              turns, tool_calls, cost_units, duration_ms, approval_id, pending_step_id,
+              error, created_at, updated_at, ended_at
+       FROM kernel_task_plans WHERE instance_id = $1 AND tenant_id = $2
+       ORDER BY created_at DESC LIMIT 20`,
+      [id, tenantId],
+    ),
+    queryDb<TaskPlanStepRow>(
+      `SELECT id, plan_id, attempt, step_id, title, status, stop_reason, session_id,
+              turns, tool_calls, cost_units, duration_ms, output, error, approval_id,
+              compensation_id, compensation_status, compensation_error, created_at
+       FROM kernel_task_plan_steps WHERE instance_id = $1
+       ORDER BY created_at ASC LIMIT 500`,
+      [id],
     ),
   ]);
 
@@ -525,6 +585,50 @@ export async function GET(
       total_cost_units: ledger.rows
         .filter((row) => row.metric === 'cost_units')
         .reduce((sum, row) => sum + Number(row.consumed ?? 0), 0),
+    },
+    planner: {
+      plans: taskPlans.rows.map((row) => ({
+        id: row.id,
+        goal: row.goal,
+        status: row.status,
+        stop_reason: row.stop_reason,
+        budget: row.budget ?? {},
+        plan: row.plan ?? null,
+        plan_count: Array.isArray(row.plans) ? row.plans.length : 0,
+        attempts: row.attempts,
+        replans: row.replans,
+        steps: row.turns,
+        tool_calls: row.tool_calls,
+        cost_units: Number(row.cost_units ?? 0),
+        duration_ms: row.duration_ms,
+        approval_id: row.approval_id,
+        pending_step_id: row.pending_step_id,
+        error: row.error,
+        created_at: iso(row.created_at),
+        updated_at: iso(row.updated_at),
+        ended_at: iso(row.ended_at),
+      })),
+      steps: taskPlanSteps.rows.map((row) => ({
+        id: row.id,
+        plan_id: row.plan_id,
+        attempt: row.attempt,
+        step_id: row.step_id,
+        title: row.title,
+        status: row.status,
+        stop_reason: row.stop_reason,
+        session_id: row.session_id,
+        steps: row.turns,
+        tool_calls: row.tool_calls,
+        cost_units: Number(row.cost_units ?? 0),
+        duration_ms: row.duration_ms,
+        output: row.output ?? null,
+        error: row.error,
+        approval_id: row.approval_id,
+        compensation_id: row.compensation_id,
+        compensation_status: row.compensation_status,
+        compensation_error: row.compensation_error,
+        created_at: iso(row.created_at),
+      })),
     },
     shape_d: {
       events: dEvents.rows.map((row) => ({

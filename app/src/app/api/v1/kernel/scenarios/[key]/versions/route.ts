@@ -5,6 +5,8 @@ import { broadcastEvent } from '@/kernel/notify';
 import {
   approveVersion,
   listAdmittedVersions,
+  requireQualityGate,
+  toErrorResponse,
   listVersions,
   pauseGrayVersion,
   recordGrayEvent,
@@ -96,6 +98,19 @@ export async function POST(
 
   try {
     if (action === 'approve') {
+      // 场景激活前置质量闸门：block 结论直接拒绝批准
+      try {
+        await requireQualityGate({
+          tenantId,
+          targetType: 'scenario',
+          targetKey: key,
+          candidateVersion: version,
+          actor: { id: actor.id, role: actor.role },
+        });
+      } catch (err) {
+        const mapped = toErrorResponse(err);
+        return Response.json(mapped.body, { status: mapped.status });
+      }
       const row = await approveVersion({ scenarioKey: key, version, actorId: actor.id });
       // 新批准的版本要立刻可被灰度选中，重新准入一次（幂等）
       await reloadKernelBootstrap();

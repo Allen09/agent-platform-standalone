@@ -1,0 +1,28 @@
+import { getCurrentUser } from '@/lib/auth';
+import { apiError, apiSuccess } from '@/lib/db';
+import { tenantOf } from '@/lib/kernel-console';
+import { anchorPendingFeedback, toErrorResponse } from '@/kernel';
+
+export const runtime = 'nodejs';
+
+/** POST /api/v1/kernel/quality/feedback/anchor — 批量锚定未入链的反馈 */
+export async function POST(request: Request) {
+  const actor = await getCurrentUser(request).catch(() => null);
+  if (!actor) return apiError('未登录', 401, 401);
+  if (actor.role !== 'admin') return apiError('只有管理员可以触发反馈锚定', 403, 403);
+
+  let limit = 200;
+  try {
+    const body = (await request.json()) as Record<string, unknown>;
+    if (body.limit !== undefined) limit = Number(body.limit);
+  } catch {
+    /* 允许空 body */
+  }
+  try {
+    const result = await anchorPendingFeedback({ tenantId: tenantOf(actor), limit, actorId: actor.id });
+    return apiSuccess(result);
+  } catch (err) {
+    const mapped = toErrorResponse(err);
+    return Response.json(mapped.body, { status: mapped.status });
+  }
+}
