@@ -23,10 +23,19 @@ export interface ChatAgent {
   status: string;
 }
 
+export interface ChatCitation {
+  ref: string;
+  kind?: string;
+  title?: string;
+  locator?: string;
+  hash?: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'system';
   content: string;
+  citations?: ChatCitation[];
   model?: string;
   prompt_tokens?: number;
   completion_tokens?: number;
@@ -377,6 +386,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
               toast.error(dataStr || '调用失败');
             }
             hasError = true;
+            continue;
+          }
+
+          if (eventType === 'citations') {
+            try {
+              const payload = JSON.parse(dataStr) as { citations?: ChatCitation[] };
+              const list = Array.isArray(payload.citations) ? payload.citations : [];
+              // 只展示正文实际引用到的来源；模型未引用时退回展示全部检索来源
+              const usedRefs = new Set(
+                Array.from(fullContent.matchAll(/\[\[cite:([^\]]+)\]\]/g)).map((m) => m[1].trim()),
+              );
+              const visible =
+                usedRefs.size > 0 ? list.filter((item) => usedRefs.has(item.ref)) : list;
+              if (visible.length > 0) {
+                set((s) => ({
+                  messages: s.messages.map((m) =>
+                    m.id === assistantMsg.id ? { ...m, citations: visible } : m
+                  ),
+                }));
+              }
+            } catch {
+              // 忽略无法解析的引用事件
+            }
             continue;
           }
 

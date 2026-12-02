@@ -38,6 +38,19 @@ function rowToSession(row: Record<string, unknown>) {
   };
 }
 
+function parseCitations(value: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(value)) return value as Array<Record<string, unknown>>;
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 function rowToMessage(row: Record<string, unknown>) {
   return {
     id: row.id as string,
@@ -48,6 +61,7 @@ function rowToMessage(row: Record<string, unknown>) {
     completion_tokens: (row.completion_tokens as number) ?? undefined,
     total_tokens: (row.total_tokens as number) ?? undefined,
     latency_ms: (row.latency_ms as number) ?? undefined,
+    citations: parseCitations(row.citations),
     created_at: row.created_at ? new Date(row.created_at as string).toISOString() : '',
   };
 }

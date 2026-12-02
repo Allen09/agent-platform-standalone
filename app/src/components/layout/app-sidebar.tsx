@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
   Bot,
+  Brain,
   Layers,
   Wrench,
   MessageSquare,
@@ -79,6 +80,7 @@ const navItems: Array<{ title: string; items: NavItem[] }> = [
       { label: '治理内核', href: '/kernel', icon: ShieldCheck },
       { label: '策略管理', href: '/kernel/policies', icon: SlidersHorizontal },
       { label: '场景工坊', href: '/kernel/scenario-factory', icon: Boxes },
+      { label: '记忆管理', href: '/kernel/memories', icon: Brain },
       { label: '发布开关', href: '/kernel/release-control', icon: ShieldOff },
       { label: '解码自检', href: '/kernel/diagnostics', icon: Gauge },
       { label: '用户管理', href: '/users', icon: Users },

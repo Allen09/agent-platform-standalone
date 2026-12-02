@@ -11,10 +11,18 @@ import {
   ThumbsUp,
   ThumbsDown,
   ChevronDown,
+  ExternalLink,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Card } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import {
   Select,
   SelectContent,
@@ -22,18 +30,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useChatStore } from './chat-store';
+import { useChatStore, type ChatCitation, type ChatMessage } from './chat-store';
 import { IntentPanel } from './intent-panel';
 import { cn } from '@/lib/utils';
+import { apiGet } from '@/lib/api';
 import { toast } from 'sonner';
-
-interface ChatMessage {
-  id: string;
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  model?: string;
-  created_at: string;
-}
 
 export function ChatMain() {
   const {
@@ -284,13 +285,13 @@ function MessageBubble({
               : 'bg-muted rounded-tl-md'
           )}
         >
-          <p className="text-sm whitespace-pre-wrap leading-relaxed">
+          <div className="text-sm whitespace-pre-wrap leading-relaxed">
             {message.content ? (
-              message.content
+              renderCitationText(message.content, message.citations)
             ) : message.role === 'assistant' ? (
               <span className="animate-pulse">思考中...</span>
             ) : null}
-          </p>
+          </div>
         </div>
 
         {/* 消息操作 */}
@@ -320,6 +321,10 @@ function MessageBubble({
             )}
           </div>
         )}
+
+        {!isUser && message.citations && message.citations.length > 0 && (
+          <CitationList citations={message.citations} />
+        )}
       </div>
 
       {isUser && (
@@ -327,6 +332,136 @@ function MessageBubble({
           <User className="h-4 w-4 text-muted-foreground" />
         </div>
       )}
+    </div>
+  );
+}
+
+/** 把正文里的 [[cite:ref]] 替换为可读的引用编号 */
+function renderCitationText(content: string, citations?: ChatCitation[]) {
+  if (!citations || citations.length === 0) return content;
+  const indexByRef = new Map(citations.map((item, index) => [item.ref, index + 1]));
+  return content.split(/(\[\[cite:[^\]]+\]\])/g).map((part, index) => {
+    const match = part.match(/^\[\[cite:([^\]]+)\]\]$/);
+    if (!match) return <span key={index}>{part}</span>;
+    const no = indexByRef.get(match[1].trim());
+    return no ? (
+      <sup key={index} className="mx-0.5 text-[10px] text-primary">
+        [{no}]
+      </sup>
+    ) : null;
+  });
+}
+
+interface ResolvedCitation {
+  ref: string;
+  kind: 'knowledge' | 'memory';
+  title: string;
+  locator?: string;
+  snippet?: string;
+  content?: string;
+  deleted?: boolean;
+}
+
+function CitationList({ citations }: { citations: ChatCitation[] }) {
+  const [expired, setExpired] = useState<Record<string, boolean>>({});
+  const [resolving, setResolving] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ResolvedCitation | null>(null);
+  const [open, setOpen] = useState(false);
+
+  const handleOpen = async (citation: ChatCitation) => {
+    if (expired[citation.ref] || resolving) return;
+    setResolving(citation.ref);
+    try {
+      const res = await apiGet<ResolvedCitation>(
+        `/kernel/retrieval/citations/${encodeURIComponent(citation.ref)}`,
+        { include_content: 'true' },
+      );
+      if (res.code === 0 && res.data) {
+        if (res.data.deleted) {
+          setExpired((prev) => ({ ...prev, [citation.ref]: true }));
+          return;
+        }
+        setDetail(res.data);
+        setOpen(true);
+      } else if (res.code === 404) {
+        // 来源已删除或无权限：按失效展示，不弹错误
+        setExpired((prev) => ({ ...prev, [citation.ref]: true }));
+      } else {
+        toast.error(res.msg || '引用校验失败');
+      }
+    } catch {
+      toast.error('引用校验失败');
+    } finally {
+      setResolving(null);
+    }
+  };
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-xs text-muted-foreground">引用</span>
+      {citations.map((citation, index) => {
+        const isExpired = Boolean(expired[citation.ref]);
+        return (
+          <button
+            key={citation.ref}
+            type="button"
+            disabled={isExpired || resolving === citation.ref}
+            onClick={() => void handleOpen(citation)}
+            title={citation.ref}
+            className={cn(
+              'inline-flex max-w-[260px] items-center gap-1 rounded-full border px-2 py-0.5 text-xs transition-colors',
+              isExpired
+                ? 'cursor-not-allowed border-dashed text-muted-foreground opacity-70'
+                : 'hover:border-primary/50 hover:bg-muted',
+            )}
+          >
+            <span className={cn('font-medium', isExpired && 'line-through')}>[{index + 1}]</span>
+            <span className={cn('truncate', isExpired && 'line-through')}>
+              {citation.title || citation.ref}
+            </span>
+            {isExpired ? (
+              <span className="shrink-0 text-[10px]">已失效</span>
+            ) : resolving === citation.ref ? (
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+            ) : (
+              <ExternalLink className="h-3 w-3 shrink-0" />
+            )}
+          </button>
+        );
+      })}
+
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{detail?.title || '引用来源'}</DialogTitle>
+          </DialogHeader>
+          {detail && (
+            <div className="space-y-3 text-sm">
+              <div>
+                <p className="text-xs text-muted-foreground">来源编号</p>
+                <p className="break-all font-mono text-xs">{detail.ref}</p>
+              </div>
+              {detail.locator && (
+                <div>
+                  <p className="text-xs text-muted-foreground">位置</p>
+                  <p>{detail.locator}</p>
+                </div>
+              )}
+              <div>
+                <p className="text-xs text-muted-foreground">片段</p>
+                <p className="max-h-64 overflow-auto whitespace-pre-wrap">
+                  {detail.content || detail.snippet || '（无可用内容）'}
+                </p>
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOpen(false)}>
+              关闭
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
