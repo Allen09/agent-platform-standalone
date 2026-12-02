@@ -261,7 +261,7 @@ function requireHandler(args: ShapeRunnerArgs): string {
  * - E：内核直接开审批单，停在等待态。
  */
 const SHAPE_RUNNERS: Record<ShapeType, ShapeRunner> = {
-  A: async ({ ctx, step, input }) => {
+  A: async ({ ctx, pack, step, input }) => {
     if (!step.workflow_id) {
       throw new KernelError('SHAPE_CONTRACT_VIOLATION', `形态 A 步骤缺少 workflow_id：${step.id}`, {
         details: { stepId: step.id },
@@ -272,6 +272,7 @@ const SHAPE_RUNNERS: Record<ShapeType, ShapeRunner> = {
       {
         stepId: step.id,
         workflowId: step.workflow_id,
+        graph: pack.graph,
         approvalStepId: step.approval_step,
         assigneeRule: step.assignee ?? 'org_manager',
         timeoutSeconds: step.timeout_seconds,

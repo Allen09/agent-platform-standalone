@@ -9,6 +9,8 @@ export interface DeterministicStepSpec {
   stepId: string;
   /** workflows.id */
   workflowId: string;
+  /** 调用方显式传入的图（优先于按 workflowId 查 workflows.graph_json） */
+  graph?: unknown;
   /** 等待审批时对应的形态 E 步骤 id */
   approvalStepId?: string;
   assigneeRule?: string;

@@ -9,6 +9,19 @@ import { newId } from '@/kernel/util';
 import type { DeterministicStepResult, DeterministicStepSpec } from './contracts';
 
 /**
+ * 选择形态 A 实际执行的图：调用方显式传入的图优先，缺失时才回落到查库结果。
+ * 锁定版本与当前图可能不同，已传入的版本不允许被库里的当前图覆盖。
+ */
+export function pickDeterministicGraph(preferred: unknown, fallback: unknown): GraphData | null {
+  for (const candidate of [preferred, fallback]) {
+    if (candidate && typeof candidate === 'object' && Array.isArray((candidate as GraphData).nodes)) {
+      return candidate as GraphData;
+    }
+  }
+  return null;
+}
+
+/**
  * 形态 A 适配层：内核调度 → 图执行 → 映射/审批。
  *
  * 执行链路的硬约束（双轨切换后）：
@@ -28,12 +41,15 @@ export async function runDeterministicStep(
     throw new KernelError('SHAPE_CONTRACT_VIOLATION', '形态 A 必须在实例上下文内执行');
   }
 
-  const { rows } = await queryDb<{ graph_json: GraphData }>(
-    `SELECT graph_json FROM workflows WHERE id = $1 LIMIT 1`,
-    [spec.workflowId],
-  );
-  const graph = rows[0]?.graph_json;
-  if (!graph || !Array.isArray(graph.nodes)) {
+  let graph = pickDeterministicGraph(spec.graph, null);
+  if (!graph) {
+    const { rows } = await queryDb<{ graph_json: GraphData }>(
+      `SELECT graph_json FROM workflows WHERE id = $1 LIMIT 1`,
+      [spec.workflowId],
+    );
+    graph = pickDeterministicGraph(rows[0]?.graph_json, null);
+  }
+  if (!graph) {
     throw new KernelError('SHAPE_CONTRACT_VIOLATION', `形态 A 引用的工作流不存在或图为空：${spec.workflowId}`, {
       details: { stepId: spec.stepId, workflowId: spec.workflowId },
     });

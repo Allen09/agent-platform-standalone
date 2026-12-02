@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { validateGraph, type GraphData, type GraphNode, type GraphEdge } from "./engine";
+import { pickDeterministicGraph } from "@/shapes/a-deterministic";
+import { buildCanvasPack } from "@/scenarios/canvas";
+import type { ScenarioManifest } from "@/kernel/contracts";
 
 // ---------- 测试夹具构造助手 ----------
 function node(id: string, type: string, data: Record<string, unknown> = {}): GraphNode {
@@ -440,4 +443,31 @@ test("validateGraph: mechanism_source_values 必须是 JSON 对象（数组/字�
     },
   );
   assert.deepEqual(okErrs, []);
+});
+
+test("形态 A：显式传入的锁定版图必须覆盖当前图", () => {
+  const locked = graph(
+    [node("s", "start"), node("e", "end", { output_expr: "LOCKED_GRAPH" })],
+    [edge("e1", "s", "e")],
+  );
+  const current = graph(
+    [node("s", "start"), node("e", "end", { output_expr: "CURRENT_GRAPH" })],
+    [edge("e1", "s", "e")],
+  );
+
+  assert.equal(pickDeterministicGraph(locked, current), locked);
+  assert.equal(pickDeterministicGraph(null, current), current);
+  assert.equal(pickDeterministicGraph({}, current), current);
+  assert.equal(pickDeterministicGraph(undefined, undefined), null);
+
+  const manifest = {
+    key: "canvas.workflow",
+    version: "1.0.1",
+    kernel_api: ">=1.0.0 <2.0.0",
+    primary_shape: "A",
+    entry: "canvas_entry",
+    shapes: [{ id: "graph", type: "A", workflow_id: "wf_locked" }],
+    flows: [{ key: "default", default: true, steps: [{ step: "graph" }] }],
+  } as unknown as ScenarioManifest;
+  assert.equal(buildCanvasPack(manifest, locked).graph, locked);
 });

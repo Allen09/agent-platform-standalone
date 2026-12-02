@@ -1300,6 +1300,11 @@ export interface ScenarioPack {
   manifest: ScenarioManifest;
   handlers: Record<string, ScenarioHandler>;
   /**
+   * 调用方显式传入的工作流图（如画布运行时包已按发布版本锁定）。
+   * 形态 A 优先使用该图，未传入时才按 manifest 的 workflow_id 回落查库。
+   */
+  graph?: unknown;
+  /**
    * 形态 D 的默认外部事件订阅（发版决定）。
    * 租户可在管理接口里增订/退订，运行期按「默认 ∪ 租户增订 − 租户退订」判定。
    */

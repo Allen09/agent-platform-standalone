@@ -82,7 +82,7 @@ export async function ensureCanvasExport(input: {
       WHERE id = $1`,
     [input.workflowId, JSON.stringify(exp.manifest), exp.checksum],
   );
-  return { checksum: exp.checksum, issues: [], pack: buildCanvasPack(exp.manifest) };
+  return { checksum: exp.checksum, issues: [], pack: buildCanvasPack(exp.manifest, input.graph) };
 }
 
 /**

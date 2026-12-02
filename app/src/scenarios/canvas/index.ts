@@ -22,7 +22,7 @@ export const CANVAS_PACK: ScenarioPack = {
 };
 
 /** 运行时包：保留模板的 key/version，只替换 manifest 与处理器。 */
-export function buildCanvasPack(runtimeManifest: ScenarioManifest): ScenarioPack {
+export function buildCanvasPack(runtimeManifest: ScenarioManifest, graph?: unknown): ScenarioPack {
   const handlers: Record<string, ScenarioHandler> = {
     canvas_entry: async () => ({ status: 'ok' }),
   };
@@ -37,5 +37,5 @@ export function buildCanvasPack(runtimeManifest: ScenarioManifest): ScenarioPack
       },
     ]),
   );
-  return { manifest: runtimeManifest, handlers, tools };
+  return { manifest: runtimeManifest, handlers, tools, graph };
 }
