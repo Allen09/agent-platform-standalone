@@ -158,16 +158,19 @@ test('external: 错误分类映射到五个稳定错误码', () => {
   assert.equal(err.details?.failure_kind, 'timeout');
 });
 
-test('external: 凭据只允许 env: 引用，明文与缺失环境变量都拒绝', () => {
-  assert.throws(() => resolveCredentialRef('secret-plaintext'), (err: unknown) => {
-    assert.ok(err instanceof ExternalAdapterError);
-    assert.equal(err.failure, 'config');
-    assert.equal(err.code, 'ADAPTER_CONFIG_INVALID');
-    return true;
-  });
-  assert.throws(() => resolveCredentialRef('env:EXT_TEST_MISSING_TOKEN'), /未设置/);
+test('external: 凭据只允许 env:/secret: 引用，明文与缺失环境变量都拒绝', async () => {
+  await assert.rejects(
+    () => resolveCredentialRef('secret-plaintext'),
+    (err: unknown) => {
+      assert.ok(err instanceof ExternalAdapterError);
+      assert.equal(err.failure, 'config');
+      assert.equal(err.code, 'ADAPTER_CONFIG_INVALID');
+      return true;
+    },
+  );
+  await assert.rejects(() => resolveCredentialRef('env:EXT_TEST_MISSING_TOKEN'), /未设置/);
   process.env.EXT_TEST_TOKEN = 'token-value';
-  assert.equal(resolveCredentialRef('env:EXT_TEST_TOKEN'), 'token-value');
+  assert.equal(await resolveCredentialRef('env:EXT_TEST_TOKEN'), 'token-value');
 });
 
 test('external: 连接参数里的明文凭据被拒绝，env: 引用放行', () => {
@@ -227,7 +230,7 @@ test('http: 读取成功并按声明校验返回结构（含鉴权引用）', as
         },
         credentialRef: 'env:EXT_TEST_TOKEN',
       }),
-      resolveCredentialRef('env:EXT_TEST_TOKEN'),
+      await resolveCredentialRef('env:EXT_TEST_TOKEN'),
     );
     const result = await adapter.execute(
       'read',

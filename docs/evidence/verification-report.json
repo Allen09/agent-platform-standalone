@@ -1,0 +1,68 @@
+{
+  "base": "http://127.0.0.1:3000",
+  "login": {
+    "ok": true,
+    "url": "http://127.0.0.1:3000/",
+    "title": "智能体归一管理平台"
+  },
+  "pages": [
+    {
+      "key": "release-control",
+      "path": "/kernel/release-control",
+      "url": "http://127.0.0.1:3000/kernel/release-control",
+      "title": "智能体归一管理平台",
+      "text_preview": "Agent Control 归一管理平台 工作台 模型管理 机理模型 运行服务 数据源管理 外部连接 外部死信 技能管理 工具管理 智能体 市场 对话界面 文件管理 权限管理 治理内核 策略管理 场景工坊 发布开关 解码自检 用户管理 团队管理 审计日志 成本监控 系统 系统设置 管理 管理员 管理员 工作台 ⌘ K 管理 管理员 管理员 发布开关 形态开关与 kill switch（场景 / 形态 / 指标）；停用后新实例创建被拒并写审计，在途实例不回溯。 刷新 形态开关（shape_flags） 形态 名称 状态 白名单组织 原因 更新 操作 A 确定性编排 启用 - - - - 停用 B 有界自主循环 启用 - - - - 停用 C 长事务/Saga 启用 - - - - 停用 D 事件驱动 启用 - - - - 停用 E 人在环审批 启用 - - - - 停用 F 批量作业 启用 - - - - 停用 Kill switch（scenario / shape / metric） 作用域 场景（scenario） 形态（shape） 指标（metric） 作用域键 原因（写入审计） 停用 解除 作用域 作用域键 状态 原因 创建时间 操作 暂无 kill switch",
+      "api_errors": [],
+      "screenshot": "D:\\资料\\部署\\ai_openEuler_remotedb\\AgentPlatform_openEuler_RemoteDB\\docs\\evidence\\release-control\\release-control.png"
+    },
+    {
+      "key": "incidents",
+      "path": "/kernel/incidents/kin_LxiJ_GyXALj2MQDmgwoKMA",
+      "url": "http://127.0.0.1:3000/kernel/incidents/kin_LxiJ_GyXALj2MQDmgwoKMA",
+      "title": "智能体归一管理平台",
+      "text_preview": "Agent Control 归一管理平台 工作台 模型管理 机理模型 运行服务 数据源管理 外部连接 外部死信 技能管理 工具管理 智能体 市场 对话界面 文件管理 权限管理 治理内核 策略管理 场景工坊 发布开关 解码自检 用户管理 团队管理 审计日志 成本监控 系统 系统设置 管理 管理员 管理员 工作台 ⌘ K 管理 管理员 管理员 异常详情 kin_LxiJ_GyXALj2MQDmgwoKMA 返回控制台 刷新 实例概况 场景 expense.travel_approval 状态 rejected 结果 failed 发起人 u-admin 创建 2026/11/16 09:36:49 更新时间 2026/11/16 10:37:18 关闭时间 2026/11/16 10:37:18 是否进死信 否 失败摘要 失败环节 - 错误码 - 发生时间 - 尝试次数 - 可读原因 - 证据一：死信 类型 标识 尝试 最近错误 没有死信记录 证据二：运行事件（6 条） # 类型 名称 耗时 时间 8274 flow_started kernel.flow - 2026/11/16 09:36:49 8275 span_started handler.declarative.prepare - 2026/11/16 09:36:49 8276 span_finished handler",
+      "api_errors": [],
+      "screenshot": "D:\\资料\\部署\\ai_openEuler_remotedb\\AgentPlatform_openEuler_RemoteDB\\docs\\evidence\\incidents\\incident-kin_LxiJ.png"
+    },
+    {
+      "key": "proposals",
+      "path": "/kernel/proposals/prp_ZaLc8MC-36HsYn7ZzHP8Gg",
+      "url": "http://127.0.0.1:3000/kernel/proposals/prp_ZaLc8MC-36HsYn7ZzHP8Gg",
+      "title": "智能体归一管理平台",
+      "text_preview": "Agent Control 归一管理平台 工作台 模型管理 机理模型 运行服务 数据源管理 外部连接 外部死信 技能管理 工具管理 智能体 市场 对话界面 文件管理 权限管理 治理内核 策略管理 场景工坊 发布开关 解码自检 用户管理 团队管理 审计日志 成本监控 系统 系统设置 管理 管理员 管理员 工作台 ⌘ K 管理 管理员 管理员 提议详情 prp_ZaLc8MC-36HsYn7ZzHP8Gg 返回控制台 刷新 提议概况 场景 expense.travel_approval 状态 executed 工具 - 修订 0 意图 提交差旅报销 amount_cents=200000 invoice_no=INV-20261116-006 场景 expense.travel_approval 创建 2026/11/16 09:36:49 更新时间 2026/11/16 09:36:49 父提议 - 形状 - 模型 / 置信度 / Schema 校验 模型 - 置信度 - 结构化输出 - 后端强制 - Schema 校验 确定性解析（无需模型结构校验） 输出摘要 - 契约来源 - 契约摘要 - 降级原因 - 策略仲裁与退回原因 策略 expense.travel_approval.gate · v1 仲裁结论 allow 安全级别 medium 需审批人 - 退回原因 / 约束说明 ",
+      "api_errors": [],
+      "screenshot": "D:\\资料\\部署\\ai_openEuler_remotedb\\AgentPlatform_openEuler_RemoteDB\\docs\\evidence\\proposals\\proposal-prp_ZaLc8.png"
+    },
+    {
+      "key": "external-connections",
+      "path": "/kernel/external-connections",
+      "url": "http://127.0.0.1:3000/kernel/external-connections",
+      "title": "智能体归一管理平台",
+      "text_preview": "Agent Control 归一管理平台 工作台 模型管理 机理模型 运行服务 数据源管理 外部连接 外部死信 技能管理 工具管理 智能体 市场 对话界面 文件管理 权限管理 治理内核 策略管理 场景工坊 发布开关 解码自检 用户管理 团队管理 审计日志 成本监控 系统 系统设置 管理 管理员 管理员 工作台 ⌘ K 管理 管理员 管理员 外部连接登记 统一登记 HTTP / Modbus TCP / PostgreSQL 连接，按租户隔离。凭据只保存 secret:/env: 引用， 运行期由 SecretBroker 解析；失败会累计熔断并写入死信。 刷新 新增连接 连接列表 连接 协议 端点 凭据引用 状态 最近测试 操作 ext.demo.down 外部适配器验收连接（mock） HTTP http://127.0.0.1:57856 未配置 启用 未测试 测试 停用 ext.demo.modbus 外部适配器验收连接（mock） Modbus TCP 127.0.0.1:57855 未配置 启用 未测试 测试 停用 ext.demo.http 外部适配器验收连接（mock） HTTP http://127.0.0.1:57854 env: 引用 env:EXT_DEMO_TOKEN 启用 未测试 测试 停用",
+      "api_errors": [],
+      "screenshot": "D:\\资料\\部署\\ai_openEuler_remotedb\\AgentPlatform_openEuler_RemoteDB\\docs\\evidence\\external-connections\\external-connections.png"
+    },
+    {
+      "key": "external-dead-letters",
+      "path": "/kernel/external-dead-letters",
+      "url": "http://127.0.0.1:3000/kernel/external-dead-letters",
+      "title": "智能体归一管理平台",
+      "text_preview": "Agent Control 归一管理平台 工作台 模型管理 机理模型 运行服务 数据源管理 外部连接 外部死信 技能管理 工具管理 智能体 市场 对话界面 文件管理 权限管理 治理内核 策略管理 场景工坊 发布开关 解码自检 用户管理 团队管理 审计日志 成本监控 系统 系统设置 管理 管理员 管理员 工作台 ⌘ K 管理 管理员 管理员 外部连接死信 展示连接测试 / 通用调用失败后落下的死信；载荷已脱敏，可直接重放或丢弃。 刷新 筛选 状态 待处理 连接 全部连接 开始时间 结束时间 条数上限 50 死信列表（0） 时间 连接 协议 操作 错误 次数 状态 操作 没有符合条件的死信",
+      "api_errors": [],
+      "screenshot": "D:\\资料\\部署\\ai_openEuler_remotedb\\AgentPlatform_openEuler_RemoteDB\\docs\\evidence\\external-dead-letters\\external-dead-letters.png"
+    }
+  ],
+  "taskPlans": {
+    "detail_button_count": 10,
+    "opened": true,
+    "has_plan_section": true,
+    "has_empty_hint": false,
+    "api_errors": [],
+    "text_preview": "Agent Control 归一管理平台 工作台 模型管理 机理模型 运行服务 数据源管理 外部连接 外部死信 技能管理 工具管理 智能体 市场 对话界面 文件管理 权限管理 治理内核 策略管理 场景工坊 发布开关 解码自检 用户管理 团队管理 审计日志 成本监控 系统 系统设置 管理 管理员 管理员 工作台 ⌘ K 管理 管理员 管理员 治理内核控制台 实例、审批待办与死信处置；所有处置动作写内核审计，viewer 只读。 刷新 实例列表（586） 审批待办 死信处置 runs · day · user 0 / 50 剩余 50 · reject · 窗口起点 2026/12/2 08:00:00 实例列表 全部状态 created running awaiting_approval approved succeeded failed cancelled 实例 场景 状态 结果 发起人 待审批 创建时间 操作 kin_mJV3IWh0Nq… expense.reimburse approved succeeded u-admin - 2026/11/17 11:44:04 详情 kin_LxiJ_GyXAL… expense.travel_approval rejected failed u-admin - 2026/11/16 09:36:49 详情 kin_H4mS8sgMdp… expense.travel_approval approved succeeded u-admin - 2026/11/16 09:34:55 详情 kin_8nMbNPJfCH… expense.travel_approval rejected failed u-admin - 2026/11/16 09:26:03 详情 kin_EfE_Qkl20O… expense.travel_a",
+    "screenshot": "D:\\资料\\部署\\ai_openEuler_remotedb\\AgentPlatform_openEuler_RemoteDB\\docs\\evidence\\task-plans\\kernel-task-plans.png"
+  },
+  "errors": [
+    "console: Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "console: Failed to load resource: the server responded with a status of 401 (Unauthorized)"
+  ]
+}

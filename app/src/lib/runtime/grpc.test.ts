@@ -284,11 +284,11 @@ test('gRPC 健康检查：SERVING → healthy；未实现 → not_implemented', 
   assert.equal(missing.error_code, 'NOT_IMPLEMENTED');
 });
 
-test('auth_type 选项与解析器一致：支持项可解析、header/mtls 不可用', () => {
+test('auth_type 选项与解析器一致：支持项可解析、header/mtls 不可用', async () => {
   process.env.TEST_AUTH_CONSISTENCY = 'token';
   try {
     for (const type of SUPPORTED_AUTH_TYPES) {
-      const resolved = resolveAuthHeaders(type, type === 'none' ? null : 'env:TEST_AUTH_CONSISTENCY');
+      const resolved = await resolveAuthHeaders(type, type === 'none' ? null : 'env:TEST_AUTH_CONSISTENCY');
       if (type === 'none') {
         assert.deepEqual(resolved.headers, {});
       } else {
@@ -297,12 +297,12 @@ test('auth_type 选项与解析器一致：支持项可解析、header/mtls 不�
       }
     }
 
-    assert.throws(
-      () => resolveAuthHeaders('header', 'env:TEST_AUTH_CONSISTENCY'),
+    await assert.rejects(
+      resolveAuthHeaders('header', 'env:TEST_AUTH_CONSISTENCY'),
       (e: unknown) => e instanceof RuntimeCallError && e.code === 'AUTH_UNSUPPORTED',
     );
-    assert.throws(
-      () => resolveAuthHeaders('mtls', 'env:TEST_AUTH_CONSISTENCY'),
+    await assert.rejects(
+      resolveAuthHeaders('mtls', 'env:TEST_AUTH_CONSISTENCY'),
       (e: unknown) => e instanceof RuntimeCallError && e.code === 'AUTH_UNSUPPORTED' && /暂未实现/.test(e.message),
     );
   } finally {

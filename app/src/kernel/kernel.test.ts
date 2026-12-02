@@ -19,6 +19,7 @@ import {
   UNAVAILABLE_CAPABILITIES,
   type AuditAppendInput,
   type KernelContext,
+  type PolicyArbitration,
   type ScenarioManifest,
   type ScenarioPack,
 } from './contracts';
@@ -26,7 +27,7 @@ import { KernelError, toErrorResponse } from './errors';
 import { resolveFlow, validateFlowComposition } from './flow';
 import { arbitratePolicy, createPolicyApi, previewPolicy, validateManifestPolicyBindings, validatePolicyCondition } from './policy';
 import { evaluateRuleState } from './policy/conditions';
-import { policyDigestOf, validateProposalShape } from './proposal';
+import { applyConfidenceGate, policyDigestOf, validateProposalShape } from './proposal';
 import { createSandboxApi } from './sandbox';
 import { createToolsApi, retryDelayMs } from './tools';
 import { satisfiesKernelApi, sha256, stableStringify } from './util';
@@ -931,6 +932,46 @@ test('F 批次汇总允许部分成功', () => {
   assert.equal(batchStatusOf(0, 0), 'succeeded');
   assert.equal(batchStatusOf(490, 10), 'partial');
   assert.equal(batchStatusOf(0, 10), 'failed');
+});
+
+// ============ 提议置信度闸门 ============
+
+const allowArbitration = {
+  decision: 'allow',
+  policyKey: 'demo.guard',
+  version: 1,
+  hits: [],
+  inputDigest: 'digest',
+  constraintNote: null,
+  approvalRequiredBy: null,
+  safetyLevel: 'low',
+  softBlocked: false,
+  applicable: true,
+} as PolicyArbitration;
+
+test('低置信度 allow 被降级为 require_approval', () => {
+  const gated = applyConfidenceGate(allowArbitration, 0.4, 0.6, 'member');
+  assert.equal(gated.decision, 'require_approval');
+  assert.equal(gated.approvalRequiredBy, 'member');
+  assert.equal(gated.softBlocked, true);
+  assert.match(gated.constraintNote ?? '', /低于阈值/);
+});
+
+test('置信度达到阈值时保持 allow', () => {
+  const gated = applyConfidenceGate(allowArbitration, 0.8, 0.6, 'admin');
+  assert.equal(gated.decision, 'allow');
+});
+
+test('无置信度信息时不做降级', () => {
+  const gated = applyConfidenceGate(allowArbitration, null, 0.6, 'admin');
+  assert.equal(gated.decision, 'allow');
+});
+
+test('已经是 require_approval 的结论不被改写', () => {
+  const base = { ...allowArbitration, decision: 'require_approval' } as PolicyArbitration;
+  const gated = applyConfidenceGate(base, 0.1, 0.6, 'admin');
+  assert.equal(gated.decision, 'require_approval');
+  assert.equal(gated.constraintNote, null);
 });
 
 // ============ 声明式流程：组合合法性（准入期） ============
