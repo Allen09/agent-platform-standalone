@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { getCurrentUser, ensureAuthSchema } from "@/lib/auth";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
-import { ensureAgentsSchema, canManageAgent, findAgentReferences } from "@/lib/agents";
+import { ensureAgentsSchema, canManageAgent, findAgentReferences, AGENT_NAME_MAX, AGENT_PROMPT_MAX } from "@/lib/agents";
 
 export const runtime = "nodejs";
 
@@ -92,11 +92,28 @@ export async function PATCH(
     return apiError("参数错误", 400, 400);
   }
 
-  const next: { name?: string; description?: string; workflow_id?: string; config?: Record<string, unknown> } = {};
-  if (typeof body.name === "string" && body.name.trim()) next.name = body.name.trim();
+  const next: {
+    name?: string;
+    description?: string;
+    workflow_id?: string | null;
+    config?: Record<string, unknown>;
+  } = {};
+  if (typeof body.name === "string" && body.name.trim()) {
+    const name = body.name.trim();
+    if (name.length > AGENT_NAME_MAX) return apiError(`名称不能超过 ${AGENT_NAME_MAX} 个字符`, 400, 400);
+    next.name = name;
+  }
   if (typeof body.description === "string") next.description = body.description;
-  if (typeof body.workflow_id === "string" && body.workflow_id.trim()) next.workflow_id = body.workflow_id.trim();
-  if (body.config && typeof body.config === "object") next.config = body.config as Record<string, unknown>;
+  if (body.workflow_id === null) next.workflow_id = null;
+  else if (typeof body.workflow_id === "string") next.workflow_id = body.workflow_id.trim() || null;
+  if (body.config && typeof body.config === "object") {
+    const config = body.config as Record<string, unknown>;
+    const prompt = typeof config.prompt === "string" ? config.prompt : "";
+    if (prompt.length > AGENT_PROMPT_MAX) {
+      return apiError(`提示词不能超过 ${AGENT_PROMPT_MAX} 个字符`, 400, 400);
+    }
+    next.config = config;
+  }
 
   // 校验工作流存在（若变更）
   if (next.workflow_id) {

@@ -2,7 +2,7 @@ import { NextRequest } from "next/server";
 import { getCurrentUser, requireRole, ensureAuthSchema } from "@/lib/auth";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
-import { ensureAgentsSchema } from "@/lib/agents";
+import { ensureAgentsSchema, AGENT_NAME_MAX, AGENT_PROMPT_MAX } from "@/lib/agents";
 
 export const runtime = "nodejs";
 
@@ -85,13 +85,14 @@ export async function POST(req: NextRequest) {
   const err = requireRole(user, "member");
   if (err) return err;
 
-  let name: string, workflow_id: string;
+  let name: string, workflow_id: string | null = null;
   let description = "";
   let config: Record<string, unknown> = {};
   try {
     const body = await req.json();
     name = String(body.name || "").trim();
-    workflow_id = String(body.workflow_id || "").trim();
+    const rawWorkflowId = String(body.workflow_id || "").trim();
+    workflow_id = rawWorkflowId || null;
     if (body.description) description = String(body.description).trim();
     if (body.config && typeof body.config === "object") config = body.config;
   } catch {
@@ -99,12 +100,18 @@ export async function POST(req: NextRequest) {
   }
 
   if (!name) return apiError("名称不能为空", 400, 400);
-  if (!workflow_id) return apiError("必须绑定一个工作流", 400, 400);
+  if (name.length > AGENT_NAME_MAX) return apiError(`名称不能超过 ${AGENT_NAME_MAX} 个字符`, 400, 400);
+  const prompt = typeof config.prompt === "string" ? config.prompt : "";
+  if (prompt.length > AGENT_PROMPT_MAX) {
+    return apiError(`提示词不能超过 ${AGENT_PROMPT_MAX} 个字符`, 400, 400);
+  }
 
-  // 校验工作流存在
-  const wfRes = await queryDb("SELECT id FROM public.workflows WHERE id = $1", [workflow_id]);
-  if ((wfRes.rows as unknown[]).length === 0) {
-    return apiError("绑定的工作流不存在", 400, 400);
+  // 校验工作流存在（可选绑定）
+  if (workflow_id) {
+    const wfRes = await queryDb("SELECT id FROM public.workflows WHERE id = $1", [workflow_id]);
+    if ((wfRes.rows as unknown[]).length === 0) {
+      return apiError("绑定的工作流不存在", 400, 400);
+    }
   }
 
   const id = genId("agent");

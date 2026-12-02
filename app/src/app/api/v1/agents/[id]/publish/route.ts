@@ -5,6 +5,8 @@ import { queryDb, apiSuccess, apiError } from "@/lib/db";
 import { ensureAgentsSchema, canManageAgent, resolveWorkflowGraph } from "@/lib/agents";
 import { validateGraph } from "@/app/api/v1/workflows/engine";
 import type { GraphData } from "@/app/api/v1/workflows/engine";
+import { requireQualityGate, toErrorResponse } from "@/kernel";
+import { tenantOf } from "@/lib/kernel-console";
 
 export const runtime = "nodejs";
 
@@ -34,14 +36,21 @@ export async function POST(
 
   // 可选的指定版本号
   let requestedVersion: number | null = null;
+  let qualityOverrideReason: string | null = null;
   try {
     const body = await req.json().catch(() => ({}));
     if (body && typeof body.version === "number") requestedVersion = body.version;
+    if (body && typeof body.quality_override_reason === "string") {
+      qualityOverrideReason = body.quality_override_reason;
+    }
   } catch {
     /* 忽略 */
   }
 
   // 1. 校验 workflow 存在
+  if (!agent.workflow_id) {
+    return apiError("该智能体未绑定工作流，无法发布为对外 API（可直接在对话中选择使用）", 400, 400);
+  }
   const workflowId = String(agent.workflow_id);
   const wfRes = await queryDb(
     "SELECT id, current_version, graph_json FROM public.workflows WHERE id = $1",
@@ -70,6 +79,24 @@ export async function POST(
   const errors = validateGraph(graph as GraphData);
   if (errors.length > 0) {
     return apiError(`工作流图无效：${errors.join("；")}`, 400, 400);
+  }
+
+  // 发布质量闸门：P0 失败阻断；豁免仅管理员且必须写原因
+  if (qualityOverrideReason && user.role !== "admin") {
+    return apiError("只有管理员可以豁免质量闸门", 403, 403);
+  }
+  try {
+    await requireQualityGate({
+      tenantId: tenantOf(user),
+      targetType: "agent",
+      targetKey: id,
+      candidateVersion: version === null ? null : String(version),
+      actor: { id: user.id, role: user.role },
+      overrideReason: qualityOverrideReason,
+    });
+  } catch (err) {
+    const mapped = toErrorResponse(err);
+    return Response.json(mapped.body, { status: mapped.status });
   }
 
   const now = new Date();
