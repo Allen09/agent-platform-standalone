@@ -1,8 +1,10 @@
 import { queryDb } from '@/lib/db';
 import type { ScenarioToolHandler } from '@/kernel/contracts';
+import { normalizeExpenseItems } from './split';
 
 /** 工具名与 manifest.tools 一一对应 */
 export const EXPENSE_TOOL = {
+  tripIntake: 'expense.trip_intake',
   invoiceRead: 'expense.invoice_read',
   invoiceValidate: 'expense.invoice_validate',
   duplicateCheck: 'expense.duplicate_check',
@@ -39,6 +41,28 @@ function str(value: unknown): string | null {
  * 工具内部可以读自己的 scn_ 表（查重），但资源级权限仍由内核 authz 决定。
  */
 export const expenseTools: Record<string, ScenarioToolHandler> = {
+  /**
+   * 行程级入口：把一次行程的多张票归一化为拆单计划。
+   * 只做确定性的结构校验与合计，不写任何外部系统；
+   * 真正的拆单落库由场景入口（on_enter / on_bounded_review）执行。
+   */
+  [EXPENSE_TOOL.tripIntake]: async ({ args }) => {
+    const plan = normalizeExpenseItems(args);
+    return {
+      ok: true,
+      total_cents: plan.totalCents,
+      item_count: plan.items.length,
+      multi: plan.multi,
+      category: plan.category,
+      items: plan.items.map((item) => ({
+        index: item.index + 1,
+        invoice_no: item.invoiceNo,
+        amount_cents: item.amountCents,
+        category: item.category,
+      })),
+    };
+  },
+
   /** 读取发票：真实系统里是调发票平台；这里以提交参数为票据来源 */
   [EXPENSE_TOOL.invoiceRead]: async ({ args }) => {
     const invoiceNo = str(args.invoice_no);

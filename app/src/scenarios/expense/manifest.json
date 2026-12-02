@@ -1,6 +1,6 @@
 {
   "key": "expense.reimburse",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "kernel_api": ">=1.0.0 <2.0.0",
   "gate": { "policy": "expense.gate", "version": 1, "on_reject": "rejected" },
   "primary_shape": "A",
@@ -151,6 +151,53 @@
     }
   ],
   "tools": [
+    {
+      "name": "expense.trip_intake",
+      "action": "expense.read",
+      "mode": "read",
+      "side_effect": "read",
+      "risk_level": "low",
+      "cost": 1,
+      "timeout_ms": 8000,
+      "max_result_bytes": 16384,
+      "description": "一次行程报销入口：接收多张发票明细，按票拆单（本身不写外部系统）",
+      "input_schema": {
+        "type": "object",
+        "required": ["items", "amount_cents"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "required": ["invoice_no", "amount_cents"],
+              "properties": {
+                "invoice_no": { "type": "string", "minLength": 6, "maxLength": 32 },
+                "amount_cents": { "type": "number", "exclusiveMinimum": 0 },
+                "category": { "type": "string" },
+                "invoice_date": { "type": ["string", "null"] },
+                "seller": { "type": ["string", "null"] }
+              }
+            }
+          },
+          "amount_cents": { "type": "number", "exclusiveMinimum": 0 },
+          "currency": { "type": "string" },
+          "employee_user_id": { "type": "string" }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["ok"],
+        "properties": {
+          "ok": { "type": "boolean" },
+          "total_cents": { "type": "number" },
+          "item_count": { "type": "number" },
+          "multi": { "type": "boolean" },
+          "category": { "type": "string" }
+        }
+      }
+    },
     {
       "name": "expense.invoice_read",
       "action": "expense.read",

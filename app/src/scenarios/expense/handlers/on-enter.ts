@@ -3,6 +3,7 @@ import { queryDb } from '@/lib/db';
 import type { KernelContext, PolicyResult } from '@/kernel/contracts';
 import { KernelError } from '@/kernel/errors';
 import type { DeterministicStepResult } from '@/shapes/a-deterministic/contracts';
+import { claimIdsForGroup, newClaimGroupId, normalizeExpenseItems } from '../split';
 
 const POLICY_KEY = 'expense.rules';
 const POLICY_VERSION = 1;
@@ -34,10 +35,12 @@ export async function onEnter(
     throw new KernelError('SHAPE_CONTRACT_VIOLATION', '场景入口必须在实例上下文内执行');
   }
 
-  const amountCents = Number(input.amount_cents);
+  // 多明细：一次行程的 N 张票拆成 N 笔单据，审批按组总额判定
+  const plan = normalizeExpenseItems(input);
+  const amountCents = plan.totalCents;
   const currency = String(input.currency ?? 'CNY');
-  const category = input.category ? String(input.category) : null;
-  const invoiceNo = input.invoice_no ? String(input.invoice_no) : null;
+  const category = plan.category;
+  const invoiceNo = plan.multi ? null : plan.items[0].invoiceNo;
   // 非 admin 只能给自己提单，避免通过 employee_user_id 冒名
   const employeeUserId =
     ctx.actor.role === 'admin'
@@ -62,34 +65,45 @@ export async function onEnter(
     throw err;
   }
 
-  const claimId = `exp_${randomUUID()}`;
+  const claimGroup = plan.multi ? newClaimGroupId() : null;
+  const claimIds = claimGroup
+    ? claimIdsForGroup(claimGroup, plan.items.length)
+    : [`exp_${randomUUID()}`];
   const initialStatus = policy.decision === 'reject' ? 'rejected' : 'pending_manager';
-  await queryDb(
-    `INSERT INTO scn_expense_reimburse_claims
-       (id, instance_id, tenant_id, employee_user_id, org_unit_id, amount_cents, currency, category, invoice_no, status, policy_decision)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,
-    [
-      claimId,
-      ctx.instanceId,
-      ctx.tenantId,
-      employeeUserId,
-      orgUnitId,
-      Number.isFinite(amountCents) ? amountCents : 0,
-      currency,
-      category,
-      invoiceNo,
-      initialStatus,
-      JSON.stringify(policy),
-    ],
-  );
 
-  // 内核不读业务表：归属由场景登记
-  await ctx.authz.registerResource({
-    type: 'expense_claim',
-    id: claimId,
-    ownerUserId: employeeUserId,
-    orgUnitId,
-  });
+  for (let index = 0; index < plan.items.length; index += 1) {
+    const item = plan.items[index];
+    await queryDb(
+      `INSERT INTO scn_expense_reimburse_claims
+         (id, instance_id, tenant_id, employee_user_id, org_unit_id, amount_cents, currency, category,
+          invoice_no, status, policy_decision, claim_group, item_index, item_count)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)`,
+      [
+        claimIds[index],
+        ctx.instanceId,
+        ctx.tenantId,
+        employeeUserId,
+        orgUnitId,
+        item.amountCents,
+        currency,
+        item.category,
+        item.invoiceNo,
+        initialStatus,
+        JSON.stringify(policy),
+        claimGroup,
+        claimGroup ? index + 1 : null,
+        claimGroup ? plan.items.length : null,
+      ],
+    );
+    // 内核不读业务表：归属由场景逐单登记
+    await ctx.authz.registerResource({
+      type: 'expense_claim',
+      id: claimIds[index],
+      ownerUserId: employeeUserId,
+      orgUnitId,
+    });
+  }
+  const claimId = claimIds[0];
 
   // 能力验证用故障注入（与 fail_forward / fail_compensation 同类模拟开关）：
   // 单据已落库后抛出，用于验证「失败 → 按 manifest.safe_revert 回到安全值」的内核链路。
@@ -105,11 +119,14 @@ export async function onEnter(
     resourceId: claimId,
     instanceId: ctx.instanceId,
     payload: {
-      amount_cents: Number.isFinite(amountCents) ? amountCents : 0,
+      amount_cents: amountCents,
       currency,
       category,
       policy_decision: policy.decision,
       input_digest: policy.inputDigest,
+      claim_group: claimGroup,
+      claim_ids: claimIds,
+      item_count: plan.items.length,
     },
   });
   await ctx.audit.append({
@@ -139,7 +156,7 @@ export async function onEnter(
     await ctx.quota.commit(reservation);
     return {
       stop_flow: true,
-      result: { status: 'rejected', claim_id: claimId, policy },
+      result: { status: 'rejected', claim_id: claimId, claim_ids: claimIds, claim_group: claimGroup, policy },
     };
   }
 
@@ -162,12 +179,23 @@ export async function onEnter(
 
   return {
     claim_id: claimId,
-    amount_cents: Number.isFinite(amountCents) ? amountCents : 0,
+    claim_ids: claimIds,
+    claim_group: claimGroup,
+    amount_cents: amountCents,
     currency,
     category: category ?? '',
     invoice_no: invoiceNo ?? '',
+    item_count: plan.items.length,
+    items: plan.items.map((item) => ({
+      index: item.index + 1,
+      invoice_no: item.invoiceNo,
+      amount_cents: item.amountCents,
+      category: item.category,
+    })),
     employee_user_id: employeeUserId,
-    approval_prompt: `报销单 ${claimId}，金额 ${amountCents} 分，请审批`,
+    approval_prompt: plan.multi
+      ? `本次报销共 ${plan.items.length} 笔，合计 ${amountCents} 分（组 ${claimGroup}），请审批`
+      : `报销单 ${claimId}，金额 ${amountCents} 分，请审批`,
   };
 }
 
