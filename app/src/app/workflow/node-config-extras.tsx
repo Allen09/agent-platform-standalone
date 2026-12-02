@@ -37,6 +37,7 @@ interface AgentOption {
   id: string;
   name: string;
   status: string;
+  callable: boolean;
 }
 
 interface ExtraProps {
@@ -54,11 +55,14 @@ function useAgentOptions(): { agents: AgentOption[] } {
       .then((res) => {
         if (cancelled || !res) return;
         const list: AgentOption[] = Array.isArray(res?.data?.list)
-          ? res.data.list.map((a: { id: string; name: string; status: string }) => ({
-              id: a.id,
-              name: a.name,
-              status: a.status,
-            }))
+          ? res.data.list
+              .map((a: { id: string; name: string; status: string; config?: { callable?: boolean } }) => ({
+                id: a.id,
+                name: a.name,
+                status: a.status,
+                callable: Boolean(a.config?.callable),
+              }))
+              .filter((a: AgentOption) => a.callable)
           : [];
         setAgents(list);
       })
@@ -95,10 +99,12 @@ export function AgentCallConfig({ nodeId, data, updateNodeData }: ExtraProps) {
           </SelectContent>
         </Select>
         {agents.length === 0 && (
-          <p className="text-[10px] text-amber-500 mt-1">暂无可用 Agent，请先在 /agents 创建并绑定工作流。</p>
+          <p className="text-[10px] text-amber-500 mt-1">
+            暂无可被调用的 Agent，请先在 /agents 中开启「可被其他智能体调用」。
+          </p>
         )}
         <p className="text-[10px] text-slate-500 mt-1">
-          内部同步调用该 Agent 当前绑定工作流，不经 HTTP/Bearer；draft/published/unpublished 均可被内部调用。
+          内部同步调用该 Agent：绑定工作流时执行工作流，未绑定时按提示词直接调用模型；draft/published/unpublished 均可被内部调用。
         </p>
       </div>
 

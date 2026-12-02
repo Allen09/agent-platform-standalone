@@ -253,13 +253,16 @@ export default function ScenarioFactoryPage() {
           setParams(defaultsOf(data.items[0]));
         }
         await loadDrafts();
-        const scenarios = await getJson<{ items: Array<{ key: string; carrier?: 'code' | 'declarative' }> }>(
+        // 接口返回 { scenarios }（历史版本曾用 { items }），两者都兼容，避免 undefined.filter
+        type ScenarioRef = { key: string; carrier?: 'code' | 'declarative' };
+        const scenarios = await getJson<{ scenarios?: ScenarioRef[]; items?: ScenarioRef[] }>(
           '/api/v1/kernel/scenarios',
-        ).catch(() => ({ items: [] }));
+        ).catch((): { scenarios: ScenarioRef[]; items: ScenarioRef[] } => ({ scenarios: [], items: [] }));
         if (cancelled) return;
+        const scenarioList = scenarios.scenarios ?? scenarios.items ?? [];
         setCarriers(
           Object.fromEntries(
-            scenarios.items
+            scenarioList
               .filter((item) => item.carrier)
               .map((item) => [item.key, item.carrier as 'code' | 'declarative']),
           ),

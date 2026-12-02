@@ -1,5 +1,5 @@
 import { queryDb, assertTablesExist } from '@/lib/db';
-import { chatCompletion, chatCompletionStream, type ChatContentPart } from '@/lib/litellm';
+import { chatCompletion, chatCompletionStream, resolveDefaultModelName, type ChatContentPart } from '@/lib/litellm';
 import { safeEvalBoolean, safeEvalValue, renderTemplate } from '@/lib/safe-expr';
 import { emitWorkflowEvent } from './workflow-events';
 import { recordAudit, AUDIT } from '@/lib/audit';
@@ -2930,6 +2930,159 @@ function evaluateExprOrConst(v: unknown, context: Record<string, unknown>): unkn
 
 // ====== Phase 5 批次2: Agent Call 节点（内部调用另一个 Agent，不走 HTTP/Bearer） ======
 
+/** 未绑定工作流的智能体：直接按提示词调用模型，结果装入 { output } 供输出映射使用 */
+async function executePromptAgentCall(
+  ctx: ExecContext,
+  node: GraphNode,
+  agentRow: {
+    id: string;
+    name: string;
+    config: Record<string, unknown>;
+  },
+  agentInput: Record<string, unknown>,
+  sStart: number,
+): Promise<NodeTerminal> {
+  const cfg = (agentRow.config || {}) as { prompt?: string; model?: string };
+  const systemPrompt = typeof cfg.prompt === 'string' ? cfg.prompt.trim() : '';
+  const sysQuery =
+    ctx.context.sys && typeof (ctx.context.sys as Record<string, unknown>).query === 'string'
+      ? String((ctx.context.sys as Record<string, unknown>).query)
+      : '';
+  const query =
+    typeof agentInput.query === 'string' && agentInput.query.trim()
+      ? agentInput.query
+      : sysQuery || JSON.stringify(agentInput);
+
+  const modelAlias = String(node.data.model_alias || cfg.model || '').trim();
+  const resolved = modelAlias ? { model: modelAlias } : await resolveDefaultModelName();
+  const modelName = resolved.model || '';
+
+  const nodeRunId = genId('nrun');
+  if (shouldPersist()) {
+    await queryDb(
+      `INSERT INTO workflow_node_runs
+       (id, run_id, node_id, node_type, status, input, output, error, started_at, scope_path, container_id, agent_id, agent_name, agent_instance_id)
+     VALUES ($1,$2,$3,'agent_call','running',$4::jsonb,NULL,NULL,$5,$6,$7,$8,$9,$10)`,
+      [
+        nodeRunId,
+        ctx.runId,
+        node.id,
+        JSON.stringify({ agent_id: agentRow.id, agent_name: agentRow.name, input: agentInput, mode: 'prompt' }),
+        new Date(sStart),
+        ctx.scope ? scopePath(ctx.scope) : null,
+        ctx.containerId ?? null,
+        agentRow.id,
+        agentRow.name,
+        null,
+      ],
+    );
+  }
+
+  let content = '';
+  let failMsg = '';
+  if (!modelName) {
+    failMsg = '没有可用的模型，请先在模型管理中启用一个模型';
+  } else {
+    const messages: Array<{ role: 'system' | 'user'; content: string }> = [];
+    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+    messages.push({ role: 'user', content: query });
+    const r = await chatCompletion(modelName, messages, {
+      temperature: 0.7,
+      source: 'workflow',
+      runId: ctx.runId,
+      agentId: agentRow.id,
+      userId: ctx.actorUserId ?? undefined,
+    });
+    if (!r.success || !r.data) {
+      failMsg = r.error?.message || '模型调用失败';
+    } else {
+      content = r.data.content || '';
+      if (!content.trim()) failMsg = '模型返回空内容';
+    }
+  }
+
+  const durationMs = Date.now() - sStart;
+  const finishedAt = new Date();
+  const strategy = String(node.data.error_strategy || 'abort') as 'abort' | 'fallback';
+
+  if (failMsg) {
+    if (shouldPersist()) {
+      await queryDb(
+        `UPDATE workflow_node_runs SET status='failed', error=$1, finished_at=$2, duration_ms=$3 WHERE id=$4`,
+        [`Agent「${agentRow.name}」执行失败：${failMsg}`, finishedAt, durationMs, nodeRunId],
+      );
+    }
+    emitWorkflowEvent({
+      type: 'node_failed',
+      run_id: ctx.runId,
+      node_id: node.id,
+      node_type: 'agent_call',
+      error: failMsg,
+      duration_ms: durationMs,
+    });
+    if (strategy === 'fallback') {
+      const fb = evaluateExprOrConst(node.data.agent_fallback_value, ctx.context);
+      setScopeValue(ctx, node.id, fb);
+      ctx.lastOutput = fb;
+      return 'continue';
+    }
+    ctx.errors.push(`Agent Call「${node.data.label || node.id}」调用 Agent「${agentRow.name}」失败：${failMsg}`);
+    await recordAudit({
+      action: AUDIT.AGENT_CALL,
+      actor: ctx.actorUserId ? { id: ctx.actorUserId } : null,
+      resourceType: 'agent',
+      resourceId: agentRow.id,
+      result: 'failure',
+      errorMsg: failMsg,
+      detail: { node_id: node.id, agent_name: agentRow.name, mode: 'prompt', team_id: ctx.teamId ?? null, root_run_id: ctx.rootRunId ?? ctx.runId },
+    }).catch(() => undefined);
+    return 'stop';
+  }
+
+  // 纯提示词智能体的终态统一为 { output: 文本 }，与工作流智能体保持同一映射约定
+  const agentFinal: Record<string, unknown> = { output: content };
+  const outputMapping = (node.data.output_mapping as Record<string, unknown>) || {};
+  const mapped: Record<string, unknown> = {};
+  const mappingView: Record<string, unknown> = {
+    ...agentInput,
+    sys: { query },
+    __finalOutput__: agentFinal,
+  };
+  if (Object.keys(outputMapping).length > 0) {
+    for (const [k, tpl] of Object.entries(outputMapping)) {
+      mapped[k] = evaluateExprOrConst(tpl, mappingView);
+    }
+  } else {
+    mapped.output = agentFinal;
+  }
+
+  if (shouldPersist()) {
+    await queryDb(
+      `UPDATE workflow_node_runs SET status='success', output=$1::jsonb, finished_at=$2, duration_ms=$3 WHERE id=$4`,
+      [JSON.stringify({ agent_id: agentRow.id, agent_name: agentRow.name, result: mapped, model: modelName, mode: 'prompt' }), finishedAt, durationMs, nodeRunId],
+    );
+  }
+  emitWorkflowEvent({
+    type: 'node_completed',
+    run_id: ctx.runId,
+    node_id: node.id,
+    node_type: 'agent_call',
+    output: mapped,
+    duration_ms: durationMs,
+  });
+  setScopeValue(ctx, node.id, mapped);
+  ctx.lastOutput = mapped;
+  await recordAudit({
+    action: AUDIT.AGENT_CALL,
+    actor: ctx.actorUserId ? { id: ctx.actorUserId } : null,
+    resourceType: 'agent',
+    resourceId: agentRow.id,
+    result: 'success',
+    detail: { node_id: node.id, agent_name: agentRow.name, mode: 'prompt', model: modelName, team_id: ctx.teamId ?? null, root_run_id: ctx.rootRunId ?? ctx.runId, duration_ms: durationMs },
+  }).catch(() => undefined);
+  return 'continue';
+}
+
 async function executeAgentCallNode(ctx: ExecContext, node: GraphNode): Promise<NodeTerminal> {
   const sStart = Date.now();
   if (ctx.counters) ctx.counters.agentCall += 1;
@@ -2960,23 +3113,33 @@ async function executeAgentCallNode(ctx: ExecContext, node: GraphNode): Promise<
     return 'stop';
   }
   const agentRow = agentRes.rows[0] as {
-    id: string; name: string; status: string; workflow_id: string;
+    id: string; name: string; status: string; workflow_id: string | null;
     published_version: number | null; config: Record<string, unknown>;
   };
+
+  // 入参映射（工作流 / 纯提示词智能体共用）
+  const inputMapping = (node.data.input_mapping as Record<string, unknown>) || {};
+  const agentInput: Record<string, unknown> = {};
+  for (const [k, tpl] of Object.entries(inputMapping)) {
+    agentInput[k] = evaluateExprOrConst(tpl, ctx.context);
+  }
+
+  // 未绑定工作流的智能体：直接按提示词调用模型
+  const agentWorkflowId = String(agentRow.workflow_id || '').trim();
+  if (!agentWorkflowId) {
+    return executePromptAgentCall(ctx, node, agentRow, agentInput, sStart);
+  }
+
   // 内部调用允许 draft/published/unpublished（与外部 Bearer 仅 published 区分）
-  const { graph: agentGraph } = await resolveAgentGraph(agentRow);
+  const { graph: agentGraph } = await resolveAgentGraph({
+    workflow_id: agentWorkflowId,
+    published_version: agentRow.published_version,
+  });
   if (!agentGraph) {
     const msg = `Agent「${agentRow.name}」绑定的工作流图缺失`;
     ctx.errors.push(msg);
     emitWorkflowEvent({ type: 'node_failed', run_id: ctx.runId, node_id: node.id, node_type: 'agent_call', error: msg });
     return 'stop';
-  }
-
-  // 入参映射（当前上下文 -> 被调 Agent 入参）
-  const inputMapping = (node.data.input_mapping as Record<string, unknown>) || {};
-  const agentInput: Record<string, unknown> = {};
-  for (const [k, tpl] of Object.entries(inputMapping)) {
-    agentInput[k] = evaluateExprOrConst(tpl, ctx.context);
   }
 
   // 调用方与被调方作用域隔离：新建独立子作用域（不继承外层 vars，只显式传 parent/blackboard/sys）
@@ -3024,7 +3187,7 @@ async function executeAgentCallNode(ctx: ExecContext, node: GraphNode): Promise<
   const frameP: FrameParams = {
     graph: agentGraph,
     runId: ctx.runId, // 复用同一顶层 run（事件/黑板/node_runs 同域）
-    workflowId: agentRow.workflow_id,
+    workflowId: agentWorkflowId,
     scope: agentScope,
     counters: ctx.counters!,
     abortSignal: ctx.abortSignal!,
