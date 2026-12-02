@@ -61,6 +61,8 @@ export type QualityExportPurpose = (typeof QUALITY_EXPORT_PURPOSES)[number];
 export const QUALITY_EXPORT_SCHEMA = 'kernel-quality-export';
 export const QUALITY_EXPORT_SCHEMA_VERSION = 1;
 export const REDACTION_POLICY_VERSION = 'mask-v1';
+export const QUALITY_EXPORT_JOB_STATUSES = ['queued', 'running', 'completed', 'failed', 'cancelled'] as const;
+export type QualityExportJobStatus = (typeof QUALITY_EXPORT_JOB_STATUSES)[number];
 
 /** 单条用例输入（发布时校验） */
 export interface EvalCaseInput {
@@ -342,4 +344,42 @@ export interface QualityExportArtifact {
   redactionPolicyVersion: string;
   redactionUnresolved: number;
   content: string;
+}
+
+/** 大导出分片 job：进度可查询，游标可续跑 */
+export interface QualityExportJobRecord {
+  id: string;
+  tenant_id: string;
+  schema_version: number;
+  selector: Record<string, unknown>;
+  purpose: string;
+  requested_by: string;
+  generated_at: string;
+  status: QualityExportJobStatus;
+  total_rows: number;
+  processed_rows: number;
+  shard_count: number;
+  chunk_size: number;
+  content_sha256: string | null;
+  redaction_unresolved: number;
+  redaction_rules: string[];
+  strict: boolean;
+  error: string | null;
+  attempts: number;
+  /** 0..1；total_rows 未知时为 0 */
+  progress: number;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QualityExportShardRecord {
+  id: string;
+  job_id: string;
+  shard_index: number;
+  row_start: number;
+  row_count: number;
+  content_sha256: string;
+  created_at: string;
 }

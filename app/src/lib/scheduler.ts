@@ -501,6 +501,18 @@ export async function tickQualityFeedbackAnchors(now = Date.now()): Promise<{
   return { tenants: rows.length, anchored, failed };
 }
 
+/**
+ * 回收中断/排队的大导出 job：每轮只推进少量分片，避免阻塞调度 tick。
+ * 正常情况下创建 job 时会后台自动推进；这里兜底进程重启/租约过期。
+ */
+export async function tickQualityExportJobs(limit = 3): Promise<{ picked: number; advanced: number }> {
+  if (process.env.QUALITY_EXPORT_JOB_RECOVERY_DISABLED === '1') {
+    return { picked: 0, advanced: 0 };
+  }
+  const { processQualityExportJobs } = await import('@/kernel/quality');
+  return processQualityExportJobs(limit);
+}
+
 /** 单轮扫描（工作流调度 + 漂移调度，整体跨实例互斥） */
 export async function tick(): Promise<void> {
   if (ticking) return;
@@ -560,6 +572,15 @@ export async function tick(): Promise<void> {
         }
       } catch (err) {
         console.error('[scheduler] feedback anchor tick failed:', err);
+      }
+      try {
+        // 质量闭环：回收中断/排队的大导出 job（每轮只推进少量分片）
+        const advanced = await tickQualityExportJobs();
+        if (advanced.picked > 0) {
+          console.log('[scheduler] quality export jobs:', JSON.stringify(advanced));
+        }
+      } catch (err) {
+        console.error('[scheduler] quality export recovery failed:', err);
       }
     });
     if (!acquired) {

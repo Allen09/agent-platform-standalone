@@ -4,6 +4,13 @@ import { evaluateAssertions, evaluateAssertionsWithJudge } from './runner';
 import { DEFAULT_EVAL_EXECUTORS } from './executors';
 import { JUDGE_MODEL_ENV, resolveJudgeModel } from './judge';
 import {
+  buildQualityExportHeader,
+  buildShardContent,
+  hashShardContents,
+  verifyShardContents,
+} from './export';
+import { QUALITY_EXPORT_SCHEMA, QUALITY_EXPORT_SCHEMA_VERSION, REDACTION_POLICY_VERSION } from './types';
+import {
   evalCasesContentHash,
   evaluateQualityGate,
   isRunFresh,
@@ -261,4 +268,58 @@ test('evaluateAssertionsWithJudge：judge 结论参与加权，未配置仍 skip
   }));
   assert.equal(judgedFail.verdict, 'fail');
   assert.equal(judgedFail.score, 0.25);
+});
+
+test('导出分片：拼接后的内容与单份 body 完全一致', () => {
+  const records = [
+    { type: 'badcase', id: 'b1', summary: '第一条' },
+    { type: 'badcase', id: 'b2', summary: '第二条' },
+    { type: 'feedback', id: 'f1', summary: '第三条' },
+  ];
+  const full = `${records.map((record) => JSON.stringify(record)).join('\n')}\n`;
+  const shards = [buildShardContent(records.slice(0, 1)), buildShardContent(records.slice(1, 3))];
+
+  assert.equal(shards.join(''), full);
+  assert.equal(hashShardContents(shards), hashShardContents([full]));
+  assert.equal(buildShardContent([]), '');
+});
+
+test('导出分片：header 契约与拼接 sha256 可复核', () => {
+  const records = Array.from({ length: 5 }, (_, i) => ({ type: 'badcase', id: `b${i}` }));
+  const shards = [buildShardContent(records.slice(0, 2)), buildShardContent(records.slice(2))];
+  const contentSha256 = hashShardContents(shards);
+  const header = buildQualityExportHeader({
+    tenantId: 't-default',
+    exportId: 'kqx_test',
+    generatedAt: '2026-01-01T00:00:00.000Z',
+    selector: { sources: ['badcase'] },
+    purpose: 'audit',
+    rowCount: records.length,
+    contentSha256,
+    redactionUnresolved: 0,
+    redactionRules: ['email'],
+  });
+  const redaction = header.redaction as {
+    policy_version: string;
+    rules: string[];
+    mode: string;
+    unresolved: number;
+  };
+
+  assert.equal(header.schema, QUALITY_EXPORT_SCHEMA);
+  assert.equal(header.version, QUALITY_EXPORT_SCHEMA_VERSION);
+  assert.equal(header.row_count, records.length);
+  assert.equal(header.content_sha256, contentSha256);
+  assert.equal(redaction.policy_version, REDACTION_POLICY_VERSION);
+  assert.deepEqual(redaction.rules, ['email']);
+
+  assert.deepEqual(verifyShardContents(shards, contentSha256), {
+    consistent: true,
+    actualSha256: contentSha256,
+  });
+
+  const tampered = [shards[0], `${shards[1]} `];
+  const checked = verifyShardContents(tampered, contentSha256);
+  assert.equal(checked.consistent, false);
+  assert.notEqual(checked.actualSha256, contentSha256);
 });
