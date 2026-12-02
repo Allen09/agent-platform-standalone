@@ -5,6 +5,7 @@ export interface ChatSessionRow {
   title: string;
   model: string | null;
   system_prompt: string | null;
+  agent_id: string | null;
   created_by: string | null;
   created_at: Date;
   updated_at: Date;
@@ -30,6 +31,7 @@ function rowToSession(row: Record<string, unknown>) {
     title: r.title as string,
     model: (r.model as string) || 'default-model',
     system_prompt: (r.systemPrompt as string) || '',
+    agent_id: (r.agentId as string) || null,
     created_by: (r.createdBy as string) || '',
     created_at: row.created_at ? new Date(row.created_at as string).toISOString() : '',
     updated_at: row.updated_at ? new Date(row.updated_at as string).toISOString() : '',

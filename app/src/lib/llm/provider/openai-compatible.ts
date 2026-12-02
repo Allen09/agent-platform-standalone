@@ -1,6 +1,7 @@
 // OpenAI 兼容协议的直连适配器
 // 覆盖 openai / custom(deepseek、qwen、moonshot、doubao 等) / azure
 import type {
+  LlmToolCall,
   NormalizedRequest,
   NormalizedResult,
   ProviderAdapter,
@@ -12,7 +13,12 @@ const DEFAULT_AZURE_API_VERSION = '2024-02-01';
 interface OpenAiChatResponse {
   id?: string;
   model?: string;
-  choices?: Array<{ message?: { content?: string | null } }>;
+  choices?: Array<{
+    message?: {
+      content?: string | null;
+      tool_calls?: LlmToolCall[];
+    };
+  }>;
   usage?: {
     prompt_tokens?: number;
     completion_tokens?: number;
@@ -49,16 +55,22 @@ function buildBody(
   if (req.max_tokens !== undefined) body.max_tokens = req.max_tokens;
   if (req.top_p !== undefined) body.top_p = req.top_p;
   if (req.response_format) body.response_format = req.response_format;
+  if (req.tools && req.tools.length > 0) {
+    body.tools = req.tools;
+    body.tool_choice = req.tool_choice ?? 'auto';
+  }
   return body;
 }
 
 function parseJson(json: unknown, cfg: ProviderConfig): NormalizedResult {
   const data = json as OpenAiChatResponse | null;
   const usage = data?.usage;
+  const message = data?.choices?.[0]?.message;
   return {
     id: data?.id,
     model: data?.model || cfg.modelName,
-    content: data?.choices?.[0]?.message?.content || '',
+    content: message?.content || '',
+    tool_calls: message?.tool_calls,
     usage: usage
       ? {
           prompt_tokens: Number(usage.prompt_tokens || 0),

@@ -37,6 +37,11 @@ export async function PATCH(
       values.push(body.system_prompt);
       idx++;
     }
+    if (body.agent_id !== undefined) {
+      fields.push(`agent_id = $${idx}`);
+      values.push(typeof body.agent_id === 'string' && body.agent_id.trim() ? body.agent_id.trim() : null);
+      idx++;
+    }
 
     if (fields.length === 0) {
       return apiError('没有可更新的字段', 1, 400);

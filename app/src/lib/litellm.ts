@@ -8,7 +8,7 @@
 import { queryDb, assertTablesExist } from "./db";
 import { getAdapter } from "./llm/provider";
 import { recordUsage, type UsageSource } from "./llm/usage";
-import type { LlmUsage, ProviderConfig } from "./llm/types";
+import type { LlmUsage, ProviderConfig, LlmToolCall } from "./llm/types";
 
 /**
  * 多模态消息内容分片（OpenAI 兼容格式）。
@@ -22,6 +22,10 @@ export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string | ChatContentPart[];
   name?: string;
+  /** assistant 消息携带的工具调用 */
+  tool_calls?: LlmToolCall[];
+  /** tool 消息对应的一次工具调用 id */
+  tool_call_id?: string;
 }
 
 export interface ChatCompletionOptions {
@@ -32,6 +36,9 @@ export interface ChatCompletionOptions {
   timeout?: number;
   /** 结构化输出约束（透传模型服务；OpenAI 兼容的 json_schema / json_object） */
   response_format?: Record<string, unknown>;
+  /** 可用工具（OpenAI 兼容 tools），支持函数调用时传入 */
+  tools?: unknown[];
+  tool_choice?: unknown;
   /** 记账用：调用来源 */
   source?: UsageSource;
   /** 记账用：调用人 / 团队 / Agent / 运行实例 */
@@ -55,6 +62,8 @@ export interface ChatCompletionResult {
     content: string;
     usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
     latency_ms: number;
+    /** 模型请求调用工具时返回 */
+    tool_calls?: LlmToolCall[];
   };
   error?: GatewayError;
   structured_output?: StructuredOutputMode;
@@ -541,6 +550,8 @@ async function localChatCompletion(
             stream: false,
             timeout,
             response_format: sendFormat ? options.response_format : undefined,
+            tools: options.tools,
+            tool_choice: options.tool_choice,
           }),
         ),
         signal: controller.signal,
@@ -585,6 +596,7 @@ async function localChatCompletion(
           content: parsed.content,
           usage: parsed.usage,
           latency_ms,
+          tool_calls: parsed.tool_calls,
         },
         structured_output: options.response_format
           ? sendFormat
@@ -918,6 +930,9 @@ export async function chatCompletion(
         top_p: options.top_p,
         stream: false,
         ...(options.response_format ? { response_format: options.response_format } : {}),
+        ...(options.tools && options.tools.length > 0
+          ? { tools: options.tools, tool_choice: options.tool_choice ?? "auto" }
+          : {}),
       }),
       signal: controller.signal,
     });
@@ -950,6 +965,7 @@ export async function chatCompletion(
     }
 
     const content = data.choices?.[0]?.message?.content || "";
+    const toolCalls = data.choices?.[0]?.message?.tool_calls as LlmToolCall[] | undefined;
     const usage = normalizeUsage(data.usage);
     logUsage(config, modelRef, options, {
       success: true,
@@ -964,6 +980,7 @@ export async function chatCompletion(
         content,
         usage,
         latency_ms,
+        tool_calls: toolCalls,
       },
       structured_output: options.response_format ? "backend_enforced" : "not_requested",
     };

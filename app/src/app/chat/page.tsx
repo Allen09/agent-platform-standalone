@@ -6,11 +6,12 @@ import { ChatMain } from './chat-main';
 import { useChatStore } from './chat-store';
 
 export default function ChatPage() {
-  const { loadModels } = useChatStore();
+  const { loadModels, loadAgents } = useChatStore();
 
   useEffect(() => {
     loadModels();
-  }, [loadModels]);
+    loadAgents();
+  }, [loadModels, loadAgents]);
 
   return (
     <div className="h-full flex">

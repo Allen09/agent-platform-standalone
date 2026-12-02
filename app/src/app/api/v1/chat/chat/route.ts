@@ -1,8 +1,31 @@
 import { queryDb } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { extractProposal } from '@/kernel/proposal';
+import { createAuditApi } from '@/kernel/audit';
 import { ensureKernelBooted } from '@/scenarios/bootstrap';
-import { chatCompletionStream, type ChatMessage as GatewayChatMessage } from '@/lib/litellm';
+import { chatCompletionStream, chatCompletion, type ChatMessage as GatewayChatMessage } from '@/lib/litellm';
+import { buildAgentToolSet } from '@/lib/agent-tools';
+import {
+  UNTRUSTED_SYSTEM_NOTICE,
+  createStreamingOutputFilter,
+  detectInjection,
+  extractCitations,
+  filterOutput,
+  toolContractFromOpenAiTool,
+  validateToolCall,
+  wrapToolOutput,
+  wrapUntrusted,
+  type CitationSource,
+} from '@/kernel/security';
+import { accessFromActor } from '@/kernel/retrieval/access';
+import {
+  defaultRetrievalMode,
+  renderRetrievalBlock,
+  search as searchRetrieval,
+  toCitationSource,
+  type RetrievalHit,
+  type RetrievalMode,
+} from '@/kernel/retrieval';
 
 export const runtime = 'nodejs';
 
@@ -43,10 +66,14 @@ export async function POST(request: Request) {
       );
     }
 
-    // 1. 校验会话存在并读取 model + system_prompt
+    // 1. 校验会话存在并读取 model + system_prompt（按租户/用户过滤，登录用户之间互不可见）
+    const currentUser = await getCurrentUser(request).catch(() => null);
     const sessionRes = await queryDb(
-      'SELECT id, title, model, system_prompt FROM chat_sessions WHERE id = $1',
-      [sessionId],
+      `SELECT id, title, model, system_prompt, agent_id FROM chat_sessions
+        WHERE id = $1
+          AND ($2::text IS NULL OR tenant_id = $2)
+          AND ($3::text IS NULL OR user_id IS NULL OR user_id = $3)`,
+      [sessionId, currentUser?.tenant_id ?? null, currentUser?.id ?? null],
     );
     if (sessionRes.rows.length === 0) {
       return new Response(
@@ -56,16 +83,48 @@ export async function POST(request: Request) {
     }
     const sessionRow = sessionRes.rows[0] as Record<string, unknown>;
     model = body.model || (sessionRow.model as string) || 'default-model';
-    const systemPrompt = body.system_prompt !== undefined
+    let systemPrompt = body.system_prompt !== undefined
       ? body.system_prompt
       : (sessionRow.system_prompt as string) || '';
+
+    // 1.1 会话绑定了智能体时，优先使用智能体提示词
+    const agentId = typeof body.agent_id === 'string' && body.agent_id.trim()
+      ? body.agent_id.trim()
+      : (sessionRow.agent_id as string) || '';
+    let agentConfig: {
+      prompt?: string;
+      mcp_servers?: string[];
+      builtin_tools?: string[];
+      knowledge_base_ids?: string[];
+      memory_enabled?: boolean;
+      retrieval_mode?: string;
+    } = {};
+    if (agentId) {
+      const agentRes = await queryDb(
+        'SELECT config FROM public.agents WHERE id = $1 LIMIT 1',
+        [agentId],
+      );
+      const agentRow = agentRes.rows[0] as { config?: typeof agentConfig } | undefined;
+      agentConfig = agentRow?.config || {};
+      const agentPrompt = agentConfig.prompt;
+      if (typeof agentPrompt === 'string' && agentPrompt.trim()) {
+        systemPrompt = agentPrompt;
+      }
+    }
 
     // 2. 写入用户消息
     const userMsgId = genId('msg');
     await queryDb(
-      `INSERT INTO chat_messages (id, session_id, role, content, model)
-       VALUES ($1, $2, 'user', $3, $4)`,
-      [userMsgId, sessionId, userMessage, model],
+      `INSERT INTO chat_messages (id, session_id, role, content, model, tenant_id, user_id)
+       VALUES ($1, $2, 'user', $3, $4, $5, $6)`,
+      [
+        userMsgId,
+        sessionId,
+        userMessage,
+        model,
+        currentUser?.tenant_id ?? null,
+        currentUser?.id ?? null,
+      ],
     );
 
     // 3. 读取历史消息（最近 20 条，不含当前用户消息）
@@ -81,14 +140,359 @@ export async function POST(request: Request) {
 
     const messages: GatewayChatMessage[] = [];
     if (systemPrompt.trim()) {
-      messages.push({ role: 'system', content: systemPrompt.trim() });
+      messages.push({
+        role: 'system',
+        content: `${systemPrompt.trim()}\n${UNTRUSTED_SYSTEM_NOTICE}`,
+      });
     }
-    messages.push(...historyMsgs.map((m) => ({ role: m.role as GatewayChatMessage['role'], content: m.content })));
-    messages.push({ role: 'user', content: userMessage });
+    messages.push(
+      ...historyMsgs.map((m) => ({
+        role: m.role as GatewayChatMessage['role'],
+        content: wrapUntrusted({
+          source: 'history',
+          sourceId: m.role,
+          content: m.content,
+        }),
+      })),
+    );
+    // 用户消息与检索块在注入检测之后追加（见 4.0 / 4.05）
 
-    // 4. 调用流式接口（记账时带上调用人/团队）
-    const currentUser = await getCurrentUser(request).catch(() => null);
+    // 4. 调用模型（带智能体工具时先做工具决策循环）
+    const auditSecurity = async (
+      action: string,
+      result: 'success' | 'denied',
+      payload: Record<string, unknown>,
+    ): Promise<void> => {
+      try {
+        await createAuditApi({
+          scenarioKey: 'kernel-chat',
+          tenantId: currentUser?.tenant_id ?? 't-default',
+        }).append({
+          category: result === 'denied' ? 'denied' : 'decision',
+          action,
+          result,
+          payload,
+        });
+      } catch (err) {
+        console.warn('[chat/chat] security audit failed:', action, err instanceof Error ? err.message : err);
+      }
+    };
     const startTime = Date.now();
+    const sseHeaders = {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    };
+
+    const persistTurn = async (
+      finalModel: string,
+      content: string,
+      usage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number },
+      latency: number,
+      citations: CitationSource[] = [],
+    ) => {
+      try {
+        if (content) {
+          const assistantMsgId = genId('msg');
+          await queryDb(
+            `INSERT INTO chat_messages
+               (id, session_id, role, content, model, prompt_tokens, completion_tokens, total_tokens, latency_ms, citations, tenant_id, user_id)
+             VALUES ($1, $2, 'assistant', $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+            [
+              assistantMsgId,
+              sessionId,
+              content,
+              finalModel,
+              usage.prompt_tokens ?? null,
+              usage.completion_tokens ?? null,
+              usage.total_tokens ?? null,
+              latency,
+              citations.length > 0 ? JSON.stringify(citations) : null,
+              currentUser?.tenant_id ?? null,
+              currentUser?.id ?? null,
+            ],
+          );
+        }
+
+        // 首条用户消息自动命名（标题仍是"新会话"时）
+        const title = (sessionRow.title as string) || '';
+        if (title === '新会话' || title === '') {
+          const autoTitle = userMessage.slice(0, 20) + (userMessage.length > 20 ? '...' : '');
+          await queryDb(
+            `UPDATE chat_sessions SET title = $1, updated_at = NOW() WHERE id = $2`,
+            [autoTitle, sessionId],
+          );
+        } else {
+          await queryDb(
+            `UPDATE chat_sessions SET updated_at = NOW() WHERE id = $1`,
+            [sessionId],
+          );
+        }
+      } catch (dbErr) {
+        console.error('[chat/chat] save message error:', dbErr);
+      }
+    };
+
+    const sseError = (message: string, errorType?: string) =>
+      new Response(
+        `event: error\ndata: ${JSON.stringify({ message, error_type: errorType })}\n\n`,
+        { status: 200, headers: sseHeaders },
+      );
+
+    // 4.0 注入防护：高危输入直接拒绝，不进入模型
+    const inputGuard = detectInjection(userMessage);
+    if (inputGuard.blocked) {
+      console.warn(
+        '[chat/chat] prompt injection blocked:',
+        inputGuard.findings.map((item) => item.rule).join(','),
+      );
+      await auditSecurity('prompt_injection.blocked', 'denied', {
+        rules: inputGuard.findings.map((item) => item.rule),
+      });
+      return sseError('检测到疑似提示词注入，已拒绝本次请求', 'PROMPT_INJECTION_BLOCKED');
+    }
+
+    // 4.05 记忆召回 + 知识检索（开关关闭时整段跳过，行为与旧链路一致）
+    const retrievalMode: RetrievalMode =
+      agentConfig.retrieval_mode === 'keyword' ||
+      agentConfig.retrieval_mode === 'vector' ||
+      agentConfig.retrieval_mode === 'hybrid'
+        ? agentConfig.retrieval_mode
+        : defaultRetrievalMode();
+    const chatRetrievalEnabled =
+      (process.env.CHAT_RETRIEVAL_ENABLED ?? '').trim().toLowerCase() === 'true';
+    const memoryEnabled =
+      chatRetrievalEnabled &&
+      (process.env.MEMORY_ENABLED ?? '').trim().toLowerCase() === 'true' &&
+      agentConfig.memory_enabled !== false;
+    const agentKbIds = Array.isArray(agentConfig.knowledge_base_ids)
+      ? agentConfig.knowledge_base_ids.filter(
+          (item): item is string => typeof item === 'string' && item.length > 0,
+        )
+      : [];
+    let retrievalHits: RetrievalHit[] = [];
+    let citationSources: CitationSource[] = [];
+    /** 只落库正文里真正用到的引用标记 */
+    const usedCitationsFrom = (text: string): CitationSource[] => {
+      if (citationSources.length === 0) return [];
+      const used = new Set(extractCitations(text));
+      return citationSources.filter((source) => used.has(source.ref));
+    };
+    if (chatRetrievalEnabled && currentUser && (agentKbIds.length > 0 || memoryEnabled)) {
+      try {
+        const retrieved = await searchRetrieval({
+          access: accessFromActor(currentUser),
+          mode: retrievalMode,
+          query: userMessage,
+          kbIds: agentKbIds,
+          includeMemory: memoryEnabled,
+          topK: 6,
+          sessionId,
+        });
+        retrievalHits = retrieved.hits;
+        citationSources = retrievalHits.map(toCitationSource);
+      } catch (retrievalErr) {
+        // 检索失败不影响正常对话（降级为空结果）
+        console.warn(
+          '[chat/chat] retrieval failed:',
+          retrievalErr instanceof Error ? retrievalErr.message : retrievalErr,
+        );
+      }
+    }
+    if (retrievalHits.length > 0) {
+      messages.push({
+        role: 'system',
+        content:
+          `${systemPrompt.trim()}\n${UNTRUSTED_SYSTEM_NOTICE}\n` +
+          `引用规则：回答知识类问题时，只能使用以下引用标记标注来源：${citationSources
+            .map((item) => item.ref)
+            .join(', ')}`,
+      });
+      messages.push({
+        role: 'user',
+        content: wrapUntrusted({
+          source: 'retrieval',
+          sourceId: 'kb+mem',
+          content: renderRetrievalBlock(retrievalHits),
+        }),
+      });
+    }
+    messages.push({
+      role: 'user',
+      content: wrapUntrusted({
+        source: 'user',
+        sourceId: sessionId,
+        content: userMessage,
+      }),
+    });
+
+    // 4.1 智能体工具循环：模型可先请求工具，拿到结果后再给出最终答案
+    // 只对已登录且非只读用户开放（工具会读写文件 / 执行代码）
+    let directContent: string | null = null;
+    if (agentId && currentUser && currentUser.role !== 'viewer') {
+      try {
+        const toolset = await buildAgentToolSet(agentConfig, {
+          userId: currentUser?.id ?? null,
+          agentId,
+          sessionId,
+        });
+        if (toolset.tools.length > 0) {
+          const toolContracts = new Map(
+            toolset.tools
+              .map((tool) => toolContractFromOpenAiTool(tool))
+              .filter((item): item is NonNullable<typeof item> => item !== null)
+              .map((item) => [item.name, item] as const),
+          );
+          const MAX_TOOL_ROUNDS = 4;
+          const loopMessages: GatewayChatMessage[] = [...messages];
+          for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+            const r = await chatCompletion(model, loopMessages, {
+              tools: toolset.tools,
+              tool_choice: 'auto',
+              source: 'chat',
+              userId: currentUser?.id,
+              teamId: currentUser?.team_id ?? undefined,
+            });
+            if (!r.success || !r.data) {
+              // 首轮失败（如模型不支持 tools）时退回普通对话，避免整段会话不可用
+              if (round === 0) {
+                console.warn('[chat/chat] tool round failed, fallback to plain chat:', r.error?.message);
+                break;
+              }
+              return sseError(r.error?.message || '模型服务调用失败', r.error?.type);
+            }
+            const toolCalls = r.data.tool_calls || [];
+            if (toolCalls.length === 0) {
+              const content = r.data.content || '';
+              if (!content.trim()) {
+                return sseError('模型返回空内容，请稍后重试');
+              }
+              directContent = content;
+              break;
+            }
+            loopMessages.push({
+              role: 'assistant',
+              content: r.data.content || '',
+              tool_calls: toolCalls,
+            });
+            for (const tc of toolCalls) {
+              const contract = toolContracts.get(tc.function.name);
+              if (!contract) {
+                console.warn('[chat/chat] tool call denied: unknown tool', tc.function.name);
+                await auditSecurity('tool_call.denied', 'denied', {
+                  tool: tc.function.name,
+                  code: 'unknown_tool',
+                });
+                loopMessages.push({
+                  role: 'tool',
+                  content: JSON.stringify({
+                    error: `工具未注册：${tc.function.name}`,
+                    code: 'unknown_tool',
+                  }),
+                  tool_call_id: tc.id,
+                });
+                continue;
+              }
+              const validation = validateToolCall(contract, tc.function.arguments, {
+                serverFields: {
+                  tenant_id: currentUser?.tenant_id ?? 't-default',
+                  actor_id: currentUser?.id ?? null,
+                },
+              });
+              if (!validation.ok) {
+                console.warn('[chat/chat] tool call denied:', tc.function.name, validation.code);
+                await auditSecurity('tool_call.denied', 'denied', {
+                  tool: tc.function.name,
+                  code: validation.code,
+                });
+                loopMessages.push({
+                  role: 'tool',
+                  content: JSON.stringify({ error: validation.reason, code: validation.code }),
+                  tool_call_id: tc.id,
+                });
+                continue;
+              }
+              const toolOutput = await toolset.execute(
+                tc.function.name,
+                JSON.stringify(validation.args),
+              );
+              const toolGuard = detectInjection(toolOutput);
+              if (toolGuard.findings.length > 0) {
+                await auditSecurity('tool_output.flagged', 'success', {
+                  tool: tc.function.name,
+                  rules: Array.from(new Set(toolGuard.findings.map((item) => item.rule))),
+                });
+              }
+              loopMessages.push({
+                role: 'tool',
+                content: wrapToolOutput({
+                  toolName: tc.function.name,
+                  content: toolOutput,
+                  findings: toolGuard.findings,
+                }),
+                tool_call_id: tc.id,
+              });
+            }
+            // 轮次用尽：带上全部工具结果再请求一次最终答案（走流式）
+            if (round === MAX_TOOL_ROUNDS - 1) {
+              messages.splice(0, messages.length, ...loopMessages);
+            }
+          }
+        }
+      } catch (toolErr) {
+        console.error('[chat/chat] tool loop error:', toolErr);
+      }
+    }
+
+    // 4.2 工具循环已直接产出答案：不再二次调用模型，按 SSE 语义回放
+    if (directContent !== null) {
+      const filtered = filterOutput(directContent, {
+        tenantId: currentUser?.tenant_id ?? null,
+        systemPrompt,
+        maxChars: 32000,
+        ...(citationSources.length > 0
+          ? {
+              allowedCitations: citationSources,
+              requireCitation: retrievalHits.some((hit) => hit.kind === 'knowledge'),
+            }
+          : {}),
+      });
+      const content = filtered.text;
+      if (filtered.findings.length > 0) {
+        await auditSecurity('output.filtered', 'success', {
+          rules: Array.from(new Set(filtered.findings.map((item) => item.rule))),
+        });
+      }
+      const directEncoder = new TextEncoder();
+      await persistTurn(
+        model,
+        content,
+        {},
+        Date.now() - startTime,
+        usedCitationsFrom(content),
+      );
+      const directCitations = citationSources;
+      const directStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            directEncoder.encode(
+              `data: ${JSON.stringify({ model, choices: [{ delta: { content } }] })}\n\n`,
+            ),
+          );
+          if (directCitations.length > 0) {
+            controller.enqueue(
+              directEncoder.encode(
+                `event: citations\ndata: ${JSON.stringify({ citations: directCitations })}\n\n`,
+              ),
+            );
+          }
+          controller.enqueue(directEncoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(directStream, { status: 200, headers: sseHeaders });
+    }
+
     const gwResult = await chatCompletionStream(model, messages, {
       source: 'chat',
       userId: currentUser?.id,
@@ -96,18 +500,7 @@ export async function POST(request: Request) {
     });
 
     if (!gwResult.success || !gwResult.stream) {
-      const errMsg = gwResult.error?.message || '模型服务调用失败';
-      return new Response(
-        `event: error\ndata: ${JSON.stringify({ message: errMsg, error_type: gwResult.error?.type })}\n\n`,
-        {
-          status: 200,
-          headers: {
-            'Content-Type': 'text/event-stream',
-            'Cache-Control': 'no-cache',
-            Connection: 'keep-alive',
-          },
-        },
-      );
+      return sseError(gwResult.error?.message || '模型服务调用失败', gwResult.error?.type);
     }
 
     // 5. 透传 SSE 流，同时收集完整内容与 usage
@@ -115,6 +508,10 @@ export async function POST(request: Request) {
     const decoder = new TextDecoder();
     const reader = gwResult.stream.getReader();
     let fullContent = '';
+    const outputFilter = createStreamingOutputFilter({
+      tenantId: currentUser?.tenant_id ?? null,
+      systemPrompt,
+    });
     let usage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } = {};
     let finalModel = model;
     let buffer = '';
@@ -140,15 +537,30 @@ export async function POST(request: Request) {
               if (trimmed.startsWith('data: ')) {
                 const dataStr = trimmed.slice(6).trim();
                 if (dataStr === '[DONE]') {
+                  const tail = outputFilter.flush();
+                  if (tail) {
+                    controller.enqueue(
+                      encoder.encode(
+                        `data: ${JSON.stringify({
+                          model: finalModel,
+                          choices: [{ delta: { content: tail } }],
+                        })}\n\n`,
+                      ),
+                    );
+                  }
+                  if (citationSources.length > 0) {
+                    controller.enqueue(
+                      encoder.encode(
+                        `event: citations\ndata: ${JSON.stringify({ citations: citationSources })}\n\n`,
+                      ),
+                    );
+                  }
                   controller.enqueue(encoder.encode(`data: [DONE]\n\n`));
                   continue;
                 }
                 try {
                   const data = JSON.parse(dataStr);
                   const delta = data.choices?.[0]?.delta;
-                  if (delta?.content && typeof delta.content === 'string') {
-                    fullContent += delta.content;
-                  }
                   if (data.model) {
                     finalModel = data.model;
                   }
@@ -159,10 +571,25 @@ export async function POST(request: Request) {
                       total_tokens: data.usage.total_tokens ?? usage.total_tokens,
                     };
                   }
+                  if (delta?.content && typeof delta.content === 'string') {
+                    fullContent += delta.content;
+                    const safe = outputFilter.push(delta.content);
+                    if (safe) {
+                      controller.enqueue(
+                        encoder.encode(
+                          `data: ${JSON.stringify({
+                            model: data.model ?? finalModel,
+                            choices: [{ delta: { content: safe } }],
+                          })}\n\n`,
+                        ),
+                      );
+                    }
+                    continue;
+                  }
                 } catch {
                   // 非 JSON 行忽略
                 }
-                // 原样透传
+                // 非内容事件原样透传
                 controller.enqueue(encoder.encode(`data: ${dataStr}\n\n`));
               }
             }
@@ -209,56 +636,37 @@ export async function POST(request: Request) {
           } catch { /* noop */ }
           controller.close();
         } finally {
-          // 6. 流结束后写助手消息 + 更新会话
-          try {
-            const latency = Date.now() - startTime;
-            const assistantMsgId = genId('msg');
-            if (fullContent) {
-              await queryDb(
-                `INSERT INTO chat_messages
-                   (id, session_id, role, content, model, prompt_tokens, completion_tokens, total_tokens, latency_ms)
-                 VALUES ($1, $2, 'assistant', $3, $4, $5, $6, $7, $8)`,
-                [
-                  assistantMsgId,
-                  sessionId,
-                  fullContent,
-                  finalModel,
-                  usage.prompt_tokens ?? null,
-                  usage.completion_tokens ?? null,
-                  usage.total_tokens ?? null,
-                  latency,
-                ],
-              );
-            }
-
-            // 首条用户消息自动命名（标题仍是"新会话"时）
-            const title = (sessionRow.title as string) || '';
-            if (title === '新会话' || title === '') {
-              const autoTitle = userMessage.slice(0, 20) + (userMessage.length > 20 ? '...' : '');
-              await queryDb(
-                `UPDATE chat_sessions SET title = $1, updated_at = NOW() WHERE id = $2`,
-                [autoTitle, sessionId],
-              );
-            } else {
-              await queryDb(
-                `UPDATE chat_sessions SET updated_at = NOW() WHERE id = $1`,
-                [sessionId],
-              );
-            }
-          } catch (dbErr) {
-            console.error('[chat/chat] save message error:', dbErr);
+          // 6. 流结束后写助手消息 + 更新会话（落库前做敏感内容终审）
+          const finalFiltered = filterOutput(fullContent, {
+            tenantId: currentUser?.tenant_id ?? null,
+            systemPrompt,
+            maxChars: 32000,
+            ...(citationSources.length > 0
+              ? {
+                  allowedCitations: citationSources,
+                  requireCitation: retrievalHits.some((hit) => hit.kind === 'knowledge'),
+                }
+              : {}),
+          });
+          if (finalFiltered.findings.length > 0) {
+            await auditSecurity('output.filtered', 'success', {
+              rules: Array.from(new Set(finalFiltered.findings.map((item) => item.rule))),
+            });
           }
+          await persistTurn(
+            finalModel,
+            finalFiltered.text,
+            usage,
+            Date.now() - startTime,
+            usedCitationsFrom(finalFiltered.text),
+          );
         }
       },
     });
 
     return new Response(stream, {
       status: 200,
-      headers: {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        Connection: 'keep-alive',
-      },
+      headers: sseHeaders,
     });
   } catch (err) {
     console.error('[chat/chat POST] error:', err);

@@ -10,6 +10,20 @@ export interface LlmMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | LlmContentPart[];
   name?: string;
+  /** assistant 消息携带的工具调用 */
+  tool_calls?: LlmToolCall[];
+  /** tool 消息对应的一次工具调用 id */
+  tool_call_id?: string;
+}
+
+/** 模型返回的函数调用（OpenAI 兼容格式） */
+export interface LlmToolCall {
+  id: string;
+  type?: string;
+  function: {
+    name: string;
+    arguments: string;
+  };
 }
 
 export interface LlmUsage {
@@ -52,6 +66,9 @@ export interface NormalizedRequest {
   timeout: number;
   /** 结构化输出约束（OpenAI 兼容的 response_format，原样透传） */
   response_format?: Record<string, unknown>;
+  /** 可调用的工具定义（OpenAI 兼容 tools） */
+  tools?: unknown[];
+  tool_choice?: unknown;
 }
 
 export interface NormalizedResult {
@@ -59,6 +76,7 @@ export interface NormalizedResult {
   model: string;
   content: string;
   usage?: LlmUsage;
+  tool_calls?: LlmToolCall[];
 }
 
 export interface ProviderAdapter {

@@ -44,9 +44,13 @@ export function ChatMain() {
     models,
     currentModel,
     changeModel,
+    agents,
+    currentAgentId,
+    changeAgent,
   } = useChatStore();
   const [input, setInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const currentAgent = agents.find((a) => a.id === currentAgentId);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -78,10 +82,38 @@ export function ChatMain() {
     <div className="flex-1 flex flex-col h-full">
       {/* 顶部工具栏 */}
       <div className="border-b px-4 py-2.5 flex items-center justify-between bg-background/80 backdrop-blur-sm">
-        <div className="text-sm font-medium">
-          {activeSessionId ? '对话' : '新会话'}
-        </div>
+        {currentAgent ? (
+          <div className="flex min-w-0 items-center gap-2">
+            <AgentAvatar agent={currentAgent} size={24} />
+            <span className="truncate text-sm font-medium">{currentAgent.name}</span>
+            <span className="text-xs text-muted-foreground">
+              {activeSessionId ? '对话' : '新会话'}
+            </span>
+          </div>
+        ) : (
+          <div className="text-sm font-medium">
+            {activeSessionId ? '对话' : '新会话'}
+          </div>
+        )}
         <div className="flex items-center gap-2">
+          <Select
+            value={currentAgentId || '__none__'}
+            onValueChange={(v) => changeAgent(v === '__none__' ? null : v)}
+          >
+            <SelectTrigger className="w-44 h-8 text-xs">
+              <SelectValue placeholder="选择智能体" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__none__" className="text-xs">
+                通用助手
+              </SelectItem>
+              {agents.map((a) => (
+                <SelectItem key={a.id} value={a.id} className="text-xs">
+                  {a.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <Select value={currentModel} onValueChange={changeModel}>
             <SelectTrigger className="w-48 h-8 text-xs">
               <SelectValue placeholder="选择模型" />
@@ -103,12 +135,17 @@ export function ChatMain() {
           {messages.length === 0 ? (
             <div className="h-full flex items-center justify-center min-h-[400px]">
               <div className="text-center">
-                <div className="h-16 w-16 rounded-full bg-primary/10 flex items-center justify-center mx-auto mb-4">
-                  <Bot className="h-8 w-8 text-primary" />
+                <div className="mx-auto mb-4 w-fit">
+                  <AgentAvatar agent={currentAgent} size={64} />
                 </div>
-                <h2 className="text-xl font-semibold mb-2">智能助手</h2>
+                <h2 className="text-xl font-semibold mb-2">
+                  {currentAgent ? currentAgent.name : '智能助手'}
+                </h2>
                 <p className="text-muted-foreground text-sm max-w-md">
-                  与 AI 进行对话，支持多种模型切换，历史自动保存
+                  {currentAgent
+                    ? currentAgent.description ||
+                      '已选择该智能体，直接输入消息即可开始对话'
+                    : '与 AI 进行对话，支持多种模型切换，历史自动保存'}
                 </p>
                 <div className="mt-6 grid grid-cols-2 gap-2 max-w-md mx-auto">
                   {[
@@ -133,7 +170,12 @@ export function ChatMain() {
             </div>
           ) : (
             messages.map((msg) => (
-              <MessageBubble key={msg.id} message={msg} onCopy={copyContent} />
+              <MessageBubble
+                key={msg.id}
+                message={msg}
+                agent={currentAgent}
+                onCopy={copyContent}
+              />
             ))
           )}
           <div ref={messagesEndRef} />
@@ -179,22 +221,59 @@ export function ChatMain() {
   );
 }
 
+function AgentAvatar({
+  agent,
+  size = 32,
+}: {
+  agent?: { icon?: string; name: string };
+  size?: number;
+}) {
+  const style = { width: size, height: size };
+  if (agent?.icon?.startsWith('data:image')) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img
+        src={agent.icon}
+        alt={agent.name}
+        className="flex-shrink-0 rounded-full border border-border object-cover"
+        style={style}
+      />
+    );
+  }
+  if (agent?.icon) {
+    return (
+      <div
+        className="flex flex-shrink-0 items-center justify-center rounded-full bg-primary/10"
+        style={style}
+      >
+        <span style={{ fontSize: size * 0.55, lineHeight: 1 }}>{agent.icon}</span>
+      </div>
+    );
+  }
+  return (
+    <div
+      className="flex flex-shrink-0 items-center justify-center rounded-full bg-primary/10"
+      style={style}
+    >
+      <Bot className="text-primary" style={{ width: size * 0.55, height: size * 0.55 }} />
+    </div>
+  );
+}
+
 function MessageBubble({
   message,
+  agent,
   onCopy,
 }: {
   message: ChatMessage;
+  agent?: { icon?: string; name: string };
   onCopy: (text: string) => void;
 }) {
   const isUser = message.role === 'user';
 
   return (
     <div className={cn('flex gap-3', isUser ? 'justify-end' : 'justify-start')}>
-      {!isUser && (
-        <div className="h-8 w-8 rounded-full bg-primary/10 flex items-center justify-center flex-shrink-0">
-          <Bot className="h-4 w-4 text-primary" />
-        </div>
-      )}
+      {!isUser && <AgentAvatar agent={agent} size={32} />}
 
       <div className={cn('max-w-[80%] space-y-2', isUser && 'order-first')}>
         <div

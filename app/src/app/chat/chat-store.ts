@@ -9,8 +9,18 @@ export interface ChatSession {
   title: string;
   model: string;
   system_prompt: string;
+  agent_id: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ChatAgent {
+  id: string;
+  name: string;
+  icon?: string;
+  description?: string;
+  callable: boolean;
+  status: string;
 }
 
 export interface ChatMessage {
@@ -32,16 +42,20 @@ interface ChatState {
   isStreaming: boolean;
   models: string[]; // 可用模型列表
   currentModel: string;
+  agents: ChatAgent[]; // 可选智能体
+  currentAgentId: string | null;
 
   // actions
   loadSessions: () => Promise<void>;
   loadMessages: (sessionId: string) => Promise<void>;
   loadModels: () => Promise<void>;
+  loadAgents: () => Promise<void>;
   setActiveSession: (id: string) => Promise<void>;
   createSession: (model?: string) => Promise<string>;
   renameSession: (id: string, name: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   changeModel: (model: string) => Promise<void>;
+  changeAgent: (agentId: string | null) => Promise<void>;
   sendMessage: (content: string) => Promise<void>;
 }
 
@@ -52,6 +66,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   isStreaming: false,
   models: ['default-model'],
   currentModel: 'default-model',
+  agents: [],
+  currentAgentId: null,
 
   loadModels: async () => {
     try {
@@ -109,6 +125,37 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
+  loadAgents: async () => {
+    try {
+      const res = await apiGet<{
+        list: Array<{
+          id: string;
+          name: string;
+          description?: string;
+          status: string;
+          config?: { icon?: string; callable?: boolean };
+        }>;
+      }>('/agents', { page_size: 100 });
+      if (res.code === 0) {
+        const agents: ChatAgent[] = (res.data?.list || []).map((a) => ({
+          id: a.id,
+          name: a.name,
+          icon: a.config?.icon,
+          description: a.description,
+          callable: Boolean(a.config?.callable),
+          status: a.status,
+        }));
+        set({ agents });
+        const cur = get().currentAgentId;
+        if (cur && !agents.some((a) => a.id === cur)) {
+          set({ currentAgentId: null });
+        }
+      }
+    } catch {
+      /* 智能体加载失败时保持通用助手 */
+    }
+  },
+
   loadMessages: async (sessionId: string) => {
     try {
       const res = await apiGet<ChatMessage[]>(`/chat/sessions/${sessionId}/messages`);
@@ -124,17 +171,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ activeSessionId: id });
     const session = get().sessions.find((s) => s.id === id);
     if (session) {
-      set({ currentModel: session.model || 'default-model' });
+      set({
+        currentModel: session.model || 'default-model',
+        currentAgentId: session.agent_id || null,
+      });
     }
     await get().loadMessages(id);
   },
 
   createSession: async (model?: string) => {
     const useModel = model || get().currentModel || 'default-model';
+    const agentId = get().currentAgentId;
     try {
       const res = await apiPost<ChatSession>('/chat/sessions', {
         title: '新会话',
         model: useModel,
+        agent_id: agentId,
       });
       if (res.code === 0 && res.data) {
         const newSession = res.data;
@@ -211,6 +263,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set((state) => ({
         sessions: state.sessions.map((s) =>
           s.id === sessionId ? { ...s, model } : s
+        ),
+      }));
+    } catch {
+      // 静默失败
+    }
+  },
+
+  changeAgent: async (agentId: string | null) => {
+    set({ currentAgentId: agentId });
+    const sessionId = get().activeSessionId;
+    if (!sessionId) return;
+    // 同步更新会话绑定的智能体
+    try {
+      await apiFetch(`/chat/sessions/${sessionId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ agent_id: agentId }),
+      });
+      set((state) => ({
+        sessions: state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, agent_id: agentId } : s
         ),
       }));
     } catch {

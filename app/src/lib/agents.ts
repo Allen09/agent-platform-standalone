@@ -18,6 +18,16 @@ export const API_KEY_BYTES = 32; // 32+ 字节随机密钥
 export type AgentStatus = "draft" | "published" | "unpublished";
 
 export interface AgentConfig {
+  /** 智能体图标：emoji 或图片 data URL */
+  icon?: string;
+  /** 提示词：角色/语气/工作流程/工具偏好/规则 */
+  prompt?: string;
+  /** 是否可被其他（内置/自定义）智能体调用 */
+  callable?: boolean;
+  /** 已选 MCP Servers（mcp_connections.id） */
+  mcp_servers?: string[];
+  /** 已选内置工具：read / edit / terminal / preview */
+  builtin_tools?: string[];
   input_schema?: Array<{
     name: string;
     type?: string;
@@ -29,6 +39,11 @@ export interface AgentConfig {
   sync?: boolean;
   [key: string]: unknown;
 }
+
+/** 名称上限（与创建页计数一致） */
+export const AGENT_NAME_MAX = 20;
+/** 提示词上限（与创建页计数一致） */
+export const AGENT_PROMPT_MAX = 10000;
 
 // ============ Schema 校验（运行时只读，不执行 DDL） ============
 // 表结构由 `pnpm run db:init`（migrations/003_app_runtime_schema.sql）创建。
