@@ -16,6 +16,12 @@ export interface McpToolExecution {
   error?: string;
 }
 
+/** 连接查询依赖（默认走全局连接池；测试注入假实现） */
+export type McpQueryFn = (
+  text: string,
+  params?: unknown[],
+) => Promise<{ rows: unknown[] }>;
+
 /**
  * 执行一个归属于 MCP 连接的工具。
  * 当前尚未接入真实 MCP 客户端，连接就绪时返回可读的桩错误；接入 SDK 后在此替换为真实调用。
@@ -23,6 +29,7 @@ export interface McpToolExecution {
 export async function executeMcpConnectionTool(
   tool: McpToolRow,
   inputArgs: Record<string, unknown>,
+  query: McpQueryFn = queryDb,
 ): Promise<McpToolExecution> {
   if (tool.status && tool.status !== 'enabled') {
     return { executed: false, result: null, error: '工具已禁用，无法执行' };
@@ -32,7 +39,7 @@ export async function executeMcpConnectionTool(
     return { executed: false, result: null, error: '该工具不属于 MCP 连接，无法在对话中直接执行' };
   }
 
-  const connRes = await queryDb(
+  const connRes = await query(
     'SELECT id, status, transport, url FROM mcp_connections WHERE name = $1 LIMIT 1',
     [sourceService],
   );
