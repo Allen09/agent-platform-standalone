@@ -11,7 +11,8 @@ import type {
 } from '../contracts';
 import { KernelError } from '../errors';
 import type { KernelErrorCode } from '../errors';
-import { createAuditApi } from '../audit';
+import { createAuditApi, buildDeniedAudit } from '../audit';
+import { decideTenantResourceAccess } from '../authz/access';
 import { UNTRUSTED_SYSTEM_NOTICE, detectInjection, wrapUntrusted } from '../security';
 import { arbitratePolicy, loadPolicyFromDb } from '../policy';
 import { findAdmittedPack } from '../registry';
@@ -991,7 +992,57 @@ export async function getProposalDetail(
 }> {
   const tenantId = tenantOfActor(actor);
   const proposal = await loadProposal(tenantId, proposalId);
-  if (!proposal) throw new KernelError('PROPOSAL_NOT_FOUND', `提议不存在：${proposalId}`);
+  if (!proposal) {
+    await createAuditApi({ scenarioKey: 'kernel.proposal', tenantId })
+      .append(
+        buildDeniedAudit({
+          action: 'proposal.view_denied',
+          actor: { id: actor.id, role: actor.role },
+          resourceType: 'kernel_proposal',
+          resourceId: proposalId,
+          reason: 'not_found_or_cross_tenant',
+        }),
+      )
+      .catch(() => undefined);
+    throw new KernelError('PROPOSAL_NOT_FOUND', `提议不存在：${proposalId}`);
+  }
+
+  const access = decideTenantResourceAccess({
+    actor: { id: actor.id, role: actor.role, tenantId },
+    resource: { tenantId: proposal.tenantId, ownerUserIds: [proposal.actorId] },
+    allowRoles: ['admin'],
+  });
+  if (access === 'not_found') {
+    await createAuditApi({ scenarioKey: 'kernel.proposal', tenantId })
+      .append(
+        buildDeniedAudit({
+          action: 'proposal.view_denied',
+          actor: { id: actor.id, role: actor.role },
+          resourceType: 'kernel_proposal',
+          resourceId: proposalId,
+          reason: 'not_found_or_cross_tenant',
+        }),
+      )
+      .catch(() => undefined);
+    throw new KernelError('PROPOSAL_NOT_FOUND', `提议不存在：${proposalId}`);
+  }
+  if (access === 'forbidden') {
+    await createAuditApi({ scenarioKey: proposal.scenarioKey, tenantId })
+      .append(
+        buildDeniedAudit({
+          action: 'proposal.view_denied',
+          actor: { id: actor.id, role: actor.role },
+          resourceType: 'kernel_proposal',
+          resourceId: proposalId,
+          reason: 'not_owner',
+          payload: { owner: proposal.actorId },
+        }),
+      )
+      .catch(() => undefined);
+    throw new KernelError('AUTHZ_DENIED', '无权查看该提议', {
+      details: { reason: 'not_owner' },
+    });
+  }
 
   const [events, approval, instance, audits] = await Promise.all([
     queryDb<Record<string, unknown>>(

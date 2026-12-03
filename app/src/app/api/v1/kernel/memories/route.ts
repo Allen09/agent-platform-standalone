@@ -1,6 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { toErrorResponse } from '@/kernel';
+import { createAuditApi } from '@/kernel/audit';
 import { accessFromActor } from '@/kernel/retrieval/access';
 import {
   MEMORY_KINDS,
@@ -47,6 +48,22 @@ export async function GET(request: Request) {
         (Math.max(1, Number(url.searchParams.get('page') ?? 1)) - 1) *
         Math.max(1, Number(url.searchParams.get('page_size') ?? 50)),
     });
+    await createAuditApi({ scenarioKey: 'kernel.memory', tenantId: access.tenantId })
+      .append({
+        category: 'decision',
+        action: 'memory.read',
+        actor: { id: actor.id, role: actor.role },
+        resourceType: 'kernel_memory',
+        result: 'success',
+        payload: {
+          count: items.length,
+          scope: url.searchParams.get('scope'),
+          kind: url.searchParams.get('kind'),
+          session_id: url.searchParams.get('session_id'),
+          scenario_key: url.searchParams.get('scenario_key'),
+        },
+      })
+      .catch(() => undefined);
     return apiSuccess({ items });
   } catch (err) {
     const mapped = toErrorResponse(err);

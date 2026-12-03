@@ -11,7 +11,7 @@
  * 审计只记 id/scope/kind/sensitivity 等元数据，不记 content。
  */
 import { queryDb } from '@/lib/db';
-import { createAuditApi } from '../audit';
+import { createAuditApi, buildDeniedAudit } from '../audit';
 import { KernelError } from '../errors';
 import { newId } from '../util';
 import { filterOutput } from '../security';
@@ -170,6 +170,29 @@ async function auditMemory(
     });
   } catch (err) {
     console.warn('[memory] audit failed:', action, err instanceof Error ? err.message : err);
+  }
+}
+
+async function auditMemoryDenied(
+  tenantId: string,
+  action: string,
+  actorId: string | null,
+  actorRole: string | undefined,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await createAuditApi({ scenarioKey: 'kernel.memory', tenantId }).append(
+      buildDeniedAudit({
+        action,
+        actor: actorId ? { id: actorId, role: actorRole ?? 'unknown' } : null,
+        resourceType: 'kernel_memory',
+        resourceId: String(payload.id ?? ''),
+        reason: String(payload.reason ?? 'denied'),
+        payload: { ...payload, actor_id: actorId },
+      }),
+    );
+  } catch (err) {
+    console.warn('[memory] denied audit failed:', action, err instanceof Error ? err.message : err);
   }
 }
 
@@ -453,21 +476,29 @@ export async function listMemories(input: ListMemoriesInput): Promise<MemoryReco
   return rows.map(toRecord);
 }
 
-async function loadVisibleMemory(
-  tenantId: string,
-  id: string,
-  actorId: string | null,
-  isAdmin: boolean,
-): Promise<MemoryRow> {
+async function loadVisibleMemory(input: {
+  tenantId: string;
+  id: string;
+  actorId: string | null;
+  actorRole?: string;
+  isAdmin: boolean;
+  denialAction: string;
+}): Promise<MemoryRow> {
   const { rows } = await queryDb<MemoryRow>(
     `SELECT * FROM kernel_memories
       WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL
         AND ($3::boolean OR user_id = $4 OR created_by = $4)
       LIMIT 1`,
-    [id, tenantId, isAdmin, actorId],
+    [input.id, input.tenantId, input.isAdmin, input.actorId],
   );
   const row = rows[0];
-  if (!row) throw new KernelError('RESOURCE_NOT_FOUND', '记忆不存在或无权访问');
+  if (!row) {
+    await auditMemoryDenied(input.tenantId, input.denialAction, input.actorId, input.actorRole, {
+      id: input.id,
+      reason: 'not_found_or_forbidden',
+    });
+    throw new KernelError('RESOURCE_NOT_FOUND', '记忆不存在或无权访问');
+  }
   return row;
 }
 
@@ -492,6 +523,7 @@ export interface UpdateMemoryInput {
   tenantId: string;
   id: string;
   actorId: string | null;
+  actorRole?: string;
   isAdmin?: boolean;
   content?: string;
   kind?: MemoryKind;
@@ -502,7 +534,14 @@ export interface UpdateMemoryInput {
 
 /** 修改记忆（所有者或管理员）；内容变更会重算 hash / search_text */
 export async function updateMemory(input: UpdateMemoryInput): Promise<MemoryRecord> {
-  const row = await loadVisibleMemory(input.tenantId, input.id, input.actorId, Boolean(input.isAdmin));
+  const row = await loadVisibleMemory({
+    tenantId: input.tenantId,
+    id: input.id,
+    actorId: input.actorId,
+    actorRole: input.actorRole,
+    isAdmin: Boolean(input.isAdmin),
+    denialAction: 'memory.update_denied',
+  });
   const kind = input.kind === undefined ? (row.kind as MemoryKind) : assertKind(input.kind);
   const sets: string[] = [];
   const params: unknown[] = [input.id, input.tenantId];
@@ -555,9 +594,17 @@ export async function deleteMemory(input: {
   tenantId: string;
   id: string;
   actorId: string | null;
+  actorRole?: string;
   isAdmin?: boolean;
 }): Promise<{ id: string; deleted: true }> {
-  await loadVisibleMemory(input.tenantId, input.id, input.actorId, Boolean(input.isAdmin));
+  await loadVisibleMemory({
+    tenantId: input.tenantId,
+    id: input.id,
+    actorId: input.actorId,
+    actorRole: input.actorRole,
+    isAdmin: Boolean(input.isAdmin),
+    denialAction: 'memory.delete_denied',
+  });
   if (await isResourceHeld(input.tenantId, 'memories', input.id)) {
     throw new KernelError('LEGAL_HOLD_CONFLICT', '该记忆处于法律保留中，无法删除');
   }

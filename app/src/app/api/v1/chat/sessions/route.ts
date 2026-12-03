@@ -2,11 +2,17 @@ import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { rowToSession } from '../utils';
 
-// GET /api/v1/chat/sessions - 会话列表（按 updated_at 倒序）
-export async function GET() {
+// GET /api/v1/chat/sessions - 会话列表（当前租户 + 当前用户，按 updated_at 倒序）
+export async function GET(request: Request) {
+  const actor = await getCurrentUser(request).catch(() => null);
+  if (!actor) return apiError('未登录', 401, 401);
+
   try {
     const result = await queryDb(
-      'SELECT * FROM chat_sessions ORDER BY updated_at DESC',
+      `SELECT * FROM chat_sessions
+        WHERE tenant_id = $1 AND (user_id = $2 OR created_by = $2)
+        ORDER BY updated_at DESC`,
+      [actor.tenant_id, actor.id],
     );
     const sessions = (result.rows as unknown[]).map((r) =>
       rowToSession(r as Record<string, unknown>),

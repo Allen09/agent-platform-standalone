@@ -1,6 +1,11 @@
 ﻿import { sanitizeAuditDetail } from '@/lib/audit';
 import { getDbPool, queryDb } from '@/lib/db';
-import type { AuditApi, AuditAppendInput, AuditAppendResult, AuditVerifyResult } from '../contracts';
+import type {
+  AuditApi,
+  AuditAppendInput,
+  AuditAppendResult,
+  AuditVerifyResult,
+} from '../contracts';
 import { KernelError } from '../errors';
 import { newId, sha256, stableStringify, toIso } from '../util';
 
@@ -110,6 +115,32 @@ export function hashAuditRow(row: {
   created_at: string;
 }): string {
   return sha256(stableStringify(row));
+}
+
+export interface DeniedAuditInput {
+  action: string;
+  actor?: { id: string; role: string } | null;
+  resourceType?: string | null;
+  resourceId?: string | null;
+  instanceId?: string | null;
+  runId?: string | null;
+  reason: string;
+  payload?: Record<string, unknown>;
+}
+
+/** 统一的拒绝审计事件：category/result 固定为 denied，reason 必填 */
+export function buildDeniedAudit(input: DeniedAuditInput): AuditAppendInput {
+  return {
+    category: 'denied',
+    action: input.action,
+    actor: input.actor ?? null,
+    resourceType: input.resourceType ?? null,
+    resourceId: input.resourceId ?? null,
+    instanceId: input.instanceId ?? null,
+    runId: input.runId ?? null,
+    result: 'denied',
+    payload: { reason: input.reason, ...(input.payload ?? {}) },
+  };
 }
 
 /**

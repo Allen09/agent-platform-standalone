@@ -1,6 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess, queryDb } from '@/lib/db';
 import { tenantOf } from '@/lib/kernel-console';
+import { createAuditApi, buildDeniedAudit } from '@/kernel/audit';
 import { createKernelContext, findAdmittedPack, toErrorResponse, type KernelActor } from '@/kernel';
 import { decideApproval } from '@/shapes/e-human-gate';
 import { ensureKernelBooted } from '@/scenarios/bootstrap';
@@ -59,7 +60,20 @@ export async function POST(
     [id, tenantId],
   );
   const row = rows[0];
-  if (!row) return apiError('审批单不存在', 404, 404);
+  if (!row) {
+    await createAuditApi({ scenarioKey: 'kernel.approval', tenantId })
+      .append(
+        buildDeniedAudit({
+          action: 'approval.decide_denied',
+          actor: { id: actor.id, role: actor.role },
+          resourceType: 'kernel_approval',
+          resourceId: id,
+          reason: 'not_found_or_cross_tenant',
+        }),
+      )
+      .catch(() => undefined);
+    return apiError('审批单不存在', 404, 404);
+  }
 
   try {
     await ensureKernelBooted();

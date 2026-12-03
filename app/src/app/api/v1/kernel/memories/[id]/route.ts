@@ -29,6 +29,7 @@ export async function PATCH(
       tenantId: accessFromActor(actor).tenantId,
       id,
       actorId: actor.id,
+      actorRole: actor.role,
       isAdmin: actor.role === 'admin',
       content: typeof body.content === 'string' ? body.content : undefined,
       kind:
@@ -67,6 +68,7 @@ export async function DELETE(
       tenantId: accessFromActor(actor).tenantId,
       id,
       actorId: actor.id,
+      actorRole: actor.role,
       isAdmin: actor.role === 'admin',
     });
     return apiSuccess(result);
