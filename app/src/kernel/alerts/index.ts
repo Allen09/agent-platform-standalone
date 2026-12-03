@@ -65,7 +65,7 @@ export interface AlertEventRow {
 }
 
 async function loadMetrics(tenantId: string, probeFailures: number): Promise<AlertMetric[]> {
-  const [thresholds, jobs, rejection, approvals, compensation] = await Promise.all([
+  const [thresholds, jobs, rejection, approvals, compensation, reconcile] = await Promise.all([
     getAlertThresholds(tenantId),
     queryDb<{ status: string; count: string }>(
       `SELECT status, COUNT(*)::int AS count FROM kernel_jobs WHERE tenant_id = $1 GROUP BY status`,
@@ -88,6 +88,11 @@ async function loadMetrics(tenantId: string, probeFailures: number): Promise<Ale
     queryDb<{ failed: string }>(
       `SELECT COUNT(*)::int AS failed FROM kernel_instances
         WHERE tenant_id = $1 AND state = 'compensation_failed'`,
+      [tenantId],
+    ),
+    queryDb<{ failed: string }>(
+      `SELECT COUNT(*)::int AS failed FROM kernel_reconcile_tasks
+        WHERE tenant_id = $1 AND enabled = TRUE AND last_status = 'failed'`,
       [tenantId],
     ),
   ]);
@@ -124,6 +129,11 @@ async function loadMetrics(tenantId: string, probeFailures: number): Promise<Ale
     compensation_failures: {
       value: Number(compensation.rows[0]?.failed ?? 0),
       metric: 'kernel_instances.state = compensation_failed',
+      window: 'current',
+    },
+    reconcile_failures: {
+      value: Number(reconcile.rows[0]?.failed ?? 0),
+      metric: "kernel_reconcile_tasks.enabled = true AND last_status = 'failed'",
       window: 'current',
     },
   };

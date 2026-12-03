@@ -258,6 +258,7 @@ export interface CapacitySnapshot {
     probe_failures: number;
     approval_timeout: number;
     compensation_failures: number;
+    reconcile_failures: number;
   };
 }
 
@@ -268,6 +269,7 @@ export const ALERT_THRESHOLDS: Record<AlertKey, number> = {
   probe_failures: Number(process.env.KERNEL_ALERT_PROBE_FAILURES ?? 1),
   approval_timeout: 1,
   compensation_failures: 1,
+  reconcile_failures: Number(process.env.KERNEL_ALERT_RECONCILE_FAILURES ?? 1),
 };
 
 /** 容量与告警聚合（严格本租户） */
@@ -413,6 +415,7 @@ export async function capacitySnapshot(
       probe_failures: thresholdOf('probe_failures'),
       approval_timeout: thresholdOf('approval_timeout'),
       compensation_failures: thresholdOf('compensation_failures'),
+      reconcile_failures: thresholdOf('reconcile_failures'),
     },
   };
 }

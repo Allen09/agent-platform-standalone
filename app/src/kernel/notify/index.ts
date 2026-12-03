@@ -33,6 +33,7 @@ export const NOTIFICATION_EVENTS = [
   'safe_revert.failed',
   'approval.timeout',
   'jobs.dead_letter',
+  'reconcile.task_failed',
 ] as const;
 
 export type NotificationEventKey = (typeof NOTIFICATION_EVENTS)[number];

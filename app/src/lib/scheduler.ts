@@ -582,6 +582,16 @@ export async function tick(): Promise<void> {
       } catch (err) {
         console.error('[scheduler] quality export recovery failed:', err);
       }
+      try {
+        // 通用对账：到期任务按 next_run_at CAS 推进，单任务失败隔离
+        const reconcile = await import('@/kernel/reconcile');
+        const reconciled = await reconcile.tickReconcile();
+        if (reconciled.ran > 0 || reconciled.failed > 0) {
+          console.log('[scheduler] reconcile tick:', JSON.stringify(reconciled));
+        }
+      } catch (err) {
+        console.error('[scheduler] reconcile tick failed:', err);
+      }
     });
     if (!acquired) {
       // 另一个实例正在执行本轮：静默跳过，不重试、不告警（避免多实例重复告警）

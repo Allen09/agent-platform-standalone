@@ -14,6 +14,7 @@ export const ALERT_KEYS = [
   'probe_failures',
   'approval_timeout',
   'compensation_failures',
+  'reconcile_failures',
 ] as const;
 
 export type AlertKey = (typeof ALERT_KEYS)[number];
@@ -74,6 +75,14 @@ export const DEFAULT_ALERT_THRESHOLDS: Record<AlertKey, AlertDefault> = {
     unit: '条',
     description: '当前停留在 compensation_failed 的实例数',
     threshold: 1,
+    cooldownSeconds: 900,
+    comparison: 'gte',
+  },
+  reconcile_failures: {
+    label: '对账任务失败',
+    unit: '个',
+    description: '启用中且最近一轮失败的对账任务数',
+    threshold: Number(process.env.KERNEL_ALERT_RECONCILE_FAILURES ?? 1),
     cooldownSeconds: 900,
     comparison: 'gte',
   },
