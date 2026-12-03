@@ -1,17 +1,16 @@
 import { queryDb } from '@/lib/db';
+import { orgSubtreeIds } from '@/lib/org-units';
 import type { IdentityApi, KernelUser, Role } from '../contracts';
 
 /**
- * 身份与组织（K1 最小实现）。
+ * 身份与组织。
  *
- * 数据来源是现有 users / teams，不新建组织表：
+ * 数据来源是 users / teams（teams 即组织单元，org_units 视图同源）：
  * - 用户主组织 = users.team_id
  * - 组织负责人 = teams.config->>'manager_user_id'，回退 teams.owner_id
- * - 组织子树 = 单层 [orgUnitId]（层级树是后续扩展位，接口语义不变）
+ * - 组织子树 = parent_id + 物化路径（orgUnitId 及其全部后代）
  *
- * 扩展位（明确写清何时接）：
- * - 接入真实部门树时，只改 orgSubtree / managerOf 的实现，契约不变；
- * - 接入外部 IdP 时，改 resolve 的数据来源，不改调用方。
+ * 上级组织默认能看到下级数据；平级与上级不在子树内，仍按默认拒绝。
  */
 export function createIdentityApi(): IdentityApi {
   return {
@@ -49,8 +48,7 @@ export function createIdentityApi(): IdentityApi {
     },
 
     async orgSubtree(orgUnitId: string): Promise<string[]> {
-      // K1：单层组织。层级组织接入后在此扩展（如递归查询 org_units）。
-      return orgUnitId ? [orgUnitId] : [];
+      return orgSubtreeIds(orgUnitId);
     },
 
     async managerOf(
