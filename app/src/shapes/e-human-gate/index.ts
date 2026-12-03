@@ -3,10 +3,12 @@ import type { GraphData } from '@/app/api/v1/workflows/workflow-graph';
 import { queryDb } from '@/lib/db';
 import {
   createKernelContext,
+  deliverDeclaredNotification,
   findAdmittedPack,
   findTaskPlanRunByApproval,
   invokeHandler,
   listAdmittedPacks,
+  notifyDeclarationOf,
   resumeTaskPlanAfterApproval,
   type ApprovalRecord,
   type KernelActor,
@@ -14,7 +16,6 @@ import {
   type ScenarioPack,
 } from '@/kernel';
 import { isKernelError, KernelError } from '@/kernel/errors';
-import { deliverDeclaredNotification, notifyDeclarationOf } from '@/kernel/notify/declared';
 import type { DecideApprovalInput, DecideApprovalResult, SweepResult } from './contracts';
 
 const SYSTEM_ACTOR: KernelActor = {

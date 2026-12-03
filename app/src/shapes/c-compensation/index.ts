@@ -12,6 +12,7 @@ import type {
   ManifestStep,
 } from '@/kernel/contracts';
 import { KernelError } from '@/kernel/errors';
+// eslint-disable-next-line no-restricted-imports -- 形态 C 被 kernel/runtime 静态装配；经 @/kernel 公开入口会形成静态环
 import { deliverDeclaredNotification, loadNotifyDeclarationFromDb } from '@/kernel/notify/declared';
 import { newId } from '@/kernel/util';
 

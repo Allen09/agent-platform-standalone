@@ -1,8 +1,11 @@
 import { queryDb } from '@/lib/db';
 import type { ScenarioToolHandler } from '@/kernel/contracts';
-import type { DatasetColumnDefinition, DatasetRowPolicy } from '@/kernel/datasets/types';
+import {
+  publishDataset,
+  type DatasetColumnDefinition,
+  type DatasetRowPolicy,
+} from '@/kernel';
 import { isKernelError } from '@/kernel/errors';
-import { publishDataset } from '@/kernel/datasets/registry';
 
 /** 工具名与 manifest.tools 一一对应 */
 export const ANALYTICS_TOOL = {

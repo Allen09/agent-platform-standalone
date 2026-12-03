@@ -1,7 +1,7 @@
 import { queryDb } from '@/lib/db';
 import type { KernelContext } from '@/kernel/contracts';
+import { resolveEffectiveSubscriptions } from '@/kernel';
 import { KernelError } from '@/kernel/errors';
-import { resolveEffectiveSubscriptions } from '@/kernel/scenario/subscriptions';
 import { newId, sha256, stableStringify, toIso } from '@/kernel/util';
 import { isStaleEvent, normalizeEventBudget, reactorStatus } from './bounds';
 import type {

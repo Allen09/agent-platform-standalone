@@ -1,5 +1,6 @@
 import {
   admitScenario,
+  assertSecretProviderReady,
   ensureScenarioVersion,
   getCurrentVersion,
   listVersions,
@@ -9,10 +10,11 @@ import {
   resetAdmittedPacksForTest,
   type ScenarioPack,
 } from '@/kernel';
+// eslint-disable-next-line no-restricted-imports -- 场景启动器是组合根而非场景包：启动时必须装配声明式场景适配器
 import { buildDeclarativePack } from '@/kernel/adapters/declarative';
 import { queryDb } from '@/lib/db';
-import { assertSecretProviderReady } from '@/kernel/security';
 import { SCENARIO_PACKS, SCENARIO_VERSION_MANIFESTS } from './registry';
+// eslint-disable-next-line no-restricted-imports -- 场景启动器是组合根而非场景包：启动时需执行内联策略迁移
 import { importInlinePolicies } from '@/kernel/policy/registry';
 
 let booted = false;

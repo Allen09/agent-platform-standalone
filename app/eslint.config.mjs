@@ -19,6 +19,25 @@ const nextConfigRestrictedSyntaxRules = [
   },
 ];
 
+// 内核边界铁律：场景包与形态实现只能经内核公开入口进入，禁止深入 kernel 内部模块。
+// 允许的公开面：
+//   - `@/kernel`：治理内核公开入口（kernel/index.ts）
+//   - `@/kernel/contracts`：治理语义契约
+//   - `@/kernel/errors`：稳定错误码契约
+//   - `@/kernel/util`：无状态纯工具（不含仓储 / 治理逻辑）
+const kernelBoundaryPatterns = [
+  {
+    group: [
+      '@/kernel/*',
+      '!@/kernel/contracts',
+      '!@/kernel/errors',
+      '!@/kernel/util',
+    ],
+    message:
+      '禁止直接引用内核内部实现；请从 `@/kernel` 公开入口或 `@/kernel/contracts`、`@/kernel/errors` 等公开契约导入。',
+  },
+];
+
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
@@ -29,9 +48,20 @@ const eslintConfig = defineConfig([
       'import/ignore': ['/node_modules/'],
     },
     rules: {
-      'import/no-cycle': ['error', { ignoreExternal: true }],
+      // 内核执行器按设计在函数内动态 import 重依赖（见 kernel/quality/executors.ts），
+      // 这类含动态 import 的回环不会造成模块初始化死锁，允许；纯静态环仍然报错。
+      'import/no-cycle': [
+        'error',
+        { ignoreExternal: true, allowUnsafeDynamicCyclicDependency: true },
+      ],
       'react-hooks/set-state-in-effect': 'off',
       'no-restricted-syntax': ['error', ...syntaxRules],
+    },
+  },
+  {
+    files: ['src/scenarios/**/*.{ts,tsx}', 'src/shapes/**/*.{ts,tsx}'],
+    rules: {
+      'no-restricted-imports': ['error', { patterns: kernelBoundaryPatterns }],
     },
   },
   {

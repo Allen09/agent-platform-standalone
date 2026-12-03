@@ -11,7 +11,14 @@
  */
 export * from './contracts';
 export { KernelError, isKernelError, toErrorResponse, type KernelErrorCode } from './errors';
-export { verifyTenantAuditChain, type TenantAuditVerifyResult } from './audit';
+export { buildDeniedAudit, verifyTenantAuditChain, type DeniedAuditInput, type TenantAuditVerifyResult } from './audit';
+export {
+  deliverDeclaredNotification,
+  loadNotifyDeclarationFromDb,
+  notifyDeclarationOf,
+  type DeclaredNotifyResult,
+  type NotifyDeclaration,
+} from './notify/declared';
 export { admitScenario } from './scenario/admission';
 export {
   MAX_FLOW_DEPTH,
@@ -154,6 +161,7 @@ export type {
   DatasetDefinition,
   DatasetRowPolicy,
 } from './datasets/types';
+export { datasetDenialStatus } from './datasets/access';
 export {
   DEFAULT_MASKING_RULES,
   MASK_TYPES,

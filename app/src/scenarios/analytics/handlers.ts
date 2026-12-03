@@ -1,9 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { queryDb } from '@/lib/db';
 import type { KernelContext } from '@/kernel/contracts';
-import { buildDeniedAudit } from '@/kernel/audit';
-import { datasetDenialStatus } from '@/kernel/datasets/access';
-import { KernelError, type KernelErrorCode } from '@/kernel/errors';
+import { buildDeniedAudit, datasetDenialStatus, KernelError, type KernelErrorCode } from '@/kernel';
 import { runBoundedLoop } from '@/shapes/b-bounded-loop';
 import type { BoundedActionIntent, BoundedDecide } from '@/shapes/b-bounded-loop/contracts';
 import { ANALYTICS_DATASET, ANALYTICS_TOOL } from './tools';
