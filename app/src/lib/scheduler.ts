@@ -592,6 +592,26 @@ export async function tick(): Promise<void> {
       } catch (err) {
         console.error('[scheduler] reconcile tick failed:', err);
       }
+      try {
+        // 保留策略自动归档：按配置间隔节流，按租户隔离失败并写审计/指标。
+        // 关闭开关（KERNEL_RETENTION_DISABLED=1）时内部直接返回，不产生任何查询。
+        const retention = await import('@/kernel/retention/scheduler');
+        const summary = await retention.tickRetention();
+        if (summary.skipped === null && summary.tenants > 0) {
+          console.log(
+            '[scheduler] retention tick:',
+            JSON.stringify({
+              tenants: summary.tenants,
+              succeeded: summary.succeeded,
+              failed: summary.failed,
+              archived: summary.archived,
+              deleted: summary.deleted,
+            }),
+          );
+        }
+      } catch (err) {
+        console.error('[scheduler] retention tick failed:', err);
+      }
     });
     if (!acquired) {
       // 另一个实例正在执行本轮：静默跳过，不重试、不告警（避免多实例重复告警）

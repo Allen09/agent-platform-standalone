@@ -8,6 +8,7 @@ import {
   type RetentionAction,
   type RetentionResource,
 } from '@/kernel/retention';
+import { getRetentionSchedulerStatus } from '@/kernel/retention/scheduler';
 import { tenantOf } from '@/lib/kernel-console';
 
 export const runtime = 'nodejs';
@@ -21,7 +22,12 @@ export async function GET(request: Request) {
   if (!actor) return apiError('未登录', 401, 401);
   const tenantId = tenantOf(actor);
   const policies = await listRetentionPolicies(tenantId);
-  return apiSuccess({ tenant_id: tenantId, resource_types: RETENTION_RESOURCES, policies });
+  return apiSuccess({
+    tenant_id: tenantId,
+    resource_types: RETENTION_RESOURCES,
+    policies,
+    scheduler: getRetentionSchedulerStatus(),
+  });
 }
 
 /**
