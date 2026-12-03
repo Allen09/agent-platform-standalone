@@ -1,10 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { queryDb } from '@/lib/db';
 import type { KernelContext } from '@/kernel/contracts';
-import { KernelError } from '@/kernel/errors';
+import { buildDeniedAudit } from '@/kernel/audit';
+import { datasetDenialStatus } from '@/kernel/datasets/access';
+import { KernelError, type KernelErrorCode } from '@/kernel/errors';
 import { runBoundedLoop } from '@/shapes/b-bounded-loop';
 import type { BoundedActionIntent, BoundedDecide } from '@/shapes/b-bounded-loop/contracts';
-import { ANALYTICS_TOOL } from './tools';
+import { ANALYTICS_DATASET, ANALYTICS_TOOL } from './tools';
 
 const STEP_ID = 'insight';
 
@@ -123,6 +125,35 @@ export async function onQuestion(
   } & Record<string, unknown>;
   const completed = loop.status === 'completed' && output.status === 'completed';
   const budgetBlocked = output.scan_budget?.blocked === true;
+
+  // 数据集越权/跨租户：与其它资源统一为 403/404，而不是“场景 200 + 业务失败”。
+  const denialCode = output.error_code ?? '';
+  const denialStatus = datasetDenialStatus(denialCode);
+  if (denialStatus !== null) {
+    await ctx.audit
+      .append(
+        buildDeniedAudit({
+          action: 'analytics.query.denied',
+          actor: { id: ctx.actor.id, role: ctx.actor.role },
+          resourceType: 'analytics_dataset',
+          resourceId: instanceId,
+          instanceId,
+          runId: loop.sessionId,
+          reason: denialCode,
+          payload: {
+            question,
+            dataset: ANALYTICS_DATASET.sales,
+            error_code: denialCode,
+            message: output.message ?? null,
+          },
+        }),
+      )
+      .catch(() => undefined);
+    throw new KernelError(denialCode as KernelErrorCode, output.message ?? '数据集查询被拒绝', {
+      status: denialStatus,
+      details: { dataset: ANALYTICS_DATASET.sales, error_code: denialCode },
+    });
+  }
 
   await queryDb(
     `INSERT INTO scn_analytics_insight_queries
