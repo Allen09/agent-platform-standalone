@@ -18,7 +18,8 @@ import { createIdentityApi } from './identity';
 import { createInstanceApi } from './instances';
 import { createJobsApi } from './jobs';
 import { createTraceApi } from './observability';
-import { arbitratePolicy, createPolicyApi, loadPolicyFromDb } from './policy';
+import { createPolicyApi, loadPolicyFromDb } from './policy';
+import { arbitratePolicyWithSignals } from './interlock';
 import { createQuotaApi } from './quota';
 import { createSandboxApi } from './sandbox';
 import { createCheckpointApi } from './checkpoints';
@@ -429,14 +430,18 @@ async function evaluateStartGate(input: {
   if (unitInputs && unitInputs.length > 0) {
     const unitArbitrations = await Promise.all(
       unitInputs.map((unit) =>
-        arbitratePolicy(policy, { ...unit, ...baseInput }, context),
+        arbitratePolicyWithSignals(policy, { ...unit, ...baseInput }, context, {
+          actorId: input.actor.id,
+        }),
       ),
     );
     arbitration = unitArbitrations.reduce((worst, current) =>
       rank[current.decision] > rank[worst.decision] ? current : worst,
     );
   } else {
-    arbitration = await arbitratePolicy(policy, baseInput, context);
+    arbitration = await arbitratePolicyWithSignals(policy, baseInput, context, {
+      actorId: input.actor.id,
+    });
   }
 
   try {

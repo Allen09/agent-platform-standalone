@@ -30,6 +30,7 @@ import {
 } from './conditions';
 import {
   inputFieldsForPolicy,
+  isSignalInputField,
   OPTIONAL_RUNTIME_FIELDS,
   scenarioInputContract,
 } from '../scenario/input-contract';
@@ -732,7 +733,10 @@ export function validateManifestPolicyBindings(
       const allowed = inputFieldsForPolicy(manifest, boundTool?.name ?? null);
       for (const field of policyInputFields(body)) {
         const root = field.split('.')[0];
-        if (OPTIONAL_RUNTIME_FIELDS.has(root) || allowed.has(root)) continue;
+        // 机理输出 / 平台内信号 / 联锁结果由仲裁前信号层注入，不属于场景入参契约
+        if (isSignalInputField(field) || OPTIONAL_RUNTIME_FIELDS.has(root) || allowed.has(root)) {
+          continue;
+        }
         issues.push({
           code: 'POLICY_FIELD_UNKNOWN',
           message: `策略 ${ref}${boundTool ? `（工具 ${boundTool.name}）` : '（启动闸门）'} 引用的字段 ${field} 不在${

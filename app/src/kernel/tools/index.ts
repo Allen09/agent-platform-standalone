@@ -15,7 +15,7 @@ import type {
   ToolValueSchema,
 } from '../contracts';
 import { KernelError } from '../errors';
-import { arbitratePolicy } from '../policy';
+import { arbitratePolicyWithSignals } from '../interlock';
 import { validateValueAgainstSchema } from '../scenario/input-contract';
 import { acquireToolQps } from '../concurrency';
 import { newId, sha256, stableStringify } from '../util';
@@ -340,7 +340,7 @@ export function createToolsApi(input: {
     }
 
     const ctx = getCtx();
-    const arbitration = await arbitratePolicy(policy, {
+    const arbitration = await arbitratePolicyWithSignals(policy, {
       ...toolArgs,
       actor_id: ctx.actor.id,
       actor_role: ctx.actor.role,
@@ -350,6 +350,8 @@ export function createToolsApi(input: {
       tenantId: ctx.tenantId,
       scenarioKey: ctx.scenarioKey,
       instanceId: ctx.instanceId,
+    }, {
+      actorId: ctx.actor.id,
     });
 
     // 需要人工确认时，把仍然有效的预演结果一并附上，审批卡可直接引用预期影响 / 差异 / 风险项

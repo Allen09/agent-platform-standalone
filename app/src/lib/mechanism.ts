@@ -1423,7 +1423,7 @@ export async function invokeModel(params: {
   inputs: Record<string, unknown>;
   params?: Record<string, unknown>;
   strictUnit?: boolean;
-  source?: 'manual' | 'test' | 'workflow' | 'agent' | 'api' | 'schedule' | 'hybrid' | 'agent_tool';
+  source?: 'manual' | 'test' | 'workflow' | 'agent' | 'api' | 'schedule' | 'hybrid' | 'agent_tool' | 'policy';
   dataSourceId?: string | null;
   workflowId?: string | null;
   runId?: string | null;

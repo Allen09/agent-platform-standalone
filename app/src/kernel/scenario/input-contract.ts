@@ -37,6 +37,16 @@ export const INJECTED_INPUT_FIELDS = new Set([
   'approval_id',
 ]);
 
+/**
+ * 仲裁前由信号层注入的命名空间根：机理输出 / 平台内信号 / 联锁结果。
+ * 这些字段不在场景入参契约里，但策略规则可以合法引用。
+ */
+export const SIGNAL_INPUT_ROOTS = new Set(['mechanism', 'signal', 'interlock']);
+
+export function isSignalInputField(field: string): boolean {
+  return SIGNAL_INPUT_ROOTS.has(String(field ?? '').split('.')[0]);
+}
+
 /** 某些闸门天然拿不到的上下文字段，缺失时不做 fail-closed 判定 */
 export const OPTIONAL_RUNTIME_FIELDS = new Set([
   'instance_id',
