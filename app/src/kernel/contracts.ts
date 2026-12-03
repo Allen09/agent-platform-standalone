@@ -207,6 +207,30 @@ export interface PolicyArbitration {
   evaluation?: ConditionEvaluation;
   /** 条件树已命中但整体未命中时也保留明细，便于试跑解释 */
   evaluationMatched?: boolean;
+  /** 命中的安全联锁摘要（仅在接入了联锁资产时出现） */
+  interlocks?: InterlockTriggerSummary[];
+  /** 联锁触发的待审批动作（动作不自动执行） */
+  interlockActions?: InterlockActionSummary[];
+}
+
+/** 联锁命中摘要：审批卡与审计直接引用，不泄露完整信号快照 */
+export interface InterlockTriggerSummary {
+  key: string;
+  name: string;
+  severity: 'warning' | 'critical';
+  action: 'reject' | 'shutdown';
+  requiresApproval: boolean;
+  approverRole: Role;
+  matchedPaths: string[];
+  message: string;
+}
+
+export interface InterlockActionSummary {
+  id: string;
+  interlockKey: string;
+  action: 'reject' | 'shutdown';
+  status: string;
+  approverRole: Role;
 }
 
 export interface PolicyResult {
