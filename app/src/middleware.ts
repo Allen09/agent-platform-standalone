@@ -38,6 +38,10 @@ const LOGIN_ONLY_WRITE_PATHS = ["/api/v1/auth/change-password"];
 // 若在中间件提前拦截，内核侧拿不到请求，越权审批就只剩一层留痕。
 const ROLE_DELEGATED_WRITE_PATHS = [/^\/api\/v1\/workflows\/runs\/[^/]+\/approve$/];
 
+// 质量管理员（quality_admin）可对质量闭环路径执行写操作，具体能力由路由内守卫复核。
+// 其它角色仍按既有 roleRank 拦截，不放宽。
+const QUALITY_ADMIN_WRITE_PATHS = [/^\/api\/v1\/kernel\/quality(\/|$)/];
+
 // ========== 写操作方法 ==========
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
@@ -241,11 +245,16 @@ export async function middleware(req: NextRequest) {
       });
     }
 
+    const isQualityAdminWrite =
+      payload!.role === "quality_admin" &&
+      QUALITY_ADMIN_WRITE_PATHS.some((re) => re.test(pathname));
+
     if (
       !isAdminPath &&
       !isAdminWritePath &&
       WRITE_METHODS.has(method) &&
       !roleAtLeast(payload!.role, "member") &&
+      !isQualityAdminWrite &&
       !ROLE_DELEGATED_WRITE_PATHS.some((re) => re.test(pathname))
     ) {
       return forbiddenWithAudit(

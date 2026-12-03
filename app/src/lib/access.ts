@@ -22,6 +22,7 @@ export {
   isRole,
   canWrite,
   canWriteResource,
+  canManageQuality,
   hasPermission,
   permissionsForRole,
   permissionDefinition,

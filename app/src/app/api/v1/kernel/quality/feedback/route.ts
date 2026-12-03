@@ -1,6 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { tenantOf } from '@/lib/kernel-console';
+import { hasQualityAccess, requireQualityAccess } from '@/lib/quality-access';
 import {
   createFeedback,
   getFeedback,
@@ -16,7 +17,8 @@ export const runtime = 'nodejs';
 export async function GET(request: Request) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
-  if (actor.role !== 'admin') return apiError('只有管理员可以查看反馈列表', 403, 403);
+  const denied = await requireQualityAccess(actor, request);
+  if (denied) return denied;
 
   const url = new URL(request.url);
   try {
@@ -90,7 +92,7 @@ export async function DELETE(request: Request) {
   try {
     const existing = await getFeedback(tenantId, id);
     if (!existing) return apiError('反馈不存在', 404, 404);
-    if (actor.role !== 'admin' && existing.user_id !== actor.id) {
+    if (!hasQualityAccess(actor) && existing.user_id !== actor.id) {
       return apiError('只能撤回自己的反馈', 403, 403);
     }
     const item = await withdrawFeedback({

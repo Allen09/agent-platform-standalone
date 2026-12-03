@@ -6,13 +6,14 @@
  */
 import type { AssignedRole, AuthUser, UserRole } from './auth';
 
-/** 分配角色白名单（落库值）；support/compliance 为只读角色，仅通过显式权限扩展能力 */
+/** 分配角色白名单（落库值）；support/compliance/quality_admin 为只读角色，仅通过显式权限扩展能力 */
 export const ROLE_VALUES = [
   'admin',
   'member',
   'viewer',
   'support',
   'compliance',
+  'quality_admin',
 ] as const satisfies readonly AssignedRole[];
 
 /** 角色值白名单校验（用于 POST/PATCH 用户时拒绝非法角色） */
@@ -23,6 +24,8 @@ export function isRole(value: unknown): value is AssignedRole {
 export const PERMISSIONS = {
   /** 查看同租户内其他用户的会话与消息（跨租户无效；admin 不自动获得） */
   CHAT_SESSION_VIEW_ANY: 'chat.session.view_any',
+  /** 质量闭环管理：评测集/回归/闸门/反馈/badcase/导出；不含发布豁免等高危动作 */
+  QUALITY_ADMIN: 'quality.admin',
 } as const;
 
 export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
@@ -42,6 +45,13 @@ export const PERMISSION_CATALOG: readonly PermissionDefinition[] = [
     description:
       '允许查看同租户内其他用户的会话与消息。仅同租户生效，跨租户一律拒绝；管理员身份不自动获得。',
     roles: ['support', 'compliance'],
+  },
+  {
+    key: PERMISSIONS.QUALITY_ADMIN,
+    name: '质量管理',
+    description:
+      '管理评测集、回归、质量闸门、反馈、badcase 与导出。仅限质量管理员与管理员；发布豁免等高危动作仍只允许管理员。',
+    roles: ['admin', 'quality_admin'],
   },
 ];
 
@@ -63,9 +73,24 @@ export function permissionsForRole(role: AssignedRole | string | null | undefine
   return PERMISSION_CATALOG.filter((p) => p.roles.includes(role as AssignedRole)).map((p) => p.key);
 }
 
-/** 只读角色（含 support/compliance）：既有 route 的写操作守卫统一用该判断 */
+/** 只读角色（含 support/compliance/quality_admin）：既有 route 的写操作守卫统一用该判断 */
 export function isReadOnlyRole(role: UserRole | AssignedRole | string | null | undefined): boolean {
-  return role === 'viewer' || role === 'support' || role === 'compliance';
+  return (
+    role === 'viewer' ||
+    role === 'support' ||
+    role === 'compliance' ||
+    role === 'quality_admin'
+  );
+}
+
+/**
+ * 质量闭环管理能力：管理员或质量管理员。
+ * 只决定质量域接口是否放行，不授予其它资源的写权限。
+ */
+export function canManageQuality(
+  role: AssignedRole | string | null | undefined,
+): boolean {
+  return hasPermission(role, PERMISSIONS.QUALITY_ADMIN);
 }
 
 /** 写操作的角色门槛：admin / member；viewer 返回 false */

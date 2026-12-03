@@ -6,8 +6,8 @@ import { permissionsForRole } from "./roles";
 // ============ 类型 ============
 /** 生效角色：用于既有写权限判断（support/compliance 一律按 viewer 生效） */
 export type UserRole = "admin" | "member" | "viewer";
-/** 分配角色：落库值，可携带附加权限（客服/合规） */
-export type AssignedRole = UserRole | "support" | "compliance";
+/** 分配角色：落库值，可携带附加权限（客服/合规/质量管理员） */
+export type AssignedRole = UserRole | "support" | "compliance" | "quality_admin";
 
 export interface AuthUser {
   id: string;
@@ -235,10 +235,14 @@ export async function getCurrentUser(req: Request): Promise<AuthUser | null> {
   if (rows.length === 0) return null;
   const row = rows[0];
   const assignedRole = String(row.role ?? "viewer") as AssignedRole;
-  // support/compliance 仅通过显式权限获得额外读能力；
+  // support/compliance/quality_admin 仅通过显式权限获得额外能力；
   // 生效角色统一映射为 viewer，避免绕过既有的写操作守卫。
   const effectiveRole: UserRole =
-    assignedRole === "support" || assignedRole === "compliance" ? "viewer" : assignedRole;
+    assignedRole === "support" ||
+    assignedRole === "compliance" ||
+    assignedRole === "quality_admin"
+      ? "viewer"
+      : assignedRole;
   return {
     id: String(row.id),
     email: String(row.email),

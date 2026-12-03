@@ -4,6 +4,7 @@ import {
   ROLE_VALUES,
   PERMISSIONS,
   PERMISSION_CATALOG,
+  canManageQuality,
   canWrite,
   canWriteResource,
   hasPermission,
@@ -13,13 +14,18 @@ import {
   maskInvocationRecord,
   permissionsForRole,
 } from './roles';
+import {
+  buildQualityDeniedAudit,
+  requireQualityAccess,
+} from './quality-access';
+import type { AuditInput } from './audit';
 
 const admin = { id: 'u-admin', role: 'admin' as const };
 const member = { id: 'u-member', role: 'member' as const };
 const viewer = { id: 'u-viewer', role: 'viewer' as const };
 
 describe('isRole', () => {
-  it('接受 admin / member / viewer / support / compliance', () => {
+  it('接受 admin / member / viewer / support / compliance / quality_admin', () => {
     for (const role of ROLE_VALUES) assert.equal(isRole(role), true);
   });
 
@@ -55,12 +61,95 @@ describe('chat.session.view_any 权限', () => {
   it('权限解析结果与只读角色判定一致', () => {
     assert.deepEqual(permissionsForRole('support'), [PERMISSIONS.CHAT_SESSION_VIEW_ANY]);
     assert.deepEqual(permissionsForRole('compliance'), [PERMISSIONS.CHAT_SESSION_VIEW_ANY]);
-    assert.deepEqual(permissionsForRole('admin'), []);
+    assert.deepEqual(permissionsForRole('admin'), [PERMISSIONS.QUALITY_ADMIN]);
     assert.equal(isReadOnlyRole('support'), true);
     assert.equal(isReadOnlyRole('compliance'), true);
+    assert.equal(isReadOnlyRole('quality_admin'), true);
     assert.equal(isReadOnlyRole('viewer'), true);
     assert.equal(isReadOnlyRole('member'), false);
     assert.equal(isReadOnlyRole('admin'), false);
+  });
+});
+
+describe('quality.admin 质量闭环能力', () => {
+  it('能力目录绑定 admin 与 quality_admin', () => {
+    const definition = PERMISSION_CATALOG.find((p) => p.key === PERMISSIONS.QUALITY_ADMIN);
+    assert.deepEqual(definition?.roles, ['admin', 'quality_admin']);
+  });
+
+  it('有角色可访问：quality_admin 与 admin 均通过', () => {
+    assert.equal(canManageQuality('quality_admin'), true);
+    assert.equal(canManageQuality('admin'), true);
+  });
+
+  it('无角色拒绝：member / viewer / support / compliance / 空值均不通过', () => {
+    for (const role of ['member', 'viewer', 'support', 'compliance', null, undefined, '']) {
+      assert.equal(canManageQuality(role), false);
+    }
+  });
+
+  it('有角色可访问：quality_admin 守卫放行且不写拒绝审计', async () => {
+    const audited: AuditInput[] = [];
+    const response = await requireQualityAccess(
+      { id: 'u-q', email: 'q@example.com', role: 'viewer', assigned_role: 'quality_admin' },
+      new Request('https://platform.local/api/v1/kernel/quality/gates'),
+      async (input) => {
+        audited.push(input);
+      },
+    );
+    assert.equal(response, null);
+    assert.equal(audited.length, 0);
+  });
+
+  it('admin 仍可访问：守卫放行且不写拒绝审计', async () => {
+    const audited: AuditInput[] = [];
+    const response = await requireQualityAccess(
+      { id: 'u-admin', email: 'a@example.com', role: 'admin', assigned_role: 'admin' },
+      new Request('https://platform.local/api/v1/kernel/quality/gates'),
+      async (input) => {
+        audited.push(input);
+      },
+    );
+    assert.equal(response, null);
+    assert.equal(audited.length, 0);
+  });
+
+  it('无角色拒绝并审计：普通成员 403，且写 permission.denied', async () => {
+    const request = new Request('https://platform.local/api/v1/kernel/quality/gates', {
+      method: 'PUT',
+    });
+    const audited: AuditInput[] = [];
+    const response = await requireQualityAccess(
+      { id: 'u-member', email: 'm@example.com', role: 'member', assigned_role: 'member' },
+      request,
+      async (input) => {
+        audited.push(input);
+      },
+    );
+    assert.equal(response?.status, 403);
+    assert.equal(audited.length, 1);
+    assert.equal(audited[0].action, 'permission.denied');
+    assert.equal(audited[0].result, 'failure');
+    assert.equal(audited[0].actor?.id, 'u-member');
+    assert.equal(audited[0].resourceType, 'api');
+    assert.equal(audited[0].resourceId, '/api/v1/kernel/quality/gates');
+    assert.deepEqual(audited[0].detail, {
+      reason: 'quality_role_required',
+      required_permission: PERMISSIONS.QUALITY_ADMIN,
+      assigned_role: 'member',
+      method: 'PUT',
+      path: '/api/v1/kernel/quality/gates',
+    });
+  });
+
+  it('拒绝审计事件构造器与守卫输出一致', () => {
+    const request = new Request('https://platform.local/api/v1/kernel/quality/badcases');
+    const event = buildQualityDeniedAudit(
+      { id: 'u-viewer', email: 'v@example.com', role: 'viewer', assigned_role: 'viewer' },
+      request,
+    );
+    assert.equal(event.action, 'permission.denied');
+    assert.equal(event.resourceId, '/api/v1/kernel/quality/badcases');
   });
 });
 

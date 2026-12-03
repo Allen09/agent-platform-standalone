@@ -1,6 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { tenantOf } from '@/lib/kernel-console';
+import { requireQualityAccess } from '@/lib/quality-access';
 import { anchorPendingFeedback, toErrorResponse } from '@/kernel';
 
 export const runtime = 'nodejs';
@@ -9,7 +10,8 @@ export const runtime = 'nodejs';
 export async function POST(request: Request) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
-  if (actor.role !== 'admin') return apiError('只有管理员可以触发反馈锚定', 403, 403);
+  const denied = await requireQualityAccess(actor, request);
+  if (denied) return denied;
 
   let limit = 200;
   try {

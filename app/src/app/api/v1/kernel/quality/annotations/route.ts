@@ -1,6 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { tenantOf } from '@/lib/kernel-console';
+import { requireQualityAccess } from '@/lib/quality-access';
 import {
   claimAnnotationTask,
   labelAnnotationTask,
@@ -15,7 +16,8 @@ export const runtime = 'nodejs';
 export async function GET(request: Request) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
-  if (actor.role !== 'admin') return apiError('只有管理员可以查看标注队列', 403, 403);
+  const denied = await requireQualityAccess(actor, request);
+  if (denied) return denied;
 
   const url = new URL(request.url);
   try {
@@ -35,7 +37,8 @@ export async function GET(request: Request) {
 export async function PATCH(request: Request) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
-  if (actor.role !== 'admin') return apiError('只有管理员可以处理标注任务', 403, 403);
+  const denied = await requireQualityAccess(actor, request);
+  if (denied) return denied;
 
   let body: Record<string, unknown> = {};
   try {

@@ -1,6 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { tenantOf } from '@/lib/kernel-console';
+import { requireQualityAccess } from '@/lib/quality-access';
 import {
   listEvalSetVersions,
   loadEvalCasesByKey,
@@ -19,7 +20,8 @@ export async function GET(
 ) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
-  if (actor.role !== 'admin') return apiError('只有管理员可以查看评测集', 403, 403);
+  const denied = await requireQualityAccess(actor, request);
+  if (denied) return denied;
 
   const { setKey } = await params;
   const url = new URL(request.url);
@@ -51,7 +53,8 @@ export async function POST(
 ) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
-  if (actor.role !== 'admin') return apiError('只有管理员可以发布评测集', 403, 403);
+  const denied = await requireQualityAccess(actor, request);
+  if (denied) return denied;
 
   const { setKey } = await params;
   let body: Record<string, unknown> = {};
@@ -82,7 +85,8 @@ export async function PATCH(
 ) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
-  if (actor.role !== 'admin') return apiError('只有管理员可以回滚评测集', 403, 403);
+  const denied = await requireQualityAccess(actor, request);
+  if (denied) return denied;
 
   const { setKey } = await params;
   let body: Record<string, unknown> = {};

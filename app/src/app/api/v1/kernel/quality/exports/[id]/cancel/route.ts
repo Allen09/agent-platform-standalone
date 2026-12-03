@@ -1,6 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { tenantOf } from '@/lib/kernel-console';
+import { requireQualityAccess } from '@/lib/quality-access';
 import { cancelQualityExportJob, toErrorResponse } from '@/kernel';
 
 export const runtime = 'nodejs';
@@ -12,7 +13,8 @@ export async function POST(
 ) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
-  if (actor.role !== 'admin') return apiError('只有管理员可以中断导出', 403, 403);
+  const denied = await requireQualityAccess(actor, request);
+  if (denied) return denied;
 
   const { id } = await params;
   try {

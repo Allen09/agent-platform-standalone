@@ -58,7 +58,7 @@ interface User {
   id: string;
   email: string;
   display_name: string;
-  role: "admin" | "member" | "viewer" | "support" | "compliance";
+  role: "admin" | "member" | "viewer" | "support" | "compliance" | "quality_admin";
   status: "active" | "disabled";
   team_id: string | null;
   team_name?: string;
@@ -72,6 +72,7 @@ const ROLE_LABELS: Record<string, string> = {
   viewer: "查看者",
   support: "客服",
   compliance: "合规",
+  quality_admin: "质量管理员",
 };
 
 const ROLE_VARIANTS: Record<string, string> = {
@@ -80,6 +81,7 @@ const ROLE_VARIANTS: Record<string, string> = {
   viewer: "bg-slate-500/20 text-slate-400 border-slate-500/30",
   support: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
   compliance: "bg-amber-500/20 text-amber-400 border-amber-500/30",
+  quality_admin: "bg-purple-500/20 text-purple-400 border-purple-500/30",
 };
 
 export default function UserManagement() {
@@ -102,7 +104,7 @@ export default function UserManagement() {
   const [form, setForm] = useState({
     email: "",
     display_name: "",
-    role: "viewer" as "admin" | "member" | "viewer" | "support" | "compliance",
+    role: "viewer" as "admin" | "member" | "viewer" | "support" | "compliance" | "quality_admin",
     team_id: "",
     password: "",
     auto_generate: true,
@@ -282,6 +284,7 @@ export default function UserManagement() {
                     <SelectItem value="viewer">查看者</SelectItem>
                     <SelectItem value="support">客服</SelectItem>
                     <SelectItem value="compliance">合规</SelectItem>
+                    <SelectItem value="quality_admin">质量管理员</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -335,6 +338,7 @@ export default function UserManagement() {
             <SelectItem value="admin">管理员</SelectItem>
             <SelectItem value="member">成员</SelectItem>
             <SelectItem value="viewer">查看者</SelectItem>
+            <SelectItem value="quality_admin">质量管理员</SelectItem>
           </SelectContent>
         </Select>
         <Select value={statusFilter} onValueChange={(v) => { setStatusFilter(v); setPage(1); }}>
@@ -483,6 +487,7 @@ export default function UserManagement() {
                     <SelectItem value="viewer">查看者</SelectItem>
                     <SelectItem value="support">客服</SelectItem>
                     <SelectItem value="compliance">合规</SelectItem>
+                    <SelectItem value="quality_admin">质量管理员</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
