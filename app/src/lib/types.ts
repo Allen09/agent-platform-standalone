@@ -4,6 +4,8 @@ export interface ApiResponse<T = unknown> {
   code: number;
   msg: string;
   data: T;
+  /** 实际 HTTP 状态码（由 apiFetch 注入，便于错误提示带上状态码） */
+  httpStatus?: number;
 }
 
 export interface PaginatedResponse<T> {

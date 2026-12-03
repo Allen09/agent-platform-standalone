@@ -104,6 +104,23 @@ function ttlText(expiresAt: string | null): { text: string; expired: boolean } {
   return { text: `${time}（剩 ${days} 天）`, expired: false };
 }
 
+/** 错误响应可读文案：带上接口 msg 与真实 HTTP 状态码 */
+function responseErrorText(
+  prefix: string,
+  res: { msg?: string; httpStatus?: number },
+): string {
+  const status =
+    typeof res.httpStatus === 'number' && res.httpStatus >= 400
+      ? `（HTTP ${res.httpStatus}）`
+      : '';
+  return `${prefix}：${res.msg || '未知错误'}${status}`;
+}
+
+/** 异常文案：ApiHttpError 等已包含状态码，直接透出 */
+function thrownErrorText(prefix: string, error: unknown): string {
+  return `${prefix}：${error instanceof Error ? error.message : String(error)}`;
+}
+
 function structureText(value: Record<string, unknown> | null): string {
   if (!value || Object.keys(value).length === 0) return '（无结构化字段）';
   try {
@@ -146,12 +163,13 @@ export default function MemoriesPage() {
         setRows(res.data?.items ?? []);
       } else {
         setRows([]);
-        setError(res.msg || '加载记忆失败');
-        toast.error(res.msg || '加载记忆失败');
+        const msg = responseErrorText('加载记忆失败', res);
+        setError(msg);
+        toast.error(msg);
       }
     } catch (e) {
       setRows([]);
-      const msg = '加载记忆失败：' + (e instanceof Error ? e.message : String(e));
+      const msg = thrownErrorText('加载记忆失败', e);
       setError(msg);
       toast.error(msg);
     } finally {
@@ -188,10 +206,10 @@ export default function MemoriesPage() {
         setForm({ content: '', scope: 'user', scopeKey: '', kind: 'fact', sensitivity: 'internal', ttl: '' });
         void fetchRows();
       } else {
-        toast.error(res.msg || '创建记忆失败');
+        toast.error(responseErrorText('创建记忆失败', res));
       }
     } catch (e) {
-      toast.error('创建记忆失败：' + (e instanceof Error ? e.message : String(e)));
+      toast.error(thrownErrorText('创建记忆失败', e));
     } finally {
       setSaving(false);
     }
@@ -209,11 +227,12 @@ export default function MemoriesPage() {
         toast.success('记忆已删除');
         void fetchRows();
       } else {
-        setError(res.msg || '删除记忆失败');
-        toast.error(res.msg || '删除记忆失败');
+        const msg = responseErrorText('删除记忆失败', res);
+        setError(msg);
+        toast.error(msg);
       }
     } catch (e) {
-      const msg = '删除记忆失败：' + (e instanceof Error ? e.message : String(e));
+      const msg = thrownErrorText('删除记忆失败', e);
       setError(msg);
       toast.error(msg);
     } finally {

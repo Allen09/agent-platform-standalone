@@ -33,8 +33,8 @@ export async function GET(request: Request) {
   if (!actor) return apiError('未登录', 401, 401);
 
   const url = new URL(request.url);
-  const access = await resolveAccessFromActor(actor);
   try {
+    const access = await resolveAccessFromActor(actor);
     const items = await listMemories({
       tenantId: access.tenantId,
       userId: actor.id,
@@ -90,7 +90,6 @@ export async function POST(request: Request) {
     return apiError('content 不能为空');
   }
 
-  const access = await resolveAccessFromActor(actor);
   const ttl =
     body.ttl_days === undefined
       ? undefined
@@ -102,6 +101,7 @@ export async function POST(request: Request) {
   }
 
   try {
+    const access = await resolveAccessFromActor(actor);
     const item = await createMemory({
       tenantId: access.tenantId,
       userId: actor.id,
