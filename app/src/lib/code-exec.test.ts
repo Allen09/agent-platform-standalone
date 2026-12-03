@@ -3,12 +3,17 @@ import assert from 'node:assert/strict';
 import {
   analyzeCode,
   buildSandboxCommand,
+  classifyResourceLimit,
   degradeSandbox,
   executeCode,
   getCodeExecLimits,
+  getSandboxCapabilities,
   isolationLevelName,
   pythonExecPath,
   resetInterpreterCacheForTest,
+  resetSandboxCapabilitiesForTest,
+  resolveResourceLimitMode,
+  runChildInWorker,
   validateCodeNode,
   validateCodeNodesInGraph,
   type SandboxCapabilities,
@@ -244,6 +249,9 @@ function capsOf(overrides: Partial<SandboxCapabilities>): SandboxCapabilities {
     unshareAvailable: true,
     ulimitAvailable: true,
     cgroupUsable: false,
+    resourceLimitMode: 'logical',
+    workerIsolated: true,
+    workerDetail: '独立 worker',
     degraded: [],
     ...overrides,
   };
@@ -385,4 +393,171 @@ test('sandbox: 等级名称与内存下限（防止科学计算库被误杀）',
   assert.ok(limits.memoryLimitMb >= 256, '内存下限必须 >= 256MiB');
   assert.ok(limits.pidsMax >= 8);
   assert.ok(limits.cpuPercent >= 25);
+});
+
+// ========== 独立 worker：拆进程 / 超限杀进程 / 降级路径 ==========
+
+const JS_ECHO = `let raw = '';
+for await (const chunk of process.stdin) raw += chunk;
+const payload = JSON.parse(raw);
+process.stdout.write(JSON.stringify({ echoed: payload.context.query }));
+`;
+
+test('sandbox worker: 执行在独立 worker 进程中完成（pid 不同于主进程）', async () => {
+  const res = await executeCode({
+    language: 'javascript',
+    code: JS_ECHO,
+    context: { query: 'worker-ok' },
+    timeoutMs: 5000,
+  });
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.deepEqual(res.output, { echoed: 'worker-ok' });
+  assert.ok(res.worker, '必须返回 worker 元信息');
+  assert.equal(res.worker?.isolated, true);
+  assert.ok(Number.isFinite(res.worker?.pid ?? NaN), 'worker 必须有 pid');
+  assert.notEqual(res.worker?.pid, process.pid, '执行进程不能是主进程');
+  assert.equal(res.worker?.reaped, true);
+});
+
+test('sandbox worker: 超时强制杀掉 worker 与脚本进程并返回 CODE_TIMEOUT', async () => {
+  const started = Date.now();
+  const res = await executeCode({
+    language: 'javascript',
+    code: 'while (true) {}\n',
+    context: {},
+    timeoutMs: 400,
+  });
+  assert.equal(res.ok, false);
+  if (res.ok) return;
+  assert.equal(res.code, 'CODE_TIMEOUT');
+  assert.ok(Date.now() - started < 8000, '超时后应被看门狗及时回收');
+  assert.equal(res.worker?.reaped, true);
+});
+
+test('sandbox worker: worker 崩溃不影响主进程，并自动回收后继续服务', async () => {
+  const events: string[] = [];
+  const crashed = await executeCode(
+    { language: 'javascript', code: JS_ECHO, context: { query: 'x' }, timeoutMs: 5000 },
+    { worker: 'crash', onAudit: (e) => { events.push(e.action); } },
+  );
+  assert.equal(crashed.ok, false);
+  if (crashed.ok) return;
+  assert.equal(crashed.code, 'CODE_EXEC_FAILED');
+  assert.match(crashed.message, /worker/);
+  assert.equal(crashed.worker?.crashed, true);
+  assert.ok(events.includes('sandbox.worker_crashed'), 'worker 崩溃必须记审计');
+
+  // 主进程仍存活，后续执行正常（自动回收后可继续服务）
+  const ok = await executeCode({
+    language: 'javascript',
+    code: JS_ECHO,
+    context: { query: 'after-crash' },
+    timeoutMs: 5000,
+  });
+  assert.equal(ok.ok, true);
+  if (!ok.ok) return;
+  assert.deepEqual(ok.output, { echoed: 'after-crash' });
+});
+
+test('sandbox worker: 资源超限分类（内存 OOM / 进程数触顶 / CPU 配额耗尽）', () => {
+  const memory = classifyResourceLimit({
+    cgroup: { attached: true, oomKill: 1, pidsMaxHit: 0, cpuThrottled: 0 },
+  });
+  assert.equal(memory.exceeded, true);
+  assert.equal(memory.resource, 'memory');
+  assert.match(memory.detail ?? '', /OOM/);
+
+  const pids = classifyResourceLimit({
+    cgroup: { attached: true, oomKill: 0, pidsMaxHit: 3, cpuThrottled: 0 },
+  });
+  assert.equal(pids.resource, 'pids');
+
+  const cpu = classifyResourceLimit({
+    timedOut: true,
+    cgroup: { attached: true, oomKill: 0, pidsMaxHit: 0, cpuThrottled: 5 },
+  });
+  assert.equal(cpu.resource, 'cpu');
+
+  const none = classifyResourceLimit({
+    cgroup: { attached: true, oomKill: 0, pidsMaxHit: 0, cpuThrottled: 0 },
+  });
+  assert.equal(none.exceeded, false);
+
+  const notAttached = classifyResourceLimit({
+    cgroup: { attached: false, oomKill: 9, pidsMaxHit: 9, cpuThrottled: 9 },
+  });
+  assert.equal(notAttached.exceeded, false, 'cgroup 未挂载时不能误报超限');
+});
+
+test('sandbox: 无 cgroup 时降级为逻辑限制并明确告警，执行仍可用', async () => {
+  resetSandboxCapabilitiesForTest();
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((a) => String(a)).join(' '));
+  };
+  try {
+    const caps = await getSandboxCapabilities();
+    if (!caps.cgroupUsable) {
+      assert.equal(caps.resourceLimitMode, 'logical');
+      assert.ok(
+        caps.degraded.some((item) => /cgroup|cgroup v2/i.test(item)),
+        '降级原因必须如实暴露',
+      );
+      assert.ok(
+        warnings.some((w) => /cgroup/i.test(w)),
+        'cgroup 不可用时必须输出明确告警',
+      );
+    }
+    assert.equal(resolveResourceLimitMode({ cgroupUsable: true }), 'cgroup');
+    assert.equal(resolveResourceLimitMode({ cgroupUsable: false }), 'logical');
+
+    const events: string[] = [];
+    const res = await executeCode(
+      { language: 'javascript', code: JS_ECHO, context: { query: 'degraded' }, timeoutMs: 5000 },
+      { onAudit: (e) => { events.push(e.action); } },
+    );
+    assert.equal(res.ok, true);
+    if (!res.ok) return;
+    assert.deepEqual(res.output, { echoed: 'degraded' });
+    assert.equal(
+      res.worker?.resourceLimitMode,
+      caps.cgroupUsable ? 'cgroup' : 'logical',
+      '结果必须标注实际生效的限制方式',
+    );
+    if (!caps.cgroupUsable) {
+      assert.ok(events.includes('sandbox.cgroup_unavailable'), '降级路径必须记审计');
+    }
+  } finally {
+    console.warn = originalWarn;
+    resetSandboxCapabilitiesForTest();
+  }
+});
+
+test('sandbox worker: worker 启动失败时回退主进程执行并明确标注', async () => {
+  const events: string[] = [];
+  const res = await executeCode(
+    { language: 'javascript', code: JS_ECHO, context: { query: 'fallback' }, timeoutMs: 5000 },
+    { worker: 'off', onAudit: (e) => { events.push(e.action); } },
+  );
+  assert.equal(res.ok, true);
+  if (!res.ok) return;
+  assert.deepEqual(res.output, { echoed: 'fallback' });
+  assert.equal(res.worker?.isolated, false);
+  assert.ok((res.worker?.fallbackReason ?? '').length > 0);
+  assert.ok(events.includes('sandbox.worker_unavailable'), '回退必须记审计');
+});
+
+test('sandbox worker: runChildInWorker 对不存在的命令返回结构化 spawn 错误而非崩溃', async () => {
+  const outcome = await runChildInWorker(
+    { cmd: '__definitely_missing_cmd__', args: [] },
+    process.cwd(),
+    '{}',
+    { ...getCodeExecLimits(), timeoutMs: 2000 },
+    { enabled: false, dir: '' },
+  );
+  assert.equal(outcome.worker?.isolated, true);
+  assert.equal(outcome.worker?.reaped, true);
+  assert.equal((outcome.spawnError as NodeJS.ErrnoException | undefined)?.code, 'ENOENT');
 });
