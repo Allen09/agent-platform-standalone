@@ -1,7 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { toErrorResponse } from '@/kernel';
-import { accessFromActor } from '@/kernel/retrieval/access';
+import { resolveAccessFromActor } from '@/kernel/retrieval/access';
 import { resolveCitation } from '@/kernel/retrieval';
 
 export const runtime = 'nodejs';
@@ -25,7 +25,7 @@ export async function GET(
 
   try {
     const resolved = await resolveCitation({
-      access: accessFromActor(actor),
+      access: await resolveAccessFromActor(actor),
       ref: target,
       includeContent: url.searchParams.get('include_content') === 'true',
     });

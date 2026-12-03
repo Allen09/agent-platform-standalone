@@ -2,7 +2,7 @@ import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { toErrorResponse } from '@/kernel';
 import { createAuditApi } from '@/kernel/audit';
-import { accessFromActor } from '@/kernel/retrieval/access';
+import { resolveAccessFromActor } from '@/kernel/retrieval/access';
 import {
   MEMORY_KINDS,
   MEMORY_SCOPES,
@@ -33,12 +33,12 @@ export async function GET(request: Request) {
   if (!actor) return apiError('未登录', 401, 401);
 
   const url = new URL(request.url);
-  const access = accessFromActor(actor);
+  const access = await resolveAccessFromActor(actor);
   try {
     const items = await listMemories({
       tenantId: access.tenantId,
       userId: actor.id,
-      orgId: access.orgIds[0] ?? null,
+      orgIds: access.orgIds,
       sessionId: url.searchParams.get('session_id'),
       scenarioKey: url.searchParams.get('scenario_key'),
       scope: parseScope(url.searchParams.get('scope')),
@@ -90,7 +90,7 @@ export async function POST(request: Request) {
     return apiError('content 不能为空');
   }
 
-  const access = accessFromActor(actor);
+  const access = await resolveAccessFromActor(actor);
   const ttl =
     body.ttl_days === undefined
       ? undefined

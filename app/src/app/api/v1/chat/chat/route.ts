@@ -17,7 +17,7 @@ import {
   wrapUntrusted,
   type CitationSource,
 } from '@/kernel/security';
-import { accessFromActor } from '@/kernel/retrieval/access';
+import { resolveAccessFromActor } from '@/kernel/retrieval/access';
 import {
   defaultRetrievalMode,
   renderRetrievalBlock,
@@ -281,7 +281,7 @@ export async function POST(request: Request) {
     if (chatRetrievalEnabled && currentUser && (agentKbIds.length > 0 || memoryEnabled)) {
       try {
         const retrieved = await searchRetrieval({
-          access: accessFromActor(currentUser),
+          access: await resolveAccessFromActor(currentUser),
           mode: retrievalMode,
           query: userMessage,
           kbIds: agentKbIds,

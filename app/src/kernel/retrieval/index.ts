@@ -268,8 +268,7 @@ export async function search(input: RetrievalSearchInput): Promise<RetrievalSear
     const recalled = await recallMemories({
       tenantId: input.access.tenantId,
       userId: input.access.userId,
-      orgId: input.access.orgIds[0] ?? null,
-      orgAllowed: input.access.orgIds.length > 0,
+      orgIds: input.access.orgIds,
       sessionId: input.sessionId ?? null,
       scenarioKey: input.scenarioKey ?? null,
       query,

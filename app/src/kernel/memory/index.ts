@@ -320,9 +320,8 @@ export async function createMemory(input: CreateMemoryInput): Promise<MemoryReco
 export interface RecallMemoriesInput {
   tenantId: string;
   userId?: string | null;
-  orgId?: string | null;
-  /** 调用方是否已确认可访问该组织；未确认时 org 作用域一律不召回 */
-  orgAllowed?: boolean;
+  /** 调用方可见的组织子树（含自身）；空数组表示无组织可见范围 */
+  orgIds?: string[];
   sessionId?: string | null;
   scenarioKey?: string | null;
   query?: string | null;
@@ -349,8 +348,8 @@ export async function recallMemories(input: RecallMemoriesInput): Promise<Memory
 
   const { rows } = await queryDb<MemoryRow>(
     `SELECT m.*,
-            CASE WHEN $7 <> ''
-                 THEN COALESCE(ts_rank_cd(to_tsvector('simple', m.search_text), plainto_tsquery('simple', $7)), 0)
+            CASE WHEN $6 <> ''
+                 THEN COALESCE(ts_rank_cd(to_tsvector('simple', m.search_text), plainto_tsquery('simple', $6)), 0)
                  ELSE 0 END AS rank
        FROM kernel_memories m
       WHERE m.tenant_id = $1
@@ -359,22 +358,21 @@ export async function recallMemories(input: RecallMemoriesInput): Promise<Memory
         AND (
           (m.scope = 'user' AND m.user_id = $2)
           OR (m.scope = 'session' AND $3::text IS NOT NULL AND m.scope_key = $3)
-          OR (m.scope = 'org' AND $4::text IS NOT NULL AND m.org_id = $4 AND $5::boolean)
-          OR (m.scope = 'scenario' AND $6::text IS NOT NULL AND m.scope_key = $6)
+          OR (m.scope = 'org' AND m.org_id = ANY($4::text[]))
+          OR (m.scope = 'scenario' AND $5::text IS NOT NULL AND m.scope_key = $5)
         )
         AND CASE m.sensitivity
               WHEN 'public' THEN 0 WHEN 'internal' THEN 1
               WHEN 'confidential' THEN 2 WHEN 'restricted' THEN 3 ELSE 1 END
-            <= $8::int
-        AND ($7 = '' OR to_tsvector('simple', m.search_text) @@ plainto_tsquery('simple', $7))
+            <= $7::int
+        AND ($6 = '' OR to_tsvector('simple', m.search_text) @@ plainto_tsquery('simple', $6))
       ORDER BY rank DESC, m.updated_at DESC
-      LIMIT $9`,
+      LIMIT $8`,
     [
       input.tenantId,
       input.userId ?? null,
       input.sessionId ?? null,
-      input.orgId ?? null,
-      Boolean(input.orgAllowed) && Boolean(input.orgId),
+      input.orgIds ?? [],
       input.scenarioKey ?? null,
       queryText,
       sensitivityRank(clearance),
@@ -434,7 +432,8 @@ export async function recallMemories(input: RecallMemoriesInput): Promise<Memory
 export interface ListMemoriesInput {
   tenantId: string;
   userId?: string | null;
-  orgId?: string | null;
+  /** 调用方可见的组织子树（含自身） */
+  orgIds?: string[];
   sessionId?: string | null;
   scenarioKey?: string | null;
   scope?: MemoryScope;
@@ -454,7 +453,7 @@ export async function listMemories(input: ListMemoriesInput): Promise<MemoryReco
         AND (
           (m.scope = 'user' AND m.user_id = $2)
           OR (m.scope = 'session' AND $3::text IS NOT NULL AND m.scope_key = $3)
-          OR (m.scope = 'org' AND $4::text IS NOT NULL AND m.org_id = $4)
+          OR (m.scope = 'org' AND m.org_id = ANY($4::text[]))
           OR (m.scope = 'scenario' AND $5::text IS NOT NULL AND m.scope_key = $5)
         )
         AND ($6::text IS NULL OR m.scope = $6)
@@ -465,7 +464,7 @@ export async function listMemories(input: ListMemoriesInput): Promise<MemoryReco
       input.tenantId,
       input.userId ?? null,
       input.sessionId ?? null,
-      input.orgId ?? null,
+      input.orgIds ?? [],
       input.scenarioKey ?? null,
       input.scope ?? null,
       input.kind ?? null,

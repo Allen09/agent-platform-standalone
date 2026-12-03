@@ -1,7 +1,7 @@
 import { getCurrentUser } from '@/lib/auth';
 import { apiError, apiSuccess } from '@/lib/db';
 import { toErrorResponse } from '@/kernel';
-import { accessFromActor } from '@/kernel/retrieval/access';
+import { resolveAccessFromActor } from '@/kernel/retrieval/access';
 import { search, toCitationSource, type RetrievalMode } from '@/kernel/retrieval';
 import type { Sensitivity } from '@/kernel/retrieval/access';
 
@@ -28,7 +28,7 @@ export async function POST(request: Request) {
   const query = typeof body.query === 'string' ? body.query.trim() : '';
   if (!query) return apiError('query 不能为空');
 
-  const access = accessFromActor(actor);
+  const access = await resolveAccessFromActor(actor);
   const filters =
     body.filters && typeof body.filters === 'object'
       ? (body.filters as Record<string, unknown>)

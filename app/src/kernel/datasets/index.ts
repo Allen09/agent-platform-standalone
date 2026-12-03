@@ -12,6 +12,7 @@ import type {
   Role,
 } from '../contracts';
 import { KernelError, isKernelError } from '../errors';
+import { orgSubtreeIds } from '@/lib/org-units';
 import { listMaskingRules, maskValue, type MaskType } from '../masking';
 import { newId, sha256, stableStringify } from '../util';
 import { appendQueryAudit, anchorQueryAudit } from './audit';
@@ -156,11 +157,18 @@ export function createDatasetApi(input: DatasetApiInput): DatasetApi {
     const needsOrg =
       definition.rowScope === 'org' ||
       definition.rowPolicies.some((policy) => policy.source === 'org_subtree');
+    // 数据可见范围只由「执行人主组织」决定：上级看下级，平级/上级不可见。
+    // 实例归属组织是数据属性，不能用来放大执行人的可见范围。
+    const orgUnits = needsOrg
+      ? input.actor.teamId
+        ? await orgSubtreeIds(input.actor.teamId)
+        : await input.getOrgUnits()
+      : [];
     return {
       tenantId: input.tenantId,
       actorId: input.actor.id,
       actorRole: input.actor.role,
-      orgUnits: needsOrg ? await input.getOrgUnits() : [],
+      orgUnits,
     };
   }
 

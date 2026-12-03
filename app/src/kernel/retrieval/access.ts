@@ -4,6 +4,7 @@
  *
  * 原则：未知/空值一律按无权限处理（fail-closed），不允许“默认可见”。
  */
+import { orgSubtreeIds } from '@/lib/org-units';
 
 export const SENSITIVITY_LEVELS = ['public', 'internal', 'confidential', 'restricted'] as const;
 export type Sensitivity = (typeof SENSITIVITY_LEVELS)[number];
@@ -53,4 +54,23 @@ export function accessFromActor(actor: {
     orgIds: teamId ? [teamId] : [],
     clearance: clearanceForRole(actor.role),
   };
+}
+
+/**
+ * 把用户主组织展开为组织子树（含自身）。
+ * 会话内检索、记忆 org 作用域、知识库 org ACL 都使用这份上下文。
+ */
+export async function resolveAccessFromActor(actor: {
+  id?: string | null;
+  role?: string | null;
+  tenant_id?: string | null;
+  tenantId?: string | null;
+  team_id?: string | null;
+  teamId?: string | null;
+}): Promise<RetrievalAccessContext> {
+  const base = accessFromActor(actor);
+  const root = base.orgIds[0];
+  if (!root) return base;
+  const units = await orgSubtreeIds(root);
+  return { ...base, orgIds: units.length > 0 ? units : base.orgIds };
 }
