@@ -28,6 +28,7 @@ import {
   ShieldOff,
   PlugZap,
   Inbox,
+  Network,
 } from 'lucide-react';
 import {
   Sidebar,
@@ -84,6 +85,7 @@ const navItems: Array<{ title: string; items: NavItem[] }> = [
       { label: '发布开关', href: '/kernel/release-control', icon: ShieldOff },
       { label: '解码自检', href: '/kernel/diagnostics', icon: Gauge },
       { label: '用户管理', href: '/users', icon: Users },
+      { label: '组织架构', href: '/org-units', icon: Network },
       { label: '团队管理', href: '/teams', icon: Building2 },
       { label: '审计日志', href: '/audit', icon: ScrollText },
       { label: '成本监控', href: '/monitor', icon: TrendingUp },

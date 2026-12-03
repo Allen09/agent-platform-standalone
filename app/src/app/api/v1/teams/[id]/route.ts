@@ -4,13 +4,18 @@ import { requireResourceWrite } from "@/lib/access";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiSuccess, apiError } from "@/lib/db";
 import { ensureTeamsSchema } from "@/lib/agents";
+import {
+  moveOrgUnit,
+  orgUnitHasChildren,
+  OrgUnitError,
+} from "@/lib/org-units";
 
 export const runtime = "nodejs";
 
 async function loadTeam(id: string) {
   const res = await queryDb(
     `SELECT t.id, t.name, t.description, t.config, t.coordinator_workflow_id,
-            t.owner_id, t.created_at, t.updated_at,
+            t.owner_id, t.parent_id, t.path, t.created_at, t.updated_at,
             (SELECT json_agg(json_build_object(
                 'agent_id', tm.agent_id, 'role', tm.role, 'added_at', tm.added_at,
                 'agent_name', a.name, 'agent_status', a.status, 'workflow_id', a.workflow_id))
@@ -59,6 +64,19 @@ export async function PUT(
   const exists = await queryDb("SELECT id FROM public.teams WHERE id = $1", [id]);
   if (exists.rows.length === 0) return apiError("团队不存在", 404, 404);
 
+  // 先处理父子关系：环检测失败时不写入任何字段
+  if (body.parent_id !== undefined) {
+    const parentId = body.parent_id ? String(body.parent_id) : null;
+    try {
+      await moveOrgUnit(id, parentId);
+    } catch (err) {
+      if (err instanceof OrgUnitError) {
+        return apiError(err.message, 400, 400);
+      }
+      throw err;
+    }
+  }
+
   const updates: string[] = [];
   const vals: unknown[] = [];
   let idx = 1;
@@ -92,11 +110,13 @@ export async function PUT(
     vals.push(wfId);
   }
 
-  if (updates.length === 0) return apiError("无可更新字段", 400, 400);
-  updates.push("updated_at = NOW()");
-  vals.push(id);
-
-  await queryDb(`UPDATE public.teams SET ${updates.join(", ")} WHERE id = $${idx}`, vals);
+  if (updates.length > 0) {
+    updates.push("updated_at = NOW()");
+    vals.push(id);
+    await queryDb(`UPDATE public.teams SET ${updates.join(", ")} WHERE id = $${idx}`, vals);
+  } else if (body.parent_id === undefined) {
+    return apiError("无可更新字段", 400, 400);
+  }
 
   await recordAudit({
     action: AUDIT.TEAM_UPDATE,
@@ -132,6 +152,9 @@ export async function DELETE(
 
   const exists = await queryDb("SELECT id FROM public.teams WHERE id = $1", [id]);
   if (exists.rows.length === 0) return apiError("团队不存在", 404, 404);
+  if (await orgUnitHasChildren(id)) {
+    return apiError("存在子组织，请先删除或移走子组织", 400, 400);
+  }
 
   // team_members ON DELETE CASCADE 自动清理；Agent 行保留
   await queryDb("DELETE FROM public.teams WHERE id = $1", [id]);
