@@ -1177,7 +1177,6 @@ export function createToolsApi(input: {
 
     // ---- 执行（超时 + 按错误类型重试 + 指数退避抖动） ----
     const exec = await executeWithRetry(descriptor, name, toolArgs);
-    let rawOutput: unknown;
     if (!exec.ok) {
       if (meter && callReservation) {
         await meter.commit(callReservation).catch((meterErr) => console.warn('[kernel/tools] meter commit failed:', meterErr));
@@ -1206,7 +1205,7 @@ export function createToolsApi(input: {
       });
       return finalizeFailure(exec.code, exec.message);
     }
-    rawOutput = exec.output;
+    const rawOutput: unknown = exec.output;
 
     // ---- 出参结构 ----
     let normalized: { value: unknown; json: string };

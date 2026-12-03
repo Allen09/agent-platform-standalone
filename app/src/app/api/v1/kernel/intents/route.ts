@@ -65,7 +65,7 @@ export async function POST(request: Request) {
     await ensureKernelBooted();
 
     let scenarioKey = body.scenario_key ? String(body.scenario_key).trim() : '';
-    let candidates = await resolveScenarioCandidates(message, tenantId);
+    const candidates = await resolveScenarioCandidates(message, tenantId);
     let selectionReason: string | null = null;
 
     if (!scenarioKey) {

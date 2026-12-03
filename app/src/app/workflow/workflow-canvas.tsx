@@ -14,6 +14,7 @@ import ReactFlow, {
   type NodeTypes,
   type NodeChange,
   type EdgeChange,
+  type ReactFlowInstance,
   BackgroundVariant,
   ReactFlowProvider,
   MarkerType,
@@ -187,7 +188,7 @@ const nodeTypes: NodeTypes = {
 
 function WorkflowCanvasInner() {
   const reactFlowWrapper = useRef<HTMLDivElement>(null);
-  const [reactFlowInstance, setReactFlowInstance] = useState<any>(null);
+  const [reactFlowInstance, setReactFlowInstance] = useState<ReactFlowInstance | null>(null);
   const {
     nodes: storeNodes,
     edges: storeEdges,
@@ -959,7 +960,7 @@ function WorkflowCanvasInner() {
                 )}
                 <div className="flex-1 overflow-y-auto">
                   {versions.length === 0 ? (
-                    <div className="p-4 text-center text-xs text-slate-500">暂无版本记录，点击"保存"创建第一个版本</div>
+                    <div className="p-4 text-center text-xs text-slate-500">暂无版本记录，点击&quot;保存&quot;创建第一个版本</div>
                   ) : (
                     <div className="divide-y divide-slate-800">
                       {versions.map((v) => {
@@ -1194,7 +1195,7 @@ function WorkflowCanvasInner() {
                   {(runDetail.status === 'waiting_human' || waitingHumanNodeId) && (() => {
                     const nodeId = waitingHumanNodeId || (runDetail as { waiting_node_id?: string }).waiting_node_id;
                     const humanNode = (runDetail.node_runs || []).find(
-                      (nr: any) => nr.node_id === nodeId && nr.status === 'waiting_human',
+                      (nr) => nr.node_id === nodeId && nr.status === 'waiting_human',
                     );
                     const input = (humanNode?.input || {}) as Record<string, unknown>;
                     const approvalMode = waitingHumanMode || (input.approval_mode as string) || 'approve_reject';

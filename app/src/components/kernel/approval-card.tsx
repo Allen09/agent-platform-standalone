@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
@@ -63,15 +63,14 @@ function isPrimitive(value: unknown): boolean {
 
 export function ApprovalCardView({ card, value, onChange, disabled }: ApprovalCardProps) {
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const fields = useMemo(() => {
-    const names = new Set<string>([
+  const fields = Array.from(
+    new Set<string>([
       ...Object.keys(card.original ?? {}),
       ...Object.keys(card.revised ?? {}),
       ...Object.keys(card.current ?? {}),
       ...Object.keys(value ?? {}),
-    ]);
-    return Array.from(names).sort();
-  }, [card, value]);
+    ]),
+  ).sort();
 
   const setField = (field: string, next: unknown) => {
     onChange({ ...value, [field]: next });

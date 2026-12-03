@@ -781,7 +781,7 @@ export async function processQualityExportJob(
       );
       if (statusRows[0]?.status !== 'running') return getQualityExportJob(job.tenant_id, jobId);
 
-      let source: ExportSource | null =
+      const source: ExportSource | null =
         cursor?.source && sources.includes(cursor.source) ? cursor.source : sources[0] ?? null;
       if (!source) break;
 

@@ -165,7 +165,7 @@ async function buildSyntheticHistory(runId: string): Promise<WorkflowRunEvent[]>
         });
         const input = (nr.input || {}) as Record<string, unknown>;
         // 从最新检查点提取当前变量（顶层非 . 非对象的键视为变量）
-        let currentVariables: Record<string, unknown> = {};
+        const currentVariables: Record<string, unknown> = {};
         const ckptRes = await queryDb(
           `SELECT state_json FROM workflow_checkpoints WHERE run_id = $1 AND node_id = $2 LIMIT 1`,
           [runId, nr.node_id],

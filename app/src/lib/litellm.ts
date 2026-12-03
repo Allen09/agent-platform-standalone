@@ -143,7 +143,11 @@ function getMasterKey(): string {
  * 把上游错误归一化为可读错误。
  * label 用于区分错误来源：模型服务调用传 "模型服务"（默认），直连厂商传 provider 名。
  */
-function normalizeError(status: number, body: any, label = "模型服务"): GatewayError {
+function normalizeError(
+  status: number,
+  body: { error?: { message?: unknown } | null; message?: unknown } | null | undefined,
+  label = "模型服务",
+): GatewayError {
   const msg = body?.error?.message || body?.message || "未知错误";
 
   if (status === 401 || status === 403) {
@@ -984,10 +988,12 @@ export async function chatCompletion(
       },
       structured_output: options.response_format ? "backend_enforced" : "not_requested",
     };
-  } catch (e: any) {
+  } catch (e: unknown) {
     clearTimeout(timer);
     const latency_ms = Date.now() - startTime;
-    if (e.name === "AbortError") {
+    const errName = (e as { name?: unknown } | null)?.name;
+    const errMessage = (e as { message?: unknown } | null)?.message;
+    if (errName === "AbortError") {
       logUsage(config, modelRef, options, {
         success: false,
         latencyMs: latency_ms,
@@ -1005,7 +1011,7 @@ export async function chatCompletion(
     }, false);
     return {
       success: false,
-      error: { code: 500, message: `网络错误：${e.message || String(e)}`, type: "network" },
+      error: { code: 500, message: `网络错误：${errMessage || String(e)}`, type: "network" },
     };
   }
 }
@@ -1112,9 +1118,11 @@ export async function chatCompletionStream(
       success: true,
       stream: wrapStreamWithUsage(res.body, config, modelRef, options, startTime),
     };
-  } catch (e: any) {
+  } catch (e: unknown) {
     clearTimeout(timer);
-    if (e.name === "AbortError") {
+    const errName = (e as { name?: unknown } | null)?.name;
+    const errMessage = (e as { message?: unknown } | null)?.message;
+    if (errName === "AbortError") {
       logUsage(config, modelRef, options, {
         success: false,
         latencyMs: Date.now() - startTime,
@@ -1132,7 +1140,7 @@ export async function chatCompletionStream(
     }, true);
     return {
       success: false,
-      error: { code: 500, message: `网络错误：${e.message || String(e)}`, type: "network" },
+      error: { code: 500, message: `网络错误：${errMessage || String(e)}`, type: "network" },
     };
   }
 }

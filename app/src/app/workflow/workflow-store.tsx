@@ -142,6 +142,8 @@ interface WorkflowState {
     final_output?: unknown;
     duration_ms?: number;
     error_message?: string;
+    finished_at?: string;
+    waiting_node_id?: string;
     node_runs?: { node_id: string; node_type: string; status: string; input?: unknown; output?: unknown; error?: string; duration_ms?: number }[];
   } | null;
   finalOutput: unknown | undefined;
@@ -667,7 +669,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
           }
           case 'loop': {
             const loopCount = node.data.loop_count || 3;
-            let iterOutput: unknown[] = [];
+            const iterOutput: unknown[] = [];
             for (let i = 0; i < loopCount; i++) {
               iterOutput.push({ iteration: i + 1, result: `迭代 ${i + 1} 完成` });
               // 设置迭代次数
@@ -1020,6 +1022,8 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     final_output?: unknown;
     duration_ms?: number;
     error_message?: string;
+    finished_at?: string;
+    waiting_node_id?: string;
     node_runs?: { node_id: string; node_type: string; status: string; input?: unknown; output?: unknown; error?: string; duration_ms?: number }[];
   } | null,
   finalOutput: undefined as unknown | undefined,
@@ -1150,7 +1154,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
                 final_output: evt.final_output,
                 duration_ms: evt.duration_ms,
                 finished_at: evt.finished_at,
-              } as any,
+              },
             });
             es.close();
             resolve();
@@ -1167,7 +1171,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
                 error_message: evt.error_message,
                 duration_ms: evt.duration_ms,
                 finished_at: evt.finished_at,
-              } as any,
+              },
             });
             es.close();
             resolve();
@@ -1188,7 +1192,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
                 ...get().runDetail,
                 status: 'waiting_human',
                 waiting_node_id: evt.node_id,
-              } as any,
+              },
             });
           });
 

@@ -118,7 +118,7 @@ async function main(): Promise<void> {
   check('场景已准入', Boolean(pack));
   if (!pack) throw new Error('场景未准入');
 
-  let versions = await kernel.listVersions(SCENARIO);
+  const versions = await kernel.listVersions(SCENARIO);
   const current = versions.find((v) => v.is_current);
   check('版本表登记了当前版本', Boolean(current), versions.map((v) => ({ v: v.version, s: v.status })));
   check('当前版本=内置版本 1.1.0', pack.manifest.version === '1.1.0', pack.manifest.version);
