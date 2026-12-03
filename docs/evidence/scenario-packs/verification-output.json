@@ -1,0 +1,179 @@
+﻿{
+  "admission": [
+    {
+      "scenario_key": "analytics.insight",
+      "version": "1.0.0",
+      "status": "active",
+      "shapes": [
+        {
+          "id": "insight",
+          "type": "B",
+          "handler": "on_question",
+          "on_success": "answered",
+          "description": "形态 B：数据集治理查数后按结果继续决策，预算/步数/工具次数由内核兜底"
+        }
+      ]
+    },
+    {
+      "scenario_key": "batch.sim",
+      "version": "1.0.0",
+      "status": "active",
+      "shapes": [
+        {
+          "id": "sim_sweep",
+          "type": "F",
+          "handler": "on_sim_sweep",
+          "on_success": "completed",
+          "description": "形态 F：条目级隔离执行，失败条目逐条开审批单"
+        }
+      ]
+    },
+    {
+      "scenario_key": "device.ops",
+      "version": "1.0.0",
+      "status": "active",
+      "shapes": [
+        {
+          "id": "device_reactor",
+          "type": "D",
+          "handler": "on_event_reactor",
+          "on_success": "resolved",
+          "description": "形态 D：消费 scn_device_ops_signals 中平台写入的模拟信号"
+        },
+        {
+          "id": "device_cleanup",
+          "type": "F",
+          "handler": "on_batch_cleanup",
+          "on_success": "resolved",
+          "description": "形态 F：批量清扫，允许部分成功"
+        }
+      ]
+    }
+  ],
+  "analytics": {
+    "status": "completed",
+    "answer": "按租户隔离后共 3 个区域，销售额合计 250000 分（east=150000，north=30000，west=70000）",
+    "row_count": 3,
+    "region_count": 3,
+    "total_cents": 250000,
+    "rows": [
+      {
+        "region": "east",
+        "total_cents": 150000,
+        "order_count": 2
+      },
+      {
+        "region": "north",
+        "total_cents": 30000,
+        "order_count": 1
+      },
+      {
+        "region": "west",
+        "total_cents": 70000,
+        "order_count": 1
+      }
+    ],
+    "scan_budget": {
+      "blocked": true,
+      "error_code": "DATASET_BUDGET_EXCEEDED",
+      "message": "扫描预算不足"
+    },
+    "audit": {
+      "sales_sql": "SELECT\n  region,\n  sum(amount_cents) AS total_cents,\n  count(*) AS order_count\nFROM public.scn_analytics_insight_orders\nWHERE\n  order_status = 'paid'\n  AND scn_analytics_insight_orders.tenant_id = $1\nGROUP BY\n  region\nORDER BY\n  region\nLIMIT 101",
+      "probe_denied": {
+        "error_code": "DATASET_BUDGET_EXCEEDED",
+        "phase": "denied"
+      }
+    }
+  },
+  "device": {
+    "event": {
+      "status": "waiting_approval",
+      "consumed": 1,
+      "awaiting_approval": 1,
+      "approval_ids": [
+        "kap_b3slf7SE53gJinepIQQinQ"
+      ]
+    },
+    "signals": {
+      "high": "awaiting_approval",
+      "low": "applied"
+    },
+    "approval": {
+      "id": "kap_b3slf7SE53gJinepIQQinQ",
+      "prompt": "设备 press-01 调整负载（不停机动作），请审批",
+      "status": "pending"
+    },
+    "auto_action": {
+      "action_name": "device.ops.collect_diagnostics",
+      "status": "applied"
+    },
+    "cleanup": {
+      "status": "waiting_approval",
+      "batch_id": "sfb_Un-socvPrUmqYHupXkcURg",
+      "succeeded": 1,
+      "failed": 1,
+      "todos": [
+        {
+          "item_key": "clean-bad-1",
+          "approval_id": "kap_pvsqc2qfDdzOwm3-qMKn9g"
+        }
+      ]
+    }
+  },
+  "batchSim": {
+    "status": "waiting_approval",
+    "batch_status": "partial",
+    "batch_id": "sfb__anloAC3nncVNjS6m5Ed6A",
+    "total_items": 500,
+    "succeeded": 495,
+    "failed": 5,
+    "failed_items": [
+      {
+        "item_key": "sim-99",
+        "error": "SIMULATED_FAULT:99"
+      },
+      {
+        "item_key": "sim-199",
+        "error": "SIMULATED_FAULT:199"
+      },
+      {
+        "item_key": "sim-299",
+        "error": "SIMULATED_FAULT:299"
+      },
+      {
+        "item_key": "sim-399",
+        "error": "SIMULATED_FAULT:399"
+      },
+      {
+        "item_key": "sim-499",
+        "error": "SIMULATED_FAULT:499"
+      }
+    ],
+    "todos": [
+      {
+        "item_key": "sim-99",
+        "approval_id": "kap_PycYO1_yrEE-45gHEPUt9Q"
+      },
+      {
+        "item_key": "sim-199",
+        "approval_id": "kap_B8fV_qA7G5CrH2-QbOAiVQ"
+      },
+      {
+        "item_key": "sim-299",
+        "approval_id": "kap_XnpecEgauDYRo9IkAPoAww"
+      },
+      {
+        "item_key": "sim-399",
+        "approval_id": "kap_NXBNCsJ44s9udEh8-tmIpg"
+      },
+      {
+        "item_key": "sim-499",
+        "approval_id": "kap_JLbDu8i6MBBRQLSxFVRzoA"
+      }
+    ],
+    "pending_approvals": 5,
+    "todo_rows": 5
+  },
+  "runId": "b0a2e1a7-183f-441f-b1c5-1d45581971ac"
+}

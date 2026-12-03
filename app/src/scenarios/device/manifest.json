@@ -1,0 +1,86 @@
+{
+  "key": "device.ops",
+  "version": "1.0.0",
+  "kernel_api": ">=1.0.0 <2.0.0",
+  "primary_shape": "D",
+  "entry": "on_event_reactor",
+  "flows": [
+    {
+      "key": "default",
+      "default": true,
+      "steps": [{ "step": "device_reactor" }],
+      "description": "平台内模拟设备信号驱动：低风险自动执行，不停机调整负载走审批"
+    },
+    {
+      "key": "cleanup",
+      "when": { "field": "mode", "equals": "batch_sweep" },
+      "steps": [{ "step": "device_cleanup" }],
+      "description": "批量清扫陈旧信号，失败条目转人工待办"
+    }
+  ],
+  "shapes": [
+    {
+      "id": "device_reactor",
+      "type": "D",
+      "handler": "on_event_reactor",
+      "on_success": "resolved",
+      "description": "形态 D：消费 scn_device_ops_signals 中平台写入的模拟信号"
+    },
+    {
+      "id": "device_cleanup",
+      "type": "F",
+      "handler": "on_batch_cleanup",
+      "on_success": "resolved",
+      "description": "形态 F：批量清扫，允许部分成功"
+    }
+  ],
+  "capabilities": [
+    "instances",
+    "identity",
+    "authz",
+    "audit",
+    "jobs",
+    "trace",
+    "quota",
+    "approval"
+  ],
+  "permissions": {
+    "resource_types": ["device_signal"],
+    "actions": [
+      { "name": "device.ops.read", "mode": "read" },
+      { "name": "device.ops.apply", "mode": "write" },
+      { "name": "device.ops.cleanup", "mode": "write" }
+    ],
+    "org_scope": false
+  },
+  "policies": [
+    {
+      "key": "device.ops.gate",
+      "version": 1,
+      "rules": [
+        {
+          "field": "actor_role",
+          "op": "neq",
+          "value": "viewer",
+          "message": "只读角色不能执行设备运维"
+        }
+      ],
+      "default": "reject",
+      "safety_level": "high",
+      "approver_role": "admin"
+    }
+  ],
+  "gate": { "policy": "device.ops.gate", "version": 1, "on_reject": "rejected" },
+  "quotas": [{ "metric": "runs", "scope": "user", "window": "day", "limit": 200, "action": "reject" }],
+  "audit_events": [
+    { "category": "created", "action": "device.ops.signal_created" },
+    { "category": "state_changed", "action": "device.ops.signal_state_changed" },
+    { "category": "denied", "action": "device.ops.denied" },
+    { "category": "decision", "action": "device.ops.decision" },
+    { "category": "error", "action": "device.ops.failed" }
+  ],
+  "states": ["open", "awaiting_approval", "resolved", "rejected"],
+  "initial_state": "open",
+  "terminal_states": ["resolved", "rejected"],
+  "tables": ["scn_device_ops_signals", "scn_device_ops_actions"]
+}

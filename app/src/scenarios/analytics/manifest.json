@@ -1,0 +1,112 @@
+{
+  "key": "analytics.insight",
+  "version": "1.0.0",
+  "kernel_api": ">=1.0.0 <2.0.0",
+  "primary_shape": "B",
+  "entry": "on_question",
+  "flows": [
+    {
+      "key": "default",
+      "default": true,
+      "steps": [{ "step": "insight" }],
+      "description": "经营分析问答：有界循环查数 → 扫描预算探针 → 汇总作答"
+    }
+  ],
+  "shapes": [
+    {
+      "id": "insight",
+      "type": "B",
+      "handler": "on_question",
+      "on_success": "answered",
+      "description": "形态 B：数据集治理查数后按结果继续决策，预算/步数/工具次数由内核兜底"
+    }
+  ],
+  "capabilities": [
+    "instances",
+    "identity",
+    "authz",
+    "audit",
+    "policy",
+    "quota",
+    "cache",
+    "trace",
+    "jobs",
+    "tools",
+    "datasets"
+  ],
+  "permissions": {
+    "resource_types": ["analytics_dataset"],
+    "actions": [{ "name": "analytics.read", "mode": "read" }],
+    "org_scope": false
+  },
+  "tools": [
+    {
+      "name": "analytics.sales_query",
+      "action": "analytics.read",
+      "mode": "read",
+      "side_effect": "read",
+      "risk_level": "low",
+      "cost": 1,
+      "timeout_ms": 8000,
+      "max_result_bytes": 32768,
+      "description": "通过数据集治理查询经营销售事实（内核自动注入租户行过滤）",
+      "input_schema": {
+        "type": "object",
+        "properties": { "question": { "type": "string" } }
+      }
+    },
+    {
+      "name": "analytics.scan_probe",
+      "action": "analytics.read",
+      "mode": "read",
+      "side_effect": "read",
+      "risk_level": "low",
+      "cost": 1,
+      "timeout_ms": 8000,
+      "max_result_bytes": 8192,
+      "description": "扫描预算探针：宽表查询应被内核扫描预算拦截",
+      "input_schema": {
+        "type": "object",
+        "properties": { "note": { "type": "string" } }
+      }
+    }
+  ],
+  "datasets": [
+    { "key": "analytics.sales", "version": 1 },
+    { "key": "analytics.scan_probe", "version": 1, "max_scan_bytes": 64 }
+  ],
+  "policies": [
+    {
+      "key": "analytics.gate",
+      "version": 1,
+      "rules": [
+        {
+          "field": "actor_role",
+          "op": "neq",
+          "value": "viewer",
+          "message": "只读角色不能发起经营分析"
+        }
+      ],
+      "default": "reject",
+      "safety_level": "medium",
+      "approver_role": "admin"
+    }
+  ],
+  "gate": { "policy": "analytics.gate", "version": 1, "on_reject": "rejected" },
+  "quotas": [],
+  "audit_events": [
+    { "category": "created", "action": "analytics.query.created" },
+    { "category": "state_changed", "action": "analytics.query.state_changed" },
+    { "category": "denied", "action": "analytics.query.denied" },
+    { "category": "decision", "action": "analytics.query.decision" },
+    { "category": "error", "action": "analytics.query.failed" }
+  ],
+  "states": ["draft", "answered", "rejected"],
+  "initial_state": "draft",
+  "terminal_states": ["answered", "rejected"],
+  "tables": [
+    "scn_analytics_insight_orders",
+    "scn_analytics_insight_probe",
+    "scn_analytics_insight_queries"
+  ]
+}

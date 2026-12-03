@@ -1,0 +1,72 @@
+{
+  "key": "batch.sim",
+  "version": "1.0.0",
+  "kernel_api": ">=1.0.0 <2.0.0",
+  "primary_shape": "F",
+  "entry": "on_sim_sweep",
+  "flows": [
+    {
+      "key": "default",
+      "default": true,
+      "steps": [{ "step": "sim_sweep" }],
+      "description": "500 条批量仿真：允许部分成功，失败条目转人工待办"
+    }
+  ],
+  "shapes": [
+    {
+      "id": "sim_sweep",
+      "type": "F",
+      "handler": "on_sim_sweep",
+      "on_success": "completed",
+      "description": "形态 F：条目级隔离执行，失败条目逐条开审批单"
+    }
+  ],
+  "capabilities": [
+    "instances",
+    "identity",
+    "authz",
+    "audit",
+    "jobs",
+    "quota",
+    "trace",
+    "approval"
+  ],
+  "permissions": {
+    "resource_types": ["sim_batch"],
+    "actions": [
+      { "name": "batch.sim.read", "mode": "read" },
+      { "name": "batch.sim.run", "mode": "write" }
+    ],
+    "org_scope": false
+  },
+  "policies": [
+    {
+      "key": "batch.sim.gate",
+      "version": 1,
+      "rules": [
+        {
+          "field": "actor_role",
+          "op": "neq",
+          "value": "viewer",
+          "message": "只读角色不能运行批量仿真"
+        }
+      ],
+      "default": "reject",
+      "safety_level": "medium",
+      "approver_role": "admin"
+    }
+  ],
+  "gate": { "policy": "batch.sim.gate", "version": 1, "on_reject": "rejected" },
+  "quotas": [{ "metric": "runs", "scope": "user", "window": "day", "limit": 100, "action": "reject" }],
+  "audit_events": [
+    { "category": "created", "action": "batch.sim.job_created" },
+    { "category": "state_changed", "action": "batch.sim.job_state_changed" },
+    { "category": "denied", "action": "batch.sim.denied" },
+    { "category": "decision", "action": "batch.sim.decision" },
+    { "category": "error", "action": "batch.sim.failed" }
+  ],
+  "states": ["ready", "partial", "completed", "failed", "rejected"],
+  "initial_state": "ready",
+  "terminal_states": ["completed", "failed", "rejected"],
+  "tables": ["scn_batch_sim_jobs", "scn_batch_sim_todos"]
+}
