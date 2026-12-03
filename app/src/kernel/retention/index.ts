@@ -1,7 +1,7 @@
 import { queryDb } from '@/lib/db';
 import { createAuditApi } from '../audit';
 import { KernelError } from '../errors';
-import { newId } from '../util';
+import { newId, sha256 } from '../util';
 import { activeResourceHoldIds, tenantHoldActive } from '../legal-hold';
 
 /**
@@ -250,6 +250,8 @@ export interface ResourceRunResult {
   /** 本次未处理完的剩余行数（分批执行时 >0） */
   remaining: number;
   skipped_reason?: string;
+  /** 该资源执行失败时的错误摘要（失败隔离，不阻断其它资源） */
+  error?: string;
 }
 
 export interface RetentionRunResult {
@@ -258,6 +260,9 @@ export interface RetentionRunResult {
   batch_size: number;
   started_at: string;
   finished_at: string;
+  /** success=全部资源执行成功；partial=部分资源失败；failed=全部资源失败 */
+  status: 'success' | 'partial' | 'failed';
+  failed_resources: RetentionResource[];
   resources: ResourceRunResult[];
 }
 
@@ -308,25 +313,37 @@ async function archiveAndDelete(input: {
   );
 
   let archived = 0;
+  let alreadyArchived = 0;
+  let deletableIds: string[] = rows.map((row) => row.id);
   if (action === 'archive') {
     for (const row of rows) {
+      // 归档 id 由 (租户, 资源, 源 id) 决定：同一行重试/并发时只会有一条归档副本。
+      const archiveId = `kra_${sha256(`${tenantId}|${resourceType}|${row.id}`).slice(0, 22)}`;
       const inserted = await queryDb(
         `INSERT INTO kernel_retention_archive
            (id, tenant_id, resource_type, source_id, payload)
          VALUES ($1,$2,$3,$4,$5::jsonb)
          ON CONFLICT (id) DO NOTHING`,
-        [newId('kra'), tenantId, resourceType, row.id, JSON.stringify(row.payload)],
+        [archiveId, tenantId, resourceType, row.id, JSON.stringify(row.payload)],
       );
       archived += inserted.rowCount;
     }
+    // 只删除归档区已确认存在的行：归档写入失败/未落盘的部分留在原表，下一轮重试。
+    // 这样即使进程在「写归档」和「删原表」之间中断，也不会丢数据。
+    const confirmed = await queryDb<{ source_id: string }>(
+      `SELECT source_id FROM kernel_retention_archive
+       WHERE tenant_id = $1 AND resource_type = $2 AND source_id = ANY($3::text[])`,
+      [tenantId, resourceType, rows.map((row) => row.id)],
+    );
+    deletableIds = confirmed.rows.map((row) => row.source_id);
+    alreadyArchived = rows.length - archived;
   }
 
   let deleted = 0;
-  if (rows.length > 0) {
-    const ids = rows.map((row) => row.id);
+  if (deletableIds.length > 0) {
     const removed = await queryDb(
       `DELETE FROM ${spec.table} WHERE tenant_id = $1 AND id = ANY($2::text[])`,
-      [tenantId, ids],
+      [tenantId, deletableIds],
     );
     deleted = removed.rowCount;
   }
@@ -345,6 +362,7 @@ async function archiveAndDelete(input: {
     cutoff,
     scanned: rows.length,
     archived,
+    ...(action === 'archive' ? { already_archived: alreadyArchived } : {}),
     deleted,
     held: Number(heldRow.rows[0]?.n ?? 0),
     remaining,
@@ -477,6 +495,8 @@ export async function runRetention(input: {
   batchSize?: number;
   /** 运维补跑：显式指定截止时间（必须 <= 当前时间 + 1 天），用于历史数据回填 */
   cutoffOverride?: string | null;
+  /** 触发来源：手工接口 / 定时调度（写入审计，便于区分自动归档与补跑） */
+  source?: 'manual' | 'schedule';
 }): Promise<RetentionRunResult> {
   const batchSize = Math.max(1, Math.min(input.batchSize ?? 200, 2000));
   let overrideCutoff: string | null = null;
@@ -497,11 +517,12 @@ export async function runRetention(input: {
   const tenantHeld = await tenantHoldActive(input.tenantId);
 
   for (const policy of policies) {
+    const effectiveAction = policy.resource_type === 'audit' ? 'archive_only' : policy.action;
     // 法律保留优先于 enabled 判断：被 hold 的租户/资源一律冻结
     if (tenantHeld) {
       results.push({
         resource_type: policy.resource_type,
-        action: policy.resource_type === 'audit' ? 'archive_only' : policy.action,
+        action: effectiveAction,
         cutoff: '',
         scanned: 0,
         archived: 0,
@@ -515,7 +536,7 @@ export async function runRetention(input: {
     if (!policy.enabled) {
       results.push({
         resource_type: policy.resource_type,
-        action: policy.action,
+        action: effectiveAction,
         cutoff: '',
         scanned: 0,
         archived: 0,
@@ -525,83 +546,117 @@ export async function runRetention(input: {
       });
       continue;
     }
-    const heldIds = await activeResourceHoldIds(input.tenantId, policy.resource_type);
-    const cutoff =
-      overrideCutoff ??
-      new Date(Date.now() - policy.retain_days * 24 * 3600 * 1000).toISOString();
 
-    if (input.dryRun) {
-      if (policy.resource_type === 'audit') {
-        const remaining = await countRemaining(
-          'kernel_audit_events',
-          input.tenantId,
-          'TRUE',
-          'created_at',
-          cutoff,
-          heldIds,
-        );
-        results.push({
-          resource_type: 'audit',
-          action: 'archive_only',
-          cutoff,
-          scanned: 0,
-          archived: 0,
-          deleted: 0,
-          held: heldIds.length,
-          remaining,
-          skipped_reason: 'dry_run',
-        });
-      } else {
-        const spec = SOURCE_SPECS[policy.resource_type];
-        const remaining = await countRemaining(
-          spec.table,
-          input.tenantId,
-          spec.terminalWhere,
-          spec.ageColumn,
-          cutoff,
-          heldIds,
-        );
-        results.push({
-          resource_type: policy.resource_type,
-          action: policy.action,
-          cutoff,
-          scanned: 0,
-          archived: 0,
-          deleted: 0,
-          held: heldIds.length,
-          remaining,
-          skipped_reason: 'dry_run',
-        });
+    // 逐资源隔离：某个资源失败（表缺失/锁冲突/数据异常）只标记该项失败，
+    // 其余资源继续执行，并且仍然写审计，下一轮调度会继续重试失败资源。
+    try {
+      const heldIds = await activeResourceHoldIds(input.tenantId, policy.resource_type);
+      const cutoff =
+        overrideCutoff ??
+        new Date(Date.now() - policy.retain_days * 24 * 3600 * 1000).toISOString();
+
+      if (input.dryRun) {
+        if (policy.resource_type === 'audit') {
+          const remaining = await countRemaining(
+            'kernel_audit_events',
+            input.tenantId,
+            'TRUE',
+            'created_at',
+            cutoff,
+            heldIds,
+          );
+          results.push({
+            resource_type: 'audit',
+            action: 'archive_only',
+            cutoff,
+            scanned: 0,
+            archived: 0,
+            deleted: 0,
+            held: heldIds.length,
+            remaining,
+            skipped_reason: 'dry_run',
+          });
+        } else {
+          const spec = SOURCE_SPECS[policy.resource_type];
+          const remaining = await countRemaining(
+            spec.table,
+            input.tenantId,
+            spec.terminalWhere,
+            spec.ageColumn,
+            cutoff,
+            heldIds,
+          );
+          results.push({
+            resource_type: policy.resource_type,
+            action: policy.action,
+            cutoff,
+            scanned: 0,
+            archived: 0,
+            deleted: 0,
+            held: heldIds.length,
+            remaining,
+            skipped_reason: 'dry_run',
+          });
+        }
+        continue;
       }
-      continue;
-    }
 
-    if (policy.resource_type === 'audit') {
-      results.push(
-        await archiveAudit({ tenantId: input.tenantId, cutoff, batchSize, heldIds }),
+      if (policy.resource_type === 'audit') {
+        results.push(
+          await archiveAudit({ tenantId: input.tenantId, cutoff, batchSize, heldIds }),
+        );
+      } else {
+        results.push(
+          await archiveAndDelete({
+            spec: SOURCE_SPECS[policy.resource_type],
+            resourceType: policy.resource_type,
+            tenantId: input.tenantId,
+            cutoff,
+            action: policy.action,
+            batchSize,
+            heldIds,
+          }),
+        );
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(
+        `[retention] ${input.tenantId}/${policy.resource_type} 执行失败：`,
+        message,
       );
-    } else {
-      results.push(
-        await archiveAndDelete({
-          spec: SOURCE_SPECS[policy.resource_type],
-          resourceType: policy.resource_type,
-          tenantId: input.tenantId,
-          cutoff,
-          action: policy.action,
-          batchSize,
-          heldIds,
-        }),
-      );
+      results.push({
+        resource_type: policy.resource_type,
+        action: effectiveAction,
+        cutoff: '',
+        scanned: 0,
+        archived: 0,
+        deleted: 0,
+        held: 0,
+        remaining: 0,
+        skipped_reason: 'failed',
+        error: message.slice(0, 500),
+      });
     }
   }
 
   const finishedAt = new Date().toISOString();
+  const failedResources = results
+    .filter((item) => item.skipped_reason === 'failed')
+    .map((item) => item.resource_type);
+  const status: RetentionRunResult['status'] =
+    failedResources.length === 0
+      ? 'success'
+      : failedResources.length === results.length
+        ? 'failed'
+        : 'partial';
   const result: RetentionRunResult = {
     tenant_id: input.tenantId,
     dry_run: Boolean(input.dryRun),
     batch_size: batchSize,
     started_at: startedAt,
     finished_at: finishedAt,
+    status,
+    failed_resources: failedResources,
     resources: results,
   };
 
@@ -612,10 +667,13 @@ export async function runRetention(input: {
     resourceType: 'kernel_retention_run',
     resourceId: input.tenantId,
     payload: {
+      source: input.source ?? 'manual',
+      status,
       dry_run: result.dry_run,
       batch_size: batchSize,
       cutoff_override: overrideCutoff,
       legal_hold: tenantHeld,
+      failed_resources: failedResources,
       resources: results.map((item) => ({
         resource_type: item.resource_type,
         action: item.action,
@@ -626,6 +684,7 @@ export async function runRetention(input: {
         held: item.held ?? 0,
         remaining: item.remaining,
         skipped_reason: item.skipped_reason ?? null,
+        error: item.error ?? null,
       })),
       audit_chain_preserved: true,
     },

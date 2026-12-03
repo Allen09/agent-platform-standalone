@@ -34,6 +34,7 @@ export async function POST(request: Request) {
       batchSize: body.batch_size === undefined ? undefined : Number(body.batch_size),
       cutoffOverride:
         typeof body.cutoff === 'string' && body.cutoff.trim() ? body.cutoff.trim() : null,
+      source: 'manual',
     });
     return apiSuccess(result);
   } catch (err) {
