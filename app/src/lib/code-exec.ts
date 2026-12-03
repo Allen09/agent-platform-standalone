@@ -27,7 +27,7 @@
 // 用非 node: 前缀写法：edge bundle 编译 instrumentation → scheduler → engine 依赖链时，
 // node: 前缀会报 UnhandledSchemeError；对应模块已加入 next.config 的 resolve.fallback。
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
-import { existsSync, mkdirSync, rmdirSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, rmdirSync } from 'fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
@@ -44,6 +44,7 @@ export type CodeExecErrorCode =
   | 'CODE_OUTPUT_TOO_LARGE'
   | 'CODE_INVALID_OUTPUT'
   | 'CODE_EXEC_FAILED'
+  | 'CODE_RESOURCE_LIMIT_EXCEEDED'
   | 'PYTHON_UNAVAILABLE'
   | 'JS_UNAVAILABLE';
 
@@ -96,9 +97,51 @@ export interface SandboxCapabilities {
   unshareAvailable: boolean;
   ulimitAvailable: boolean;
   cgroupUsable: boolean;
+  /** 实际生效的资源限制方式：cgroup（内核强制）或 logical（现有逻辑限制降级） */
+  resourceLimitMode: 'cgroup' | 'logical';
+  /** 执行是否已从主进程拆到独立 worker 进程 */
+  workerIsolated: boolean;
+  workerDetail: string;
   /** 未生效或运行期降级的原因；空数组表示声明能力全部生效 */
   degraded: string[];
 }
+
+/** 沙箱 worker 的运行元信息（随结果返回，不改变调用方入参契约） */
+export interface SandboxWorkerInfo {
+  /** worker 进程 pid；回退主进程执行时为 null */
+  pid: number | null;
+  /** 是否在独立 worker 进程中执行 */
+  isolated: boolean;
+  /** worker 是否异常退出（崩溃） */
+  crashed?: boolean;
+  /** worker 是否已被回收（没有残留进程） */
+  reaped?: boolean;
+  /** 回退主进程执行的原因 */
+  fallbackReason?: string;
+  /** 本次执行实际生效的资源限制方式 */
+  resourceLimitMode?: 'cgroup' | 'logical';
+}
+
+/** 资源超限分类（内存 OOM / 进程数触顶 / CPU 配额耗尽） */
+export interface SandboxResourceLimit {
+  resource: 'memory' | 'pids' | 'cpu';
+  detail: string;
+}
+
+/** 沙箱审计事件：由内核 sandbox 适配层写入审计账本 */
+export type SandboxAuditAction =
+  | 'sandbox.resource_limit_exceeded'
+  | 'sandbox.worker_crashed'
+  | 'sandbox.worker_timeout'
+  | 'sandbox.worker_unavailable'
+  | 'sandbox.cgroup_unavailable';
+
+export interface SandboxAuditEvent {
+  action: SandboxAuditAction;
+  detail: Record<string, unknown>;
+}
+
+export type SandboxAuditHook = (event: SandboxAuditEvent) => void | Promise<void>;
 
 export interface CodeExecSuccess {
   ok: true;
@@ -107,6 +150,7 @@ export interface CodeExecSuccess {
   stderr: string;
   durationMs: number;
   capabilities: SandboxCapabilities;
+  worker?: SandboxWorkerInfo;
 }
 
 export interface CodeExecFailure {
@@ -118,6 +162,9 @@ export interface CodeExecFailure {
   durationMs: number;
   capabilities: SandboxCapabilities;
   rule?: string;
+  /** 资源超限时给出分类（memory / pids / cpu） */
+  resourceLimit?: SandboxResourceLimit;
+  worker?: SandboxWorkerInfo;
 }
 
 export type CodeExecResult = CodeExecSuccess | CodeExecFailure;
@@ -617,6 +664,17 @@ async function probeCapabilities(): Promise<SandboxCapabilities> {
         ? 'Windows：未接入 Job Object，本环境无法强制内存上限'
         : 'ulimit / cgroup 均不可用，本环境无法强制内存上限';
 
+  const resourceLimitMode: 'cgroup' | 'logical' = cgroup.usable ? 'cgroup' : 'logical';
+  if (resourceLimitMode === 'logical') {
+    const reason = cgroup.detail || (platform === 'win32' ? 'Windows：无 cgroup v2' : 'cgroup v2 不可用');
+    // 明确告警：cgroup 不可用时 CPU / 内存 / 进程数不会被内核强制，只保留现有逻辑限制
+    console.warn(
+      `[sandbox] ${reason}；已降级为现有逻辑限制（超时杀进程 / 输出上限 / 静态检查 / ulimit best-effort）。` +
+        'CPU、内存、进程数不会被内核强制。',
+    );
+    degraded.push('资源限制降级：cgroup v2 不可用，CPU/内存/进程数仅由现有逻辑限制兜底');
+  }
+
   return {
     platform,
     level,
@@ -655,8 +713,22 @@ async function probeCapabilities(): Promise<SandboxCapabilities> {
     unshareAvailable,
     ulimitAvailable,
     cgroupUsable: cgroup.usable,
+    resourceLimitMode,
+    workerIsolated: true,
+    workerDetail: '沙箱执行在独立 worker 进程中完成；主进程只做校验、编排与看门狗回收',
     degraded,
   };
+}
+
+/** 测试用：清空能力探测缓存（修改环境后避免命中旧结果） */
+export function resetSandboxCapabilitiesForTest(): void {
+  capabilitiesPromise = null;
+  cgroupUnavailableNotified = false;
+}
+
+/** 资源限制方式（纯函数，便于单测降级路径） */
+export function resolveResourceLimitMode(input: { cgroupUsable: boolean }): 'cgroup' | 'logical' {
+  return input.cgroupUsable ? 'cgroup' : 'logical';
 }
 
 export async function getSandboxCapabilities(): Promise<SandboxCapabilities> {
@@ -726,17 +798,12 @@ function serializeForChild(value: unknown): string {
   return json ?? 'null';
 }
 
-function killTree(child: ChildProcess): void {
-  const pid = child.pid;
+/** 按 pid 杀掉整棵进程树（worker 与脚本子进程都可能自成进程组） */
+function killPid(pid: number | null | undefined): void {
   if (!pid) return;
   if (process.platform === 'win32') {
     try {
       spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    } catch {
-      // ignore
-    }
-    try {
-      child.kill('SIGKILL');
     } catch {
       // ignore
     }
@@ -746,10 +813,21 @@ function killTree(child: ChildProcess): void {
     process.kill(-pid, 'SIGKILL');
   } catch {
     try {
-      child.kill('SIGKILL');
+      process.kill(pid, 'SIGKILL');
     } catch {
       // ignore
     }
+  }
+}
+
+function killTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (!pid) return;
+  killPid(pid);
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // ignore
   }
 }
 
@@ -762,6 +840,20 @@ interface RunOutcome {
   outputExceeded: boolean;
   spawnError?: Error;
   durationMs: number;
+  /** cgroup 计数（判定内存 OOM / 进程数触顶 / CPU 节流） */
+  cgroup?: {
+    attached: boolean;
+    detail: string;
+    oomKill: number;
+    pidsMaxHit: number;
+    cpuThrottled: number;
+  };
+  /** worker 运行元信息 */
+  worker?: SandboxWorkerInfo;
+  /** 主进程看门狗把 worker 整体杀掉（worker 自身卡死） */
+  workerHardTimeout?: boolean;
+  /** worker 进程根本没能启动（可安全回退主进程执行） */
+  workerSpawnFailed?: boolean;
 }
 
 export interface SandboxCommandPlan {
@@ -947,9 +1039,14 @@ function cgroupRoot(): string {
 }
 
 /** 为一次执行创建 cgroup 子组并挂入进程；任何一步失败都返回 ok=false 并清理 */
-export async function attachCgroup(pid: number, limits: CodeExecLimits): Promise<CgroupAttachResult> {
+export async function attachCgroup(
+  pid: number,
+  limits: CodeExecLimits,
+  dirOverride?: string,
+): Promise<CgroupAttachResult> {
   if (process.platform === 'win32') return { ok: false, dir: '', detail: 'Windows：无 cgroup v2' };
-  const dir = `${cgroupRoot()}/agent-code-exec/${process.pid}-${Date.now().toString(36)}`;
+  const dir =
+    dirOverride || `${cgroupRoot()}/agent-code-exec/${process.pid}-${Date.now().toString(36)}`;
   try {
     await mkdir(dir, { recursive: true });
     await writeFile(`${dir}/memory.max`, String(limits.memoryLimitMb * 1024 * 1024));
@@ -965,6 +1062,67 @@ export async function attachCgroup(pid: number, limits: CodeExecLimits): Promise
       detail: `cgroup v2 挂载失败：${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+/** 读取 cgroup 计数器：用于判定是内存 OOM / 进程数触顶 / CPU 配额耗尽 */
+export function readCgroupAccounting(dir: string): {
+  oomKill: number;
+  pidsMaxHit: number;
+  cpuThrottled: number;
+} {
+  const readKv = (file: string): Record<string, number> => {
+    const out: Record<string, number> = {};
+    try {
+      const text = readFileSync(file, 'utf8');
+      for (const line of text.split('\n')) {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length === 2) out[parts[0]] = Number(parts[1]) || 0;
+      }
+    } catch {
+      // 文件不存在或权限不足：按未触发处理
+    }
+    return out;
+  };
+  if (!dir) return { oomKill: 0, pidsMaxHit: 0, cpuThrottled: 0 };
+  const memory = readKv(`${dir}/memory.events`);
+  const pids = readKv(`${dir}/pids.events`);
+  const cpu = readKv(`${dir}/cpu.stat`);
+  return {
+    oomKill: memory.oom_kill || 0,
+    pidsMaxHit: pids.max || 0,
+    cpuThrottled: cpu.nr_throttled || 0,
+  };
+}
+
+/** 资源超限分类（纯函数，便于用注入的计数单测） */
+export function classifyResourceLimit(input: {
+  timedOut?: boolean;
+  cgroup?: { attached?: boolean; oomKill?: number; pidsMaxHit?: number; cpuThrottled?: number };
+}): { exceeded: boolean; resource?: 'memory' | 'pids' | 'cpu'; detail?: string } {
+  const cg = input.cgroup;
+  if (!cg || !cg.attached) return { exceeded: false };
+  if ((cg.oomKill ?? 0) > 0) {
+    return {
+      exceeded: true,
+      resource: 'memory',
+      detail: `cgroup memory.max 触发 OOM，已杀掉进程（oom_kill=${cg.oomKill}）`,
+    };
+  }
+  if ((cg.pidsMaxHit ?? 0) > 0) {
+    return {
+      exceeded: true,
+      resource: 'pids',
+      detail: `cgroup pids.max 触顶，已拒绝/杀掉进程（pids.events.max=${cg.pidsMaxHit}）`,
+    };
+  }
+  if (input.timedOut && (cg.cpuThrottled ?? 0) > 0) {
+    return {
+      exceeded: true,
+      resource: 'cpu',
+      detail: `cgroup cpu.max 配额耗尽并被节流（nr_throttled=${cg.cpuThrottled}），超时后已杀进程`,
+    };
+  }
+  return { exceeded: false };
 }
 
 export async function cleanupCgroup(dir: string): Promise<void> {
@@ -1058,6 +1216,439 @@ async function runChild(
   });
 }
 
+// ========== 独立 worker：把实际执行从主进程拆出去 ==========
+
+/**
+ * worker 启动失败时的看门狗宽限（毫秒）。worker 自己会在 timeoutMs 到达时杀掉脚本子进程；
+ * 这里只兜底 worker 自身卡死/崩溃，超时后主进程直接杀 worker 并回收，绝不让主进程跟着挂。
+ */
+const WORKER_GRACE_MS = Math.min(
+  60_000,
+  Math.max(1_000, Number(process.env.CODE_EXEC_WORKER_GRACE_MS) > 0 ? Number(process.env.CODE_EXEC_WORKER_GRACE_MS) : 5_000),
+);
+
+/**
+ * worker 进程的引导脚本（纯 JS 字符串，避免额外构建产物/TS 装载器依赖）。
+ *
+ * 职责：
+ * - 接收主进程通过 IPC 下发的执行计划（命令、参数、cwd、env、stdin、超时、输出上限、cgroup 参数）；
+ * - 创建 cgroup 子组并写入 memory.max / cpu.max / pids.max，再把脚本子进程挂进去；
+ * - 执行脚本、限制输出、超时杀进程树；
+ * - 读取 cgroup memory.events / pids.events / cpu.stat，把 OOM / 进程数触顶 / CPU 节流原样回传；
+ * - 通过 IPC 回传结构化结果；任何未捕获异常都回报错误并退出，主进程不会跟着崩。
+ */
+const WORKER_BOOTSTRAP = `
+'use strict';
+const { spawn } = require('child_process');
+const fs = require('fs');
+const STDERR_STORE_BYTES = 64 * 1024;
+
+function killTree(child) {
+  const pid = child && child.pid;
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    try { spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch (e) {}
+    try { child.kill('SIGKILL'); } catch (e) {}
+    return;
+  }
+  try { process.kill(-pid, 'SIGKILL'); } catch (e) {
+    try { child.kill('SIGKILL'); } catch (e2) {}
+  }
+}
+
+function readKeyValues(file) {
+  const out = {};
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    const lines = text.split('\\n');
+    for (let i = 0; i < lines.length; i++) {
+      const parts = lines[i].trim().split(/\\s+/);
+      if (parts.length === 2) out[parts[0]] = Number(parts[1]) || 0;
+    }
+  } catch (e) {}
+  return out;
+}
+
+function attachCgroup(cg, pid) {
+  if (!cg || !cg.enabled || !pid) return { attached: false, detail: 'cgroup 未启用' };
+  if (process.platform === 'win32') return { attached: false, detail: 'Windows：无 cgroup v2' };
+  try {
+    fs.mkdirSync(cg.dir, { recursive: true });
+    fs.writeFileSync(cg.dir + '/memory.max', String(cg.memoryMb * 1024 * 1024));
+    fs.writeFileSync(cg.dir + '/pids.max', String(cg.pidsMax));
+    fs.writeFileSync(cg.dir + '/cpu.max', String(cg.cpuPercent * 1000) + ' 100000');
+    fs.writeFileSync(cg.dir + '/cgroup.procs', String(pid));
+    return { attached: true, detail: 'cgroup v2 已挂载：' + cg.dir };
+  } catch (e) {
+    return { attached: false, detail: 'cgroup 挂载失败：' + (e && e.message ? e.message : String(e)) };
+  }
+}
+
+function cleanupCgroup(cg) {
+  if (!cg || !cg.enabled) return;
+  try { fs.writeFileSync(cg.dir + '/cgroup.kill', '1'); } catch (e) {}
+  try { fs.rmSync(cg.dir, { recursive: true, force: true }); } catch (e) {}
+}
+
+function send(msg, exitCode) {
+  try {
+    if (process.send) process.send(msg, function () { process.exit(exitCode); });
+    else process.exit(exitCode);
+  } catch (e) {
+    process.exit(exitCode);
+  }
+}
+
+process.on('uncaughtException', function (err) {
+  send({ type: 'error', message: err && err.message ? err.message : String(err) }, 1);
+});
+process.on('unhandledRejection', function (err) {
+  send({ type: 'error', message: err && err.message ? err.message : String(err) }, 1);
+});
+
+let started = false;
+process.on('message', function (msg) {
+  if (!msg || msg.type !== 'run' || !msg.job || started) return;
+  started = true;
+  run(msg.job);
+});
+
+function run(job) {
+  const startedAt = Date.now();
+  let child;
+  try {
+    child = spawn(job.cmd, job.args, {
+      cwd: job.cwd,
+      env: job.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+    });
+  } catch (e) {
+    send({ type: 'result', outcome: {
+      exitCode: null, signal: null, stdout: '', stderr: '',
+      timedOut: false, outputExceeded: false,
+      spawnError: { code: e && e.code ? e.code : null, message: e && e.message ? e.message : String(e) },
+      durationMs: Date.now() - startedAt,
+      cgroup: { attached: false, detail: '子进程启动异常', oomKill: 0, pidsMaxHit: 0, cpuThrottled: 0 },
+    } }, 0);
+    return;
+  }
+
+  const cgroup = attachCgroup(job.cgroup, child.pid);
+  // 把脚本子进程 pid 回报主进程：worker 崩溃/被看门狗杀掉时，主进程据此回收整棵进程树
+  try {
+    if (process.send && child.pid) process.send({ type: 'spawn', pid: child.pid });
+  } catch (e) {}
+  const stdoutChunks = [];
+  const stderrChunks = [];
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
+  let timedOut = false;
+  let outputExceeded = false;
+  let settled = false;
+
+  const timer = setTimeout(function () {
+    timedOut = true;
+    killTree(child);
+  }, job.timeoutMs);
+
+  child.stdout.on('data', function (buf) {
+    stdoutBytes += buf.length;
+    if (stdoutBytes > job.maxOutputBytes) {
+      if (!outputExceeded) { outputExceeded = true; killTree(child); }
+      return;
+    }
+    stdoutChunks.push(buf);
+  });
+  child.stderr.on('data', function (buf) {
+    if (stderrBytes >= STDERR_STORE_BYTES) return;
+    stderrBytes += buf.length;
+    stderrChunks.push(buf);
+  });
+
+  function finish(exitCode, signal, spawnError) {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    const memory = cgroup.attached ? readKeyValues(job.cgroup.dir + '/memory.events') : {};
+    const pids = cgroup.attached ? readKeyValues(job.cgroup.dir + '/pids.events') : {};
+    const cpu = cgroup.attached ? readKeyValues(job.cgroup.dir + '/cpu.stat') : {};
+    cleanupCgroup(job.cgroup);
+    send({ type: 'result', outcome: {
+      exitCode: exitCode,
+      signal: signal,
+      stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+      stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      timedOut: timedOut,
+      outputExceeded: outputExceeded,
+      spawnError: spawnError || null,
+      durationMs: Date.now() - startedAt,
+      cgroup: {
+        attached: !!cgroup.attached,
+        detail: cgroup.detail,
+        oomKill: memory.oom_kill || 0,
+        pidsMaxHit: pids.max || 0,
+        cpuThrottled: cpu.nr_throttled || 0,
+      },
+    } }, 0);
+  }
+
+  child.on('error', function (err) {
+    finish(null, null, { code: err && err.code ? err.code : null, message: err && err.message ? err.message : String(err) });
+  });
+  child.on('close', function (code, signal) { finish(code, signal, null); });
+
+  try { child.stdin.end(job.payload); } catch (e) {}
+}
+`;
+
+/** 模拟 worker 崩溃（仅测试用）：启动后立即退出，主进程必须回收且不受影响 */
+const WORKER_CRASH_BOOTSTRAP = "'use strict';\nprocess.exit(1);\n";
+
+interface WorkerJobConfig {
+  cmd: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  payload: string;
+  timeoutMs: number;
+  maxOutputBytes: number;
+  cgroup: {
+    enabled: boolean;
+    dir: string;
+    memoryMb: number;
+    cpuPercent: number;
+    pidsMax: number;
+  };
+}
+
+interface WorkerOutcomeMessage {
+  exitCode?: number | null;
+  signal?: NodeJS.Signals | null;
+  stdout?: string;
+  stderr?: string;
+  timedOut?: boolean;
+  outputExceeded?: boolean;
+  spawnError?: { code?: string | null; message?: string } | null;
+  durationMs?: number;
+  cgroup?: {
+    attached?: boolean;
+    detail?: string;
+    oomKill?: number;
+    pidsMaxHit?: number;
+    cpuThrottled?: number;
+  };
+}
+
+function emptyOutcome(started: number): RunOutcome {
+  return {
+    exitCode: null,
+    signal: null,
+    stdout: '',
+    stderr: '',
+    timedOut: false,
+    outputExceeded: false,
+    durationMs: Date.now() - started,
+    cgroup: { attached: false, detail: '', oomKill: 0, pidsMaxHit: 0, cpuThrottled: 0 },
+  };
+}
+
+/**
+ * 在独立 worker 进程中执行命令计划。
+ *
+ * 主进程只负责下发计划 + 看门狗：worker 卡死会被硬超时整体杀掉；
+ * worker 崩溃只返回结构化失败，不会影响主进程。
+ */
+export function runChildInWorker(
+  plan: { cmd: string; args: string[] },
+  workDir: string,
+  stdinPayload: string,
+  limits: CodeExecLimits,
+  cgroup: { enabled: boolean; dir: string },
+  mode: 'auto' | 'crash' = 'auto',
+): Promise<RunOutcome> {
+  const started = Date.now();
+  const job: WorkerJobConfig = {
+    cmd: plan.cmd,
+    args: plan.args,
+    cwd: workDir,
+    env: buildChildEnv(workDir),
+    payload: stdinPayload,
+    timeoutMs: limits.timeoutMs,
+    maxOutputBytes: limits.maxOutputBytes,
+    cgroup: {
+      enabled: cgroup.enabled && process.platform !== 'win32',
+      dir: cgroup.dir,
+      memoryMb: limits.memoryLimitMb,
+      cpuPercent: limits.cpuPercent,
+      pidsMax: limits.pidsMax,
+    },
+  };
+  const bootstrap = mode === 'crash' ? WORKER_CRASH_BOOTSTRAP : WORKER_BOOTSTRAP;
+
+  return new Promise<RunOutcome>((resolve) => {
+    let settled = false;
+    let workerPid: number | null = null;
+    let executionPid: number | null = null;
+    let hardTimeout = false;
+    let crashed = false;
+    let workerStderr = '';
+    let hardTimer: NodeJS.Timeout | null = null;
+    let worker: ChildProcess | null = null;
+
+    const finish = (outcome: RunOutcome, extra?: Partial<RunOutcome>) => {
+      if (settled) return;
+      settled = true;
+      if (hardTimer) clearTimeout(hardTimer);
+      // 回收脚本进程树与 worker（已经自行退出的进程 kill 是幂等的）
+      killPid(executionPid);
+      try {
+        if (worker) killTree(worker);
+        else killPid(workerPid);
+      } catch {
+        // ignore
+      }
+      void cleanupCgroup(cgroup.dir);
+      resolve({
+        ...outcome,
+        ...extra,
+        worker: {
+          pid: workerPid,
+          isolated: true,
+          crashed: crashed || hardTimeout,
+          reaped: true,
+          resourceLimitMode: undefined,
+        },
+      });
+    };
+
+    try {
+      worker = spawn(process.execPath, ['-e', bootstrap], {
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        windowsHide: true,
+        env: buildChildEnv(tmpdir()),
+        detached: process.platform !== 'win32',
+      });
+    } catch (err) {
+      resolve({
+        ...emptyOutcome(started),
+        spawnError: err instanceof Error ? err : new Error(String(err)),
+        workerSpawnFailed: true,
+        worker: { pid: null, isolated: false, reaped: true, fallbackReason: 'worker 进程创建失败' },
+      });
+      return;
+    }
+    if (!worker || !worker.pid) {
+      if (worker) {
+        try {
+          worker.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }
+      resolve({
+        ...emptyOutcome(started),
+        workerSpawnFailed: true,
+        worker: { pid: null, isolated: false, reaped: true, fallbackReason: 'worker 进程未能启动' },
+      });
+      return;
+    }
+    const proc = worker;
+    workerPid = proc.pid ?? null;
+
+    hardTimer = setTimeout(() => {
+      hardTimeout = true;
+      killPid(executionPid);
+      killTree(proc);
+    }, limits.timeoutMs + WORKER_GRACE_MS);
+
+    proc.stdout?.on('data', () => {
+      // worker 自身不应输出业务数据；丢弃即可
+    });
+    proc.stderr?.on('data', (buf: Buffer) => {
+      if (workerStderr.length >= STDERR_STORE_BYTES) return;
+      workerStderr += buf.toString('utf8');
+    });
+
+    proc.on('message', (raw: unknown) => {
+      const msg = raw as { type?: string; pid?: number; outcome?: WorkerOutcomeMessage; message?: string } | null;
+      if (!msg) return;
+      if (msg.type === 'spawn' && typeof msg.pid === 'number') {
+        executionPid = msg.pid;
+        return;
+      }
+      if (msg.type === 'result' && msg.outcome) {
+        const o = msg.outcome;
+        const spawnError = o.spawnError
+          ? Object.assign(new Error(o.spawnError.message || '子进程启动失败'), {
+              code: o.spawnError.code ?? undefined,
+            })
+          : undefined;
+        finish(
+          {
+            exitCode: o.exitCode ?? null,
+            signal: (o.signal ?? null) as NodeJS.Signals | null,
+            stdout: o.stdout ?? '',
+            stderr: o.stderr ?? '',
+            timedOut: !!o.timedOut,
+            outputExceeded: !!o.outputExceeded,
+            spawnError,
+            durationMs: o.durationMs ?? Date.now() - started,
+            cgroup: {
+              attached: !!o.cgroup?.attached,
+              detail: o.cgroup?.detail ?? '',
+              oomKill: o.cgroup?.oomKill ?? 0,
+              pidsMaxHit: o.cgroup?.pidsMaxHit ?? 0,
+              cpuThrottled: o.cgroup?.cpuThrottled ?? 0,
+            },
+          },
+          { workerHardTimeout: hardTimeout },
+        );
+      } else if (msg.type === 'error') {
+        crashed = true;
+        workerStderr += `\n${msg.message ?? 'worker error'}`;
+      }
+    });
+
+    proc.on('error', (err) => {
+      crashed = true;
+      finish(
+        {
+          ...emptyOutcome(started),
+          stderr: workerStderr,
+          spawnError: workerPid ? err : undefined,
+        },
+        { workerSpawnFailed: !workerPid },
+      );
+    });
+
+    proc.on('exit', (code, signal) => {
+      if (settled) return;
+      crashed = true;
+      finish({
+        ...emptyOutcome(started),
+        exitCode: code,
+        signal,
+        stderr: workerStderr,
+        timedOut: hardTimeout,
+      }, { workerHardTimeout: hardTimeout });
+    });
+
+    try {
+      proc.send({ type: 'run', job });
+    } catch (err) {
+      finish(
+        {
+          ...emptyOutcome(started),
+          spawnError: err instanceof Error ? err : new Error(String(err)),
+        },
+        { workerSpawnFailed: true },
+      );
+    }
+  });
+}
+
 function stderrSnippet(stderr: string): string {
   const s = stderr.trim();
   if (!s) return '';
@@ -1074,8 +1665,26 @@ export interface ExecuteCodeParams {
   maxOutputBytes?: number;
 }
 
+/** 执行选项：默认行为不变；worker 开关与审计钩子仅内部/测试使用 */
+export interface ExecuteCodeOptions {
+  /**
+   * auto（默认）：在独立 worker 进程中执行；
+   * off：强制回退主进程执行（用于对照/测试降级路径）；
+   * crash：模拟 worker 崩溃（仅测试，验证主进程回收）。
+   */
+  worker?: 'auto' | 'off' | 'crash';
+  /** 资源超限 / worker 崩溃 / 降级等事件的审计钩子（内核 sandbox 适配层注入） */
+  onAudit?: SandboxAuditHook;
+}
+
+/** 本进程内 cgroup 不可用告警只记一次，避免每次执行刷屏/刷审计 */
+let cgroupUnavailableNotified = false;
+
 /** 执行 code 节点脚本（受限执行）。所有失败都返回结构化错误，不抛异常。 */
-export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecResult> {
+export async function executeCode(
+  params: ExecuteCodeParams,
+  options: ExecuteCodeOptions = {},
+): Promise<CodeExecResult> {
   const limits = getCodeExecLimits();
   const caps = await getSandboxCapabilities();
   const langRaw = String(params.language ?? 'javascript');
@@ -1086,6 +1695,28 @@ export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecRe
     durationMs: 0,
     capabilities: caps,
   };
+
+  const emitAudit = async (event: SandboxAuditEvent): Promise<void> => {
+    if (!options.onAudit) return;
+    try {
+      await options.onAudit(event);
+    } catch {
+      // 审计失败不阻断执行结论
+    }
+  };
+
+  if (!caps.cgroupUsable && !cgroupUnavailableNotified) {
+    cgroupUnavailableNotified = true;
+    await emitAudit({
+      action: 'sandbox.cgroup_unavailable',
+      detail: {
+        platform: caps.platform,
+        resourceLimitMode: caps.resourceLimitMode,
+        fallback: '现有逻辑限制（超时杀进程 / 输出上限 / 静态检查 / ulimit best-effort）',
+        degraded: caps.degraded,
+      },
+    });
+  }
 
   if (langRaw !== 'python' && langRaw !== 'javascript') {
     return {
@@ -1162,6 +1793,14 @@ export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecRe
 
   let cgroupDir = '';
   let effectiveCaps = caps;
+  // cgroup 子组目录由主进程分配，worker 只负责写入；即使 worker 崩溃，主进程也能回收
+  const cgroupEnabled = caps.cgroupUsable && process.platform !== 'win32';
+  if (cgroupEnabled) {
+    cgroupDir = `${cgroupRoot()}/agent-code-exec/${process.pid}-${Date.now().toString(36)}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+  }
+
   try {
     await writeFile(scriptPath, code, 'utf8');
     const execPath = language === 'python' ? pythonExecPath() : jsExecPath();
@@ -1175,41 +1814,88 @@ export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecRe
         memoryByCgroup,
       });
 
-    let attachPromise: Promise<CgroupAttachResult> | null = null;
-    let attachResult: CgroupAttachResult | null = null;
-    const runPlan = (plan: SandboxCommandPlan) =>
-      runChild(plan.cmd, plan.args, workDir, payload, runLimits, (child) => {
-        if (child.pid && caps.cgroupUsable && process.platform !== 'win32') {
-          attachPromise = attachCgroup(child.pid, runLimits);
+    // 主进程回退执行（worker 不可用时）：cgroup 挂到脚本子进程
+    const runInProcess = async (plan: SandboxCommandPlan): Promise<RunOutcome> => {
+      let attachPromise: Promise<CgroupAttachResult> | null = null;
+      const outcome = await runChild(plan.cmd, plan.args, workDir, payload, runLimits, (child) => {
+        if (child.pid && cgroupEnabled) {
+          attachPromise = attachCgroup(child.pid, runLimits, cgroupDir);
         }
       });
-
-    const plan = planFor(caps, caps.cgroupUsable);
-    let outcome = await runPlan(plan);
-
-    if (attachPromise) {
-      const cg = await attachPromise as CgroupAttachResult;
-      attachResult = cg;
-      if (cg.ok) cgroupDir = cg.dir;
-      else {
-        effectiveCaps = degradeSandbox(caps, [cg.detail], {
-          level: caps.bwrapAvailable
-            ? 'L3_bubblewrap'
-            : caps.networkIsolation
-              ? 'L2_namespace'
-              : 'L1_process',
-          networkIsolation: caps.networkIsolation,
-          memoryLimit: false,
-          cpuLimit: false,
-          pidsLimit: caps.ulimitAvailable,
-          readOnlyRoot: caps.bwrapAvailable,
-        });
+      const cg = attachPromise ? await (attachPromise as Promise<CgroupAttachResult>) : null;
+      if (cg) {
+        const accounting = cg.ok
+          ? readCgroupAccounting(cg.dir)
+          : { oomKill: 0, pidsMaxHit: 0, cpuThrottled: 0 };
+        outcome.cgroup = { attached: cg.ok, detail: cg.detail, ...accounting };
       }
+      return outcome;
+    };
+
+    const runPlan = async (
+      plan: SandboxCommandPlan,
+    ): Promise<{ outcome: RunOutcome; usedInProcess: boolean }> => {
+      const mode = options.worker ?? 'auto';
+      if (mode === 'off') {
+        const outcome = await runInProcess(plan);
+        outcome.worker = {
+          pid: null,
+          isolated: false,
+          reaped: true,
+          fallbackReason: 'worker 已关闭，回退主进程执行',
+        };
+        return { outcome, usedInProcess: true };
+      }
+      const first = await runChildInWorker(
+        { cmd: plan.cmd, args: plan.args },
+        workDir,
+        payload,
+        runLimits,
+        { enabled: cgroupEnabled, dir: cgroupDir },
+        mode === 'crash' ? 'crash' : 'auto',
+      );
+      if (first.workerSpawnFailed) {
+        // worker 进程无法创建：回退主进程执行并明确标注，不影响业务
+        const fallback = await runInProcess(plan);
+        fallback.worker = {
+          pid: null,
+          isolated: false,
+          reaped: true,
+          fallbackReason: first.worker?.fallbackReason ?? 'worker 启动失败',
+        };
+        return { outcome: fallback, usedInProcess: true };
+      }
+      return { outcome: first, usedInProcess: false };
+    };
+
+    const plan = planFor(caps, cgroupEnabled);
+    const first = await runPlan(plan);
+    let outcome = first.outcome;
+    let workerFallback = first.usedInProcess;
+
+    // 运行期 cgroup 挂载失败：如实降级并标注（CPU/内存/进程数不再由内核强制）
+    if (cgroupEnabled && outcome.cgroup && !outcome.cgroup.attached) {
+      effectiveCaps = degradeSandbox(caps, [outcome.cgroup.detail || 'cgroup v2 运行期不可用'], {
+        level: caps.bwrapAvailable
+          ? 'L3_bubblewrap'
+          : caps.networkIsolation
+            ? 'L2_namespace'
+            : 'L1_process',
+        networkIsolation: caps.networkIsolation,
+        memoryLimit: caps.ulimitAvailable,
+        cpuLimit: false,
+        pidsLimit: caps.ulimitAvailable,
+        readOnlyRoot: caps.bwrapAvailable,
+      });
     }
 
     // bubblewrap 在目标机缺失/无权限时，运行期降级到 L2/L1 并如实标注
     const toolingCodes = ['ENOENT', 'EACCES', 'EPERM'];
-    if (outcome.spawnError && plan.usesBubblewrap && toolingCodes.includes((outcome.spawnError as NodeJS.ErrnoException).code ?? '')) {
+    if (
+      outcome.spawnError &&
+      plan.usesBubblewrap &&
+      toolingCodes.includes((outcome.spawnError as NodeJS.ErrnoException).code ?? '')
+    ) {
       const fallbackLevel: SandboxIsolationLevel = caps.networkIsolation ? 'L2_namespace' : 'L1_process';
       const fallbackCaps = degradeSandbox(
         caps,
@@ -1225,18 +1911,71 @@ export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecRe
           readOnlyRoot: false,
         },
       );
-      const fallbackPlan = planFor(fallbackCaps, attachResult?.ok === true);
-      outcome = await runPlan(fallbackPlan);
+      const fallbackPlan = planFor(fallbackCaps, cgroupEnabled && outcome.cgroup?.attached === true);
+      const rerun = await runPlan(fallbackPlan);
+      outcome = rerun.outcome;
+      workerFallback = workerFallback || rerun.usedInProcess;
       effectiveCaps = fallbackCaps;
     }
 
+    const resourceLimit = classifyResourceLimit(outcome);
+    const workerInfo: SandboxWorkerInfo = {
+      ...(outcome.worker ?? { pid: null, isolated: false, reaped: true }),
+      resourceLimitMode: effectiveCaps.resourceLimitMode,
+    };
     const base = {
       stdout: outcome.stdout,
       stderr: outcome.stderr,
       durationMs: outcome.durationMs,
       capabilities: effectiveCaps,
+      worker: workerInfo,
     };
 
+    if (workerFallback && !outcome.worker?.crashed) {
+      await emitAudit({
+        action: 'sandbox.worker_unavailable',
+        detail: {
+          fallbackReason: workerInfo.fallbackReason ?? 'worker 不可用',
+          isolated: workerInfo.isolated,
+          platform: effectiveCaps.platform,
+        },
+      });
+    }
+    if (outcome.workerHardTimeout) {
+      await emitAudit({
+        action: 'sandbox.worker_timeout',
+        detail: {
+          workerPid: workerInfo.pid,
+          timeoutMs,
+          graceMs: WORKER_GRACE_MS,
+          platform: effectiveCaps.platform,
+        },
+      });
+      return {
+        ok: false,
+        code: 'CODE_TIMEOUT',
+        message: `沙箱 worker 超过硬超时（>${timeoutMs + WORKER_GRACE_MS}ms）无响应，已强制回收${stderrSnippet(outcome.stderr)}`,
+        ...base,
+      };
+    }
+    if (outcome.worker?.crashed) {
+      await emitAudit({
+        action: 'sandbox.worker_crashed',
+        detail: {
+          workerPid: workerInfo.pid,
+          exitCode: outcome.exitCode,
+          signal: outcome.signal,
+          stderr: outcome.stderr.slice(0, 1000),
+          platform: effectiveCaps.platform,
+        },
+      });
+      return {
+        ok: false,
+        code: 'CODE_EXEC_FAILED',
+        message: `沙箱 worker 异常退出，执行结果无法确认（已回收 worker，主进程不受影响）${stderrSnippet(outcome.stderr)}`,
+        ...base,
+      };
+    }
     if (outcome.spawnError) {
       const missing = (outcome.spawnError as NodeJS.ErrnoException).code === 'ENOENT';
       return {
@@ -1245,6 +1984,33 @@ export async function executeCode(params: ExecuteCodeParams): Promise<CodeExecRe
         message: missing
           ? `执行入口不可用：${plan.cmd}`
           : `子进程启动失败：${outcome.spawnError.message}`,
+        ...base,
+      };
+    }
+    if (resourceLimit.exceeded && resourceLimit.resource) {
+      const detail = resourceLimit.detail ?? '';
+      await emitAudit({
+        action: 'sandbox.resource_limit_exceeded',
+        detail: {
+          resource: resourceLimit.resource,
+          detail,
+          resourceLimitMode: effectiveCaps.resourceLimitMode,
+          limits: {
+            memoryMb: runLimits.memoryLimitMb,
+            cpuPercent: runLimits.cpuPercent,
+            pidsMax: runLimits.pidsMax,
+            timeoutMs,
+          },
+          cgroup: outcome.cgroup,
+          workerPid: workerInfo.pid,
+          platform: effectiveCaps.platform,
+        },
+      });
+      return {
+        ok: false,
+        code: 'CODE_RESOURCE_LIMIT_EXCEEDED',
+        message: `资源超限（${resourceLimit.resource}），已杀掉执行进程：${detail}${stderrSnippet(outcome.stderr)}`,
+        resourceLimit: { resource: resourceLimit.resource, detail },
         ...base,
       };
     }
@@ -1323,6 +2089,7 @@ export function codeExecMeta(result: CodeExecResult): Record<string, unknown> {
       stderr: result.stderr,
       duration_ms: result.durationMs,
       capabilities: result.capabilities,
+      worker: result.worker ?? null,
     };
   }
   return {
@@ -1332,5 +2099,7 @@ export function codeExecMeta(result: CodeExecResult): Record<string, unknown> {
     stderr: result.stderr,
     duration_ms: result.durationMs,
     capabilities: result.capabilities,
+    worker: result.worker ?? null,
+    resource_limit: result.resourceLimit ?? null,
   };
 }
