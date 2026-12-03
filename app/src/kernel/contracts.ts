@@ -453,6 +453,17 @@ export interface SandboxResult {
   durationMs: number;
   errorCode?: string;
   message?: string;
+  /** 资源超限分类（内存 / 进程数 / CPU）；未超限为空 */
+  resourceLimit?: { resource: 'memory' | 'pids' | 'cpu'; detail: string };
+  /** 本次执行的 worker 元信息（隔离/回退/回收），调用方可忽略 */
+  worker?: {
+    pid: number | null;
+    isolated: boolean;
+    crashed?: boolean;
+    reaped?: boolean;
+    fallbackReason?: string;
+    resourceLimitMode?: 'cgroup' | 'logical';
+  };
 }
 
 export interface SandboxApi {

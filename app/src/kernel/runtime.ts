@@ -211,14 +211,32 @@ export async function createKernelContext(args: {
   });
   // 沙箱的 preflight 与工具出口是同一实现：这里用延迟引用打破「tools 依赖 ctx、sandbox 依赖 tools」的循环
   let toolsRef: ToolApi | null = null;
-  const sandbox = createSandboxApi((tool, params) => {
-    if (!toolsRef) {
-      throw new KernelError('PREFLIGHT_FAILED', '预演能力尚未绑定工具出口', {
-        details: { scenarioKey: manifest.key, tool },
-      });
-    }
-    return toolsRef.preflight(tool, params);
-  });
+  const sandbox = createSandboxApi(
+    (tool, params) => {
+      if (!toolsRef) {
+        throw new KernelError('PREFLIGHT_FAILED', '预演能力尚未绑定工具出口', {
+          details: { scenarioKey: manifest.key, tool },
+        });
+      }
+      return toolsRef.preflight(tool, params);
+    },
+    {
+      // 资源超限 / worker 崩溃 / 硬超时 / 降级统一落内核审计；审计失败不阻断沙箱结论
+      audit: async (event) => {
+        try {
+          await audit.append({
+            category: 'error',
+            action: event.action,
+            resourceType: 'sandbox',
+            result: 'failure',
+            payload: { tenant_id: tenantId, scenario_key: manifest.key, ...event.detail },
+          });
+        } catch {
+          // ignore
+        }
+      },
+    },
+  );
   const instances = createInstanceApi({ manifest, audit, tenantId });
   const approval = createApprovalApi({ scenarioKey: manifest.key, audit, identity, jobs, tenantId });
   const authz = createAuthzApi({ scenarioKey: manifest.key, manifest, actor, tenantId, identity });
