@@ -13,6 +13,8 @@ export async function GET(req: NextRequest) {
     email: user.email,
     display_name: user.display_name,
     role: user.role,
+    assigned_role: user.assigned_role,
+    permissions: user.permissions,
     team_id: user.team_id,
     must_change_password: user.must_change_password,
     last_login_at: user.last_login_at,

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { buildDeniedAudit } from '../audit';
 import { datasetDenialStatus } from '../datasets/access';
-import { decideTenantResourceAccess } from './access';
+import { decideSessionReadAccess, decideTenantResourceAccess } from './access';
 
 const member = { id: 'u-member', role: 'member', tenantId: 't-1' };
 const admin = { id: 'u-admin', role: 'admin', tenantId: 't-1' };
@@ -70,6 +70,45 @@ test('拒绝审计口径：category/result 固定 denied，reason 保留', () =>
   assert.equal(event.result, 'denied');
   assert.equal(event.action, 'proposal.view_denied');
   assert.deepEqual(event.payload, { reason: 'not_owner', owner: 'u-other' });
+});
+
+test('会话读取：有 view_any 可读同租户他人，无权限 forbidden', () => {
+  const resource = { tenantId: 't-1', ownerUserIds: ['u-other'] };
+  assert.equal(
+    decideSessionReadAccess({ actor: member, resource, canViewAny: true }),
+    'view_any',
+  );
+  assert.equal(
+    decideSessionReadAccess({ actor: member, resource, canViewAny: false }),
+    'forbidden',
+  );
+  assert.equal(
+    decideSessionReadAccess({
+      actor: member,
+      resource: { tenantId: 't-1', ownerUserIds: ['u-member'] },
+      canViewAny: false,
+    }),
+    'owner',
+  );
+});
+
+test('会话读取：跨租户即便有 view_any 也返回 not_found', () => {
+  assert.equal(
+    decideSessionReadAccess({
+      actor: { id: 'u-support', role: 'support', tenantId: 't-1' },
+      resource: { tenantId: 't-2', ownerUserIds: ['u-other'] },
+      canViewAny: true,
+    }),
+    'not_found',
+  );
+  assert.equal(
+    decideSessionReadAccess({
+      actor: { id: 'u-support', role: 'support', tenantId: 't-1' },
+      resource: null,
+      canViewAny: true,
+    }),
+    'not_found',
+  );
 });
 
 test('数据集拒绝码：跨租户 404、行/列越权 403、业务失败保持 null', () => {

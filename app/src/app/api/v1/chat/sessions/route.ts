@@ -1,22 +1,60 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
+import { hasPermission, PERMISSIONS } from '@/lib/roles';
+import { createAuditApi } from '@/kernel/audit';
 import { rowToSession } from '../utils';
 
-// GET /api/v1/chat/sessions - 会话列表（当前租户 + 当前用户，按 updated_at 倒序）
+// GET /api/v1/chat/sessions - 会话列表（当前租户；默认仅本人，显式权限可看同租户他人）
 export async function GET(request: Request) {
   const actor = await getCurrentUser(request).catch(() => null);
   if (!actor) return apiError('未登录', 401, 401);
 
+  const canViewAny = hasPermission(actor.assigned_role, PERMISSIONS.CHAT_SESSION_VIEW_ANY);
+
   try {
-    const result = await queryDb(
-      `SELECT * FROM chat_sessions
-        WHERE tenant_id = $1 AND (user_id = $2 OR created_by = $2)
-        ORDER BY updated_at DESC`,
-      [actor.tenant_id, actor.id],
-    );
-    const sessions = (result.rows as unknown[]).map((r) =>
-      rowToSession(r as Record<string, unknown>),
-    );
+    const result = canViewAny
+      ? await queryDb(
+          `SELECT * FROM chat_sessions
+            WHERE tenant_id = $1
+            ORDER BY updated_at DESC`,
+          [actor.tenant_id],
+        )
+      : await queryDb(
+          `SELECT * FROM chat_sessions
+            WHERE tenant_id = $1 AND (user_id = $2 OR created_by = $2)
+            ORDER BY updated_at DESC`,
+          [actor.tenant_id, actor.id],
+        );
+
+    const rows = result.rows as Array<Record<string, unknown>>;
+    if (canViewAny) {
+      const foreign = rows.filter(
+        (r) =>
+          String(r.user_id ?? '') !== actor.id &&
+          String(r.created_by ?? '') !== actor.id,
+      );
+      if (foreign.length > 0) {
+        await createAuditApi({ scenarioKey: 'chat.session', tenantId: actor.tenant_id })
+          .append({
+            category: 'decision',
+            action: 'session.view_any_used',
+            actor: { id: actor.id, role: actor.assigned_role },
+            resourceType: 'chat_session',
+            result: 'success',
+            payload: {
+              scope: 'list',
+              target_session_ids: foreign.map((r) => String(r.id)),
+              target_tenant_ids: Array.from(
+                new Set(foreign.map((r) => String(r.tenant_id ?? ''))),
+              ),
+              count: foreign.length,
+            },
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    const sessions = rows.map((r) => rowToSession(r));
     return apiSuccess(sessions);
   } catch (err) {
     console.error('[chat/sessions GET] error:', err);

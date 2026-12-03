@@ -3,6 +3,7 @@ import {
   ensureAuthSchema,
   verifyPassword,
   buildSessionCookie,
+  type AssignedRole,
 } from "@/lib/auth";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { queryDb, apiError } from "@/lib/db";
@@ -140,7 +141,7 @@ export async function POST(req: NextRequest) {
     "Set-Cookie",
     buildSessionCookie({
       id: userId,
-      role: String(user.role || "viewer") as "admin" | "member" | "viewer",
+      role: String(user.role || "viewer") as AssignedRole,
       status: String(user.status || "active"),
       must_change_password: Boolean(user.must_change_password),
     }, req)

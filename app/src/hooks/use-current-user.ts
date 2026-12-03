@@ -7,6 +7,8 @@ export interface CurrentUser {
   email: string;
   display_name: string;
   role: 'admin' | 'member' | 'viewer';
+  assigned_role?: 'admin' | 'member' | 'viewer' | 'support' | 'compliance';
+  permissions?: string[];
   status: string;
   team_id?: string | null;
 }

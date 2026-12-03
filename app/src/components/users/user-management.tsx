@@ -58,7 +58,7 @@ interface User {
   id: string;
   email: string;
   display_name: string;
-  role: "admin" | "member" | "viewer";
+  role: "admin" | "member" | "viewer" | "support" | "compliance";
   status: "active" | "disabled";
   team_id: string | null;
   team_name?: string;
@@ -70,12 +70,16 @@ const ROLE_LABELS: Record<string, string> = {
   admin: "管理员",
   member: "成员",
   viewer: "查看者",
+  support: "客服",
+  compliance: "合规",
 };
 
 const ROLE_VARIANTS: Record<string, string> = {
   admin: "bg-red-500/20 text-red-400 border-red-500/30",
   member: "bg-blue-500/20 text-blue-400 border-blue-500/30",
   viewer: "bg-slate-500/20 text-slate-400 border-slate-500/30",
+  support: "bg-emerald-500/20 text-emerald-400 border-emerald-500/30",
+  compliance: "bg-amber-500/20 text-amber-400 border-amber-500/30",
 };
 
 export default function UserManagement() {
@@ -98,7 +102,7 @@ export default function UserManagement() {
   const [form, setForm] = useState({
     email: "",
     display_name: "",
-    role: "viewer" as "admin" | "member" | "viewer",
+    role: "viewer" as "admin" | "member" | "viewer" | "support" | "compliance",
     team_id: "",
     password: "",
     auto_generate: true,
@@ -276,6 +280,8 @@ export default function UserManagement() {
                     <SelectItem value="admin">管理员</SelectItem>
                     <SelectItem value="member">成员</SelectItem>
                     <SelectItem value="viewer">查看者</SelectItem>
+                    <SelectItem value="support">客服</SelectItem>
+                    <SelectItem value="compliance">合规</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -475,6 +481,8 @@ export default function UserManagement() {
                     <SelectItem value="admin">管理员</SelectItem>
                     <SelectItem value="member">成员</SelectItem>
                     <SelectItem value="viewer">查看者</SelectItem>
+                    <SelectItem value="support">客服</SelectItem>
+                    <SelectItem value="compliance">合规</SelectItem>
                   </SelectContent>
                 </Select>
               </div>

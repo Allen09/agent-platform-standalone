@@ -4,13 +4,68 @@
  * 本文件不引入任何 Node/数据库依赖，可安全被打包进客户端组件。
  * 服务端相关查询（requireResourceWrite）见 lib/access.ts。
  */
-import type { AuthUser, UserRole } from './auth';
+import type { AssignedRole, AuthUser, UserRole } from './auth';
 
-export const ROLE_VALUES = ['admin', 'member', 'viewer'] as const satisfies readonly UserRole[];
+/** 分配角色白名单（落库值）；support/compliance 为只读角色，仅通过显式权限扩展能力 */
+export const ROLE_VALUES = [
+  'admin',
+  'member',
+  'viewer',
+  'support',
+  'compliance',
+] as const satisfies readonly AssignedRole[];
 
 /** 角色值白名单校验（用于 POST/PATCH 用户时拒绝非法角色） */
-export function isRole(value: unknown): value is UserRole {
+export function isRole(value: unknown): value is AssignedRole {
   return typeof value === 'string' && (ROLE_VALUES as readonly string[]).includes(value);
+}
+
+export const PERMISSIONS = {
+  /** 查看同租户内其他用户的会话与消息（跨租户无效；admin 不自动获得） */
+  CHAT_SESSION_VIEW_ANY: 'chat.session.view_any',
+} as const;
+
+export type Permission = (typeof PERMISSIONS)[keyof typeof PERMISSIONS];
+
+export interface PermissionDefinition {
+  key: Permission;
+  name: string;
+  description: string;
+  roles: readonly AssignedRole[];
+}
+
+/** 权限目录：角色绑定关系集中在此，管理界面直接复用 */
+export const PERMISSION_CATALOG: readonly PermissionDefinition[] = [
+  {
+    key: PERMISSIONS.CHAT_SESSION_VIEW_ANY,
+    name: '查看他人会话',
+    description:
+      '允许查看同租户内其他用户的会话与消息。仅同租户生效，跨租户一律拒绝；管理员身份不自动获得。',
+    roles: ['support', 'compliance'],
+  },
+];
+
+export function permissionDefinition(permission: string): PermissionDefinition | null {
+  return PERMISSION_CATALOG.find((p) => p.key === permission) ?? null;
+}
+
+/** 角色是否被显式授予某权限；未在目录中声明的角色（含 admin）默认没有 */
+export function hasPermission(
+  role: AssignedRole | string | null | undefined,
+  permission: string,
+): boolean {
+  if (!role) return false;
+  return permissionDefinition(permission)?.roles.includes(role as AssignedRole) ?? false;
+}
+
+export function permissionsForRole(role: AssignedRole | string | null | undefined): string[] {
+  if (!role) return [];
+  return PERMISSION_CATALOG.filter((p) => p.roles.includes(role as AssignedRole)).map((p) => p.key);
+}
+
+/** 只读角色（含 support/compliance）：既有 route 的写操作守卫统一用该判断 */
+export function isReadOnlyRole(role: UserRole | AssignedRole | string | null | undefined): boolean {
+  return role === 'viewer' || role === 'support' || role === 'compliance';
 }
 
 /** 写操作的角色门槛：admin / member；viewer 返回 false */

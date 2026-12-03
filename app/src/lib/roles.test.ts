@@ -2,11 +2,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   ROLE_VALUES,
+  PERMISSIONS,
+  PERMISSION_CATALOG,
   canWrite,
   canWriteResource,
-  invocationDetailAccess,
+  hasPermission,
+  isReadOnlyRole,
   isRole,
+  invocationDetailAccess,
   maskInvocationRecord,
+  permissionsForRole,
 } from './roles';
 
 const admin = { id: 'u-admin', role: 'admin' as const };
@@ -14,7 +19,7 @@ const member = { id: 'u-member', role: 'member' as const };
 const viewer = { id: 'u-viewer', role: 'viewer' as const };
 
 describe('isRole', () => {
-  it('仅接受 admin / member / viewer', () => {
+  it('接受 admin / member / viewer / support / compliance', () => {
     for (const role of ROLE_VALUES) assert.equal(isRole(role), true);
   });
 
@@ -31,6 +36,31 @@ describe('canWrite', () => {
     assert.equal(canWrite(member), true);
     assert.equal(canWrite(viewer), false);
     assert.equal(canWrite(null), false);
+  });
+});
+
+describe('chat.session.view_any 权限', () => {
+  it('仅绑定客服/合规，管理员不自动获得', () => {
+    const definition = PERMISSION_CATALOG.find(
+      (p) => p.key === PERMISSIONS.CHAT_SESSION_VIEW_ANY,
+    );
+    assert.deepEqual(definition?.roles, ['support', 'compliance']);
+    assert.equal(hasPermission('support', PERMISSIONS.CHAT_SESSION_VIEW_ANY), true);
+    assert.equal(hasPermission('compliance', PERMISSIONS.CHAT_SESSION_VIEW_ANY), true);
+    assert.equal(hasPermission('admin', PERMISSIONS.CHAT_SESSION_VIEW_ANY), false);
+    assert.equal(hasPermission('member', PERMISSIONS.CHAT_SESSION_VIEW_ANY), false);
+    assert.equal(hasPermission('viewer', PERMISSIONS.CHAT_SESSION_VIEW_ANY), false);
+  });
+
+  it('权限解析结果与只读角色判定一致', () => {
+    assert.deepEqual(permissionsForRole('support'), [PERMISSIONS.CHAT_SESSION_VIEW_ANY]);
+    assert.deepEqual(permissionsForRole('compliance'), [PERMISSIONS.CHAT_SESSION_VIEW_ANY]);
+    assert.deepEqual(permissionsForRole('admin'), []);
+    assert.equal(isReadOnlyRole('support'), true);
+    assert.equal(isReadOnlyRole('compliance'), true);
+    assert.equal(isReadOnlyRole('viewer'), true);
+    assert.equal(isReadOnlyRole('member'), false);
+    assert.equal(isReadOnlyRole('admin'), false);
   });
 });
 

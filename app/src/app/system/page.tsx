@@ -28,6 +28,7 @@ import {
 import { Separator } from '@/components/ui/separator';
 import type { ModelAlias } from '@/lib/types';
 import { apiGet } from '@/lib/api';
+import { PERMISSION_CATALOG } from '@/lib/roles';
 import Link from 'next/link';
 import { useCurrentUser } from '@/hooks/use-current-user';
 
@@ -244,10 +245,40 @@ function AgentConfig() {
   );
 }
 
+const ROLE_LABELS: Record<string, string> = {
+  admin: '管理员',
+  member: '成员',
+  viewer: '查看者',
+  support: '客服',
+  compliance: '合规',
+};
+
+interface PermissionUser {
+  id: string;
+  email: string;
+  display_name: string;
+  role: string;
+  status: string;
+}
+
 function UsersTab() {
   const { user, loading } = useCurrentUser();
   // 本 Tab 只读：仅 admin 给一个通往唯一用户管理入口 /users 的链接
   const isAdmin = !loading && user?.role === 'admin';
+  const [permissionUsers, setPermissionUsers] = useState<PermissionUser[]>([]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    let alive = true;
+    void apiGet<{ list: PermissionUser[] }>('/users', { page_size: 100 })
+      .then((res) => {
+        if (alive && res.code === 0) setPermissionUsers(res.data.list || []);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [isAdmin]);
 
   return (
     <div className="space-y-4">
@@ -294,6 +325,57 @@ function UsersTab() {
               只读，不可创建或修改任何资源，仅可查看列表与使用对话。
             </span>
           </div>
+          <div className="flex items-start gap-2">
+            <Badge variant="outline" className="bg-emerald-500/10 text-emerald-400 border-emerald-500/20">客服</Badge>
+            <span className="text-muted-foreground">
+              只读角色；仅在被显式授予「查看他人会话」权限时，可读取同租户内其他用户的会话。
+            </span>
+          </div>
+          <div className="flex items-start gap-2">
+            <Badge variant="outline" className="bg-amber-500/10 text-amber-400 border-amber-500/20">合规</Badge>
+            <span className="text-muted-foreground">
+              只读角色；仅在被显式授予「查看他人会话」权限时，可读取同租户内其他用户的会话。
+            </span>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card className="bg-muted/30">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm flex items-center gap-2">
+            <Shield className="h-4 w-4" />
+            会话查看权限
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="text-sm space-y-4">
+          {PERMISSION_CATALOG.map((permission) => {
+            const granted = permissionUsers.filter(
+              (u) =>
+                u.status === 'active' &&
+                (permission.roles as readonly string[]).includes(u.role),
+            );
+            return (
+              <div key={permission.key} className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{permission.name}</span>
+                  <Badge variant="outline" className="font-mono text-xs">{permission.key}</Badge>
+                </div>
+                <p className="text-muted-foreground">{permission.description}</p>
+                <div className="text-muted-foreground">
+                  绑定角色：{permission.roles.map((r) => ROLE_LABELS[r] || r).join('、')}
+                </div>
+                <div className="text-muted-foreground">
+                  已授予用户（{granted.length}）：
+                  {granted.length > 0
+                    ? granted.map((u) => u.display_name || u.email).join('、')
+                    : '暂无'}
+                </div>
+                {!isAdmin && (
+                  <div className="text-xs text-muted-foreground">授予名单仅管理员可见</div>
+                )}
+              </div>
+            );
+          })}
         </CardContent>
       </Card>
     </div>

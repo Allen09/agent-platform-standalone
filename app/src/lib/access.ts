@@ -17,13 +17,20 @@ import { canWrite } from './roles';
 
 export {
   ROLE_VALUES,
+  PERMISSIONS,
+  PERMISSION_CATALOG,
   isRole,
   canWrite,
   canWriteResource,
+  hasPermission,
+  permissionsForRole,
+  permissionDefinition,
+  isReadOnlyRole,
   invocationDetailAccess,
   maskInvocationRecord,
   MASKED_PAYLOAD,
 } from './roles';
+export type { PermissionDefinition } from './roles';
 export type { InvocationDetailAccess } from './roles';
 
 /** 资源归属列：这些表统一用 owner_id / created_by 记录创建者 */

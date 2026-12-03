@@ -1,7 +1,8 @@
 import { queryDb, apiSuccess, apiError } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
+import { hasPermission, PERMISSIONS } from '@/lib/roles';
 import { createAuditApi, buildDeniedAudit } from '@/kernel/audit';
-import { decideTenantResourceAccess } from '@/kernel/authz/access';
+import { decideSessionReadAccess } from '@/kernel/authz/access';
 import { rowToMessage } from '../../../utils';
 
 interface SessionOwnerRow {
@@ -30,25 +31,45 @@ export async function GET(
       [id, actor.tenant_id],
     );
     const row = session.rows[0] ?? null;
-    const access = decideTenantResourceAccess({
-      actor: { id: actor.id, role: actor.role, tenantId: actor.tenant_id },
+    const access = decideSessionReadAccess({
+      actor: { id: actor.id, role: actor.assigned_role, tenantId: actor.tenant_id },
       resource: row
         ? { tenantId: row.tenant_id, ownerUserIds: [row.user_id, row.created_by] }
         : null,
+      canViewAny: hasPermission(actor.assigned_role, PERMISSIONS.CHAT_SESSION_VIEW_ANY),
     });
-    if (access !== 'allow') {
+    if (access === 'not_found' || access === 'forbidden') {
       await createAuditApi({ scenarioKey: 'chat.session', tenantId: actor.tenant_id })
         .append(
           buildDeniedAudit({
             action: 'session.view_denied',
-            actor: { id: actor.id, role: actor.role },
+            actor: { id: actor.id, role: actor.assigned_role },
             resourceType: 'chat_session',
             resourceId: id,
-            reason: access === 'not_found' ? 'not_found_or_cross_tenant' : 'not_owner',
+            reason: access === 'not_found' ? 'not_found_or_cross_tenant' : 'no_permission',
           }),
         )
         .catch(() => undefined);
       return apiError('会话不存在', 404, 404);
+    }
+
+    if (access === 'view_any' && row) {
+      await createAuditApi({ scenarioKey: 'chat.session', tenantId: actor.tenant_id })
+        .append({
+          category: 'decision',
+          action: 'session.view_any_used',
+          actor: { id: actor.id, role: actor.assigned_role },
+          resourceType: 'chat_session',
+          resourceId: id,
+          result: 'success',
+          payload: {
+            scope: 'messages',
+            target_session_id: id,
+            target_tenant_id: row.tenant_id,
+            target_owner_id: row.user_id ?? row.created_by ?? null,
+          },
+        })
+        .catch(() => undefined);
     }
 
     const result = await queryDb(

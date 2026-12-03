@@ -1,15 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { queryDb, apiError, assertTablesExist } from "./db";
+import { permissionsForRole } from "./roles";
 
 // ============ 类型 ============
+/** 生效角色：用于既有写权限判断（support/compliance 一律按 viewer 生效） */
 export type UserRole = "admin" | "member" | "viewer";
+/** 分配角色：落库值，可携带附加权限（客服/合规） */
+export type AssignedRole = UserRole | "support" | "compliance";
 
 export interface AuthUser {
   id: string;
   email: string;
   display_name: string;
+  /** 生效角色（支撑既有权限判断；support/compliance 映射为 viewer） */
   role: UserRole;
+  /** 账号实际分配角色（用于权限绑定与展示） */
+  assigned_role: AssignedRole;
+  /** 由 assigned_role 解析出的权限集合 */
+  permissions: string[];
   status: string;
   team_id: string | null;
   /** 租户（与组织正交，决定内核数据可见范围） */
@@ -21,7 +30,7 @@ export interface AuthUser {
 
 export interface SessionPayload {
   uid: string;
-  role: UserRole;
+  role: AssignedRole;
   status: string;
   must_change_password: boolean;
   exp: number; // timestamp ms
@@ -97,7 +106,7 @@ function sign(payload: string): string {
 
 export function createSessionToken(user: {
   id: string;
-  role: UserRole;
+  role: AssignedRole;
   status: string;
   must_change_password?: boolean;
 }): string {
@@ -154,7 +163,7 @@ function isSecureRequest(req?: NextRequest): boolean {
 export function buildSessionCookie(
   user: {
     id: string;
-    role: UserRole;
+    role: AssignedRole;
     status: string;
     must_change_password?: boolean;
   },
@@ -187,7 +196,7 @@ export function buildClearCookie(req?: NextRequest): string {
 
 export function setResponseCookie(
   response: NextResponse,
-  user: { id: string; role: UserRole; status: string; must_change_password?: boolean },
+  user: { id: string; role: AssignedRole; status: string; must_change_password?: boolean },
   req?: NextRequest
 ) {
   response.headers.append("Set-Cookie", buildSessionCookie(user, req));
@@ -225,11 +234,18 @@ export async function getCurrentUser(req: Request): Promise<AuthUser | null> {
 
   if (rows.length === 0) return null;
   const row = rows[0];
+  const assignedRole = String(row.role ?? "viewer") as AssignedRole;
+  // support/compliance 仅通过显式权限获得额外读能力；
+  // 生效角色统一映射为 viewer，避免绕过既有的写操作守卫。
+  const effectiveRole: UserRole =
+    assignedRole === "support" || assignedRole === "compliance" ? "viewer" : assignedRole;
   return {
     id: String(row.id),
     email: String(row.email),
     display_name: String(row.display_name),
-    role: row.role as UserRole,
+    role: effectiveRole,
+    assigned_role: assignedRole,
+    permissions: permissionsForRole(assignedRole),
     status: String(row.status),
     team_id: row.team_id ? String(row.team_id) : null,
     tenant_id: row.tenant_id ? String(row.tenant_id) : 't-default',

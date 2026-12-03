@@ -4,7 +4,7 @@ import {
   getCurrentUser,
   requireRole,
   hashPassword,
-  UserRole,
+  type AssignedRole,
 } from "@/lib/auth";
 import { AUDIT, recordAudit } from "@/lib/audit";
 import { isRole } from "@/lib/access";
@@ -83,7 +83,7 @@ export async function POST(req: NextRequest) {
   const err = requireRole(user, "admin");
   if (err) return err;
 
-  let email: string, display_name: string, role: UserRole = "viewer";
+  let email: string, display_name: string, role: AssignedRole = "viewer";
   let password: string | null = null;
   let team_id: string | null = null;
   let must_change_password = true;

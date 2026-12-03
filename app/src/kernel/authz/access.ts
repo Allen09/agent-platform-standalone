@@ -34,3 +34,26 @@ export function decideTenantResourceAccess(input: {
   }
   return 'forbidden';
 }
+
+export type SessionReadAccess = 'owner' | 'view_any' | 'not_found' | 'forbidden';
+
+/**
+ * 会话读取判定：
+ *  - 跨租户一律 not_found（即使持有 chat.session.view_any 也不生效）
+ *  - 本人会话 → owner
+ *  - 同租户他人会话且持有显式权限 → view_any（调用方写 view_any_used 审计）
+ *  - 其余 → forbidden（对外仍按 404 拒绝）
+ */
+export function decideSessionReadAccess(input: {
+  actor: AccessActor;
+  resource: AccessResource | null;
+  canViewAny: boolean;
+}): SessionReadAccess {
+  const { actor, resource, canViewAny } = input;
+  if (!resource) return 'not_found';
+  if (!actor.tenantId || resource.tenantId !== actor.tenantId) return 'not_found';
+  if ((resource.ownerUserIds ?? []).some((id) => Boolean(id) && id === actor.id)) {
+    return 'owner';
+  }
+  return canViewAny ? 'view_any' : 'forbidden';
+}
